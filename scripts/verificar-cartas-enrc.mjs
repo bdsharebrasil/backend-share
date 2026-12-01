@@ -22,7 +22,7 @@ globalThis.fetch = async (input, init) => {
   return response
 }
 const request = path => process.argv.includes('--producao')
-  ? networkFetch('https://api.share-brasil.com' + path, { signal: AbortSignal.timeout(60000) })
+  ? networkFetch('https://api.share-brasil.com' + path, { signal: AbortSignal.timeout(120000) })
   : geoaiswebRoutes.fetch(new Request('https://worker.test' + path), env, ctx)
 try {
   const response = await request('/api/cartas/camadas')

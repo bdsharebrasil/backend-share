@@ -143,7 +143,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
     const endpoints = [...new Set([catalog.endpoint ?? GEOAISWEB_WMS, ...WMS_ENDPOINTS])]
     for (const endpoint of endpoints) {
       const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 20_000)
+      const timeout = setTimeout(() => controller.abort(), 40_000)
       try {
         const upstream = await fetch(`${endpoint}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
         if (!upstream.ok) throw new Error('GeoServer GetMap respondeu HTTP ' + upstream.status)
