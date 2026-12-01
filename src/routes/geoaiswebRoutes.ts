@@ -7,8 +7,8 @@ type Family = 'alta' | 'baixa'
 type Layer = { name: string; title: string; family: Family; bounds?: [number, number, number, number] }
 type Catalog = { layers: Layer[]; supports3857: boolean; fetchedAt: string; endpoint?: string }
 
-export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ICA/ows'
-const WMS_ENDPOINTS = [GEOAISWEB_WMS, 'https://geoaisweb.decea.mil.br/geoserver/ICA/wms']
+export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ICA/wms'
+const WMS_ENDPOINTS = [GEOAISWEB_WMS, 'https://geoaisweb.decea.mil.br/geoserver/ICA/ows']
 const CACHE_ORIGIN = 'https://worker-cache.share-brasil.invalid'
 const CAPABILITIES_CACHE = CACHE_ORIGIN + '/geoaisweb/v3/capabilities'
 const MAX_ZOOM = 18
@@ -32,7 +32,7 @@ export function parseCatalog(xml: string): Catalog {
     const name = value(layer.Name)
     const title = value(layer.Title)
     // Excluir os mapas-índice MAP_ENRCH_OTHER / MAP_ENRCL_OTHER do catálogo real.
-    const match = name.split(':').pop()?.toUpperCase().replace(/[^A-Z0-9]/g, '').match(/^ENRC([HL])(?:[0-9]+)?$/)
+    const match = name.split(':').pop()?.toUpperCase().replace(/[^A-Z0-9]/g, '').match(/^ENRC([HL])(?:[0-9]+|BRASIL)?$/)
     const family: Family | null = match ? (match[1] === 'H' ? 'alta' : 'baixa') : null
     const box = layer.LatLonBoundingBox
     const geographic = layer.EX_GeographicBoundingBox
@@ -106,6 +106,10 @@ export function layersForTile(catalog: Catalog, family: Family, z: number, x: nu
   const west = x / n * 360 - 180, east = (x + 1) / n * 360 - 180
   const south = latitude(y + 1), north = latitude(y)
   const familyLayers = catalog.layers.filter(layer => layer.family === family)
+  const mosaic = familyLayers.find(layer => /ENRC[_-]?[HL][_-]?BRASIL$/i.test(layer.name))
+  if (mosaic) return [mosaic]
+  const fullCoverage = familyLayers.find(layer => layer.bounds && layer.bounds[0] <= west && layer.bounds[2] >= east && layer.bounds[1] <= south && layer.bounds[3] >= north)
+  if (fullCoverage) return [fullCoverage]
   const intersecting = familyLayers.filter(layer => !layer.bounds || (
     layer.bounds[0] <= east && layer.bounds[2] >= west && layer.bounds[1] <= north && layer.bounds[3] >= south
   ))
@@ -130,9 +134,9 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
     const layers = layersForTile(catalog, family, z, x, y)
     if (!layers.length) return c.json({ error: `O catálogo oficial não publica camada ENRC-${family === 'alta' ? 'H' : 'L'}`, code: 'camada_ausente' }, 404)
     const query = new URLSearchParams({
-      SERVICE: 'WMS', VERSION: '1.1.1', REQUEST: 'GetMap', LAYERS: layers.map(layer => layer.name).join(','),
-      STYLES: '', SRS: 'EPSG:3857', BBOX: xyzBbox(z, x, y), WIDTH: '256', HEIGHT: '256', FORMAT: 'image/png', TRANSPARENT: 'TRUE',
-      EXCEPTIONS: 'application/vnd.ogc.se_xml',
+      SERVICE: 'WMS', VERSION: '1.3.0', REQUEST: 'GetMap', LAYERS: layers.map(layer => layer.name.includes(':') ? layer.name : 'ICA:' + layer.name).join(','),
+      STYLES: '', CRS: 'EPSG:3857', BBOX: xyzBbox(z, x, y), WIDTH: '256', HEIGHT: '256', FORMAT: 'image/png', TRANSPARENT: 'TRUE',
+      TILED: layers.length === 1 ? 'true' : 'false',
     })
     let data: ArrayBuffer | undefined
     let lastError: unknown

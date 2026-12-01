@@ -27,7 +27,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
     const url = new URL(input)
     calls.push(url)
     if (url.searchParams.get('request') === 'GetCapabilities') return new Response(capabilities)
-    if (mode === 'primary-down' && url.pathname.endsWith('/ows')) return new Response('indisponível', { status: 403 })
+    if (mode === 'primary-down' && url.pathname.endsWith('/wms')) return new Response('indisponível', { status: 403 })
     if (mode === 'xml') return new Response('<ServiceException>erro</ServiceException>', { headers: { 'Content-Type': 'text/xml' } })
     if (mode === 'fake-png') return new Response('not a png', { headers: { 'Content-Type': 'image/png' } })
     return new Response(png, { headers: { 'Content-Type': 'image/png' } })
@@ -42,7 +42,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
         assert.deepEqual(Buffer.from(await response.arrayBuffer()), png)
         const map = calls.at(-1).searchParams
         assert.equal(map.get('LAYERS'), family === 'alta' ? 'ais:ENRC_H1' : 'ais:ENRC_L1')
-        assert.equal(map.get('SRS'), 'EPSG:3857')
+        assert.equal(map.get('CRS'), 'EPSG:3857')
         assert.equal(map.get('WIDTH'), '256')
         assert.equal(map.get('HEIGHT'), '256')
         assert.equal(map.get('BBOX').split(',').length, 4)
@@ -74,7 +74,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
       mode = 'primary-down'
       const response = await request('/api/cartas/enrc/alta/8/104/145')
       assert.equal(response.status, 200)
-      assert.equal(calls.at(-1).pathname.endsWith('/wms'), true)
+      assert.equal(calls.at(-1).pathname.endsWith('/ows'), true)
       await Promise.all(pending.splice(0))
     })
     await t.test('erros XML e falsos PNG nunca entram no cache', async () => {
