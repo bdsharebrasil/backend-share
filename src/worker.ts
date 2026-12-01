@@ -2878,6 +2878,39 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   return c.json(await c.env.SHARE_DB.prepare('SELECT * FROM user_profiles WHERE id = ?1').bind(id).first())
 })
 
+app.delete('/api/gestor/gestao-colaborador/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  const id = c.req.param('id')
+  const db = c.env.SHARE_DB
+  const perfil = await db.prepare("SELECT id FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, 'colaborador')) = 'colaborador'").bind(id).first<{ id: string }>()
+  if (!perfil) return c.notFound()
+
+  // Os registros históricos permanecem preservados quando possível; removemos
+  // apenas os vínculos exclusivos do cadastro antes de apagar o perfil.
+  const documentos = await db.prepare('SELECT caminho_arquivo FROM documentos_usuarios WHERE user_id = ?1').bind(id).all<{ caminho_arquivo: string }>().catch(() => ({ results: [] as { caminho_arquivo: string }[] }))
+  try {
+    await db.batch([
+      db.prepare('DELETE FROM documentos_usuarios WHERE user_id = ?1').bind(id),
+      db.prepare('DELETE FROM usuarios_funcoes WHERE user_id = ?1').bind(id),
+      db.prepare('DELETE FROM assinaturas_email WHERE usuario_id = ?1').bind(id),
+      db.prepare('UPDATE tripulacao SET user_id = NULL, status = \'inativo\' WHERE user_id = ?1').bind(id),
+      db.prepare('UPDATE aniversarios SET user_profile_id = NULL WHERE user_profile_id = ?1').bind(id),
+      db.prepare('DELETE FROM user_profiles WHERE id = ?1').bind(id),
+    ])
+  } catch (error) {
+    log.error('[gestao-colaborador] perfil possui vínculos que impedem exclusão:', error)
+    return c.json({ error: 'perfil_possui_dados_vinculados_nao_removiveis' }, 409)
+  }
+  for (const documento of documentos.results || []) {
+    if (documento.caminho_arquivo) await bucketParaChaveColaborador(c, documento.caminho_arquivo).delete(documento.caminho_arquivo).catch(() => undefined)
+  }
+  if (c.env.SUPABASE_URL && c.env.SUPABASE_SERVICE_ROLE_KEY) {
+    await fetch(`${c.env.SUPABASE_URL}/auth/v1/admin/users/${encodeURIComponent(id)}`, { method: 'DELETE', headers: { apikey: c.env.SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${c.env.SUPABASE_SERVICE_ROLE_KEY}` } }).catch(error => log.error('[gestao-colaborador] falha ao excluir usuário Supabase:', error))
+  }
+  return c.json({ success: true, id })
+})
+
 app.get('/api/gestor/gestao-colaborador/:id/foto', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
