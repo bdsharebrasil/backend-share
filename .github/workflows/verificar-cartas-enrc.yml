@@ -27,12 +27,3 @@ jobs:
         run: node --import tsx --test tests/geoaisweb*.test.mjs
       - name: Verificar cartas reais no GeoAISWEB
         run: node --import tsx scripts/verificar-cartas-enrc.mjs
-  fontes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 3
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
-      - run: node scripts/diagnosticar-geoservico.mjs
