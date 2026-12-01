@@ -98,6 +98,11 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
   if (!consultas.length) return { posicoes: [], disponivel: true }
 
   let respondeu = false
+  let respostasOk = 0
+  let aeronavesRecebidas = 0
+  let posicoesValidas = 0
+  let correspondencias = 0
+  const idadesCorrespondentes: Array<number | null> = []
   const unicas = new Map<string, PosicaoAeronave>()
   for (const [indice, { tipo, ids }] of consultas.entries()) {
     // Airplanes.live limita as consultas públicas por segundo. Não fazer
@@ -117,21 +122,42 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       if (!resposta.ok) throw new Error(`adsb_${provedor}_${resposta.status}`)
       const corpo = await resposta.json() as { ac?: ReadsbAircraft[] }
       respondeu = true
-      for (const bruto of Array.isArray(corpo.ac) ? corpo.ac : []) {
+      respostasOk += 1
+      const aeronaves = Array.isArray(corpo.ac) ? corpo.ac : []
+      aeronavesRecebidas += aeronaves.length
+      for (const bruto of aeronaves) {
         const item = normalizar(bruto, provedor)
-        if (!item || !correspondeAoIdentificador(item, hex, matriculas)) continue
+        if (!item) continue
+        posicoesValidas += 1
+        if (!correspondeAoIdentificador(item, hex, matriculas)) continue
+        correspondencias += 1
+        idadesCorrespondentes.push(item.visto_ha_s)
         const atual = unicas.get(item.hex)
         if (!atual || (item.visto_ha_s ?? Infinity) < (atual.visto_ha_s ?? Infinity)) unicas.set(item.hex, item)
       }
-      // Não consultar outra rota se já identificamos a quantidade esperada.
-      if (unicas.size >= Math.max(hex.length, matriculas.length)) break
+      // Só encerrar cedo quando a quantidade esperada tiver posição com idade válida.
+      const recentes = [...unicas.values()].filter((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120).length
+      if (recentes >= Math.max(hex.length, matriculas.length)) break
     } catch (erro) {
       console.warn('[rastreio/provedor] consulta falhou', provedor, tipo, erro instanceof Error ? erro.message : erro)
     } finally {
       clearTimeout(timer)
     }
   }
-  return { posicoes: [...unicas.values()], disponivel: respondeu }
+  const posicoes = [...unicas.values()]
+  const temPosicaoUtil = posicoes.some((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120)
+  if (!temPosicaoUtil) {
+    console.info('[rastreio/provedor] sem posição ADS-B utilizável', JSON.stringify({
+      provedor,
+      consultas: consultas.map(({ tipo }) => tipo),
+      respostasHttpOk: respostasOk,
+      aeronavesRecebidas,
+      posicoesValidas,
+      correspondencias,
+      idadesCorrespondentes,
+    }))
+  }
+  return { posicoes, disponivel: respondeu }
 }
 
 /** Não reciclar um ponto de 3 minutos atrás como se tivesse sido visto agora. */
@@ -151,7 +177,9 @@ function combinar(resultados: ResultadoConsulta[]): ResultadoConsulta {
   for (const resultado of resultados) {
     for (const posicao of resultado.posicoes) {
       const atual = posicoes.get(posicao.hex)
-      if (!atual || (posicao.visto_ha_s ?? Infinity) < (atual.visto_ha_s ?? Infinity)) posicoes.set(posicao.hex, posicao)
+      const idadePosicao = posicao.visto_ha_s !== null && posicao.visto_ha_s >= 0 ? posicao.visto_ha_s : Infinity
+      const idadeAtual = atual?.visto_ha_s !== null && atual?.visto_ha_s !== undefined && atual.visto_ha_s >= 0 ? atual.visto_ha_s : Infinity
+      if (!atual || idadePosicao < idadeAtual) posicoes.set(posicao.hex, posicao)
     }
   }
   return { posicoes: [...posicoes.values()], disponivel: resultados.some((resultado) => resultado.disponivel) }
@@ -162,7 +190,7 @@ async function buscarSemCache(hex: string[], matriculas: string[]): Promise<Resu
   const secundario = primario === 'airplanes_live' ? 'adsb_lol' : 'airplanes_live'
   const principal = await consultar(primario, hex, matriculas)
   const esperado = Math.max(hex.length, matriculas.length)
-  const recentes = principal.posicoes.filter((item) => item.visto_ha_s !== null && item.visto_ha_s <= 120).length
+  const recentes = principal.posicoes.filter((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120).length
   // Uma aeronave visível em outra rede pode faltar na primeira, mesmo com resposta HTTP 200.
   if (principal.disponivel && recentes >= esperado) return principal
 

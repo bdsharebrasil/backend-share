@@ -73,6 +73,20 @@ test('HTTP 429 na fonte primária não impede a outra fonte, nem confunde posiç
   } finally { globalThis.fetch = anterior }
 })
 
+test('idade negativa no provedor primário não suprime fallback com posição válida', async () => {
+  configurarProvedor('airplanes_live')
+  const anterior = globalThis.fetch
+  globalThis.fetch = async (url) => Response.json({
+    ac: [{ hex: 'E0AB16', r: 'PT-WNG', lat: -15.8, lon: -56.3, alt_baro: 10000, seen_pos: String(url).includes('airplanes.live') ? -1 : 4 }],
+  })
+  try {
+    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WNG'] })
+    assert.equal(posicoes.length, 1)
+    assert.equal(posicoes[0].fonte, 'adsb_lol')
+    assert.equal(posicoes[0].visto_ha_s, 4)
+  } finally { globalThis.fetch = anterior }
+})
+
 test('resposta só com avião desatualizado não suprime tentativa na outra fonte', async () => {
   configurarProvedor('airplanes_live')
   const anterior = globalThis.fetch

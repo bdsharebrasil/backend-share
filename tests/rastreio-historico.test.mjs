@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { timingSafeEqual } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { readFile } from 'node:fs/promises'
-import { registrarSinal, lerHistorico } from '../src/lib/rastreioHistorico.ts'
+import { instantePosicao, registrarSinal, lerHistorico } from '../src/lib/rastreioHistorico.ts'
 import { carregarVoosRastreio, selecionarAgendamentosParaRastreio, vooFinalizadoPorCorte, rastreioRoutes } from '../src/routes/rastreioRoutes.ts'
 
 const migration = await readFile(new URL('../migrations/20261111_rastreio_historico.sql', import.meta.url), 'utf8')
@@ -54,6 +54,24 @@ test('salva aparição, perda e retorno com horários do sinal; preserva o traje
   assert.equal(historico.eventos[1].ocorrido_em, '2026-11-11T12:00:55.000Z')
   assert.equal(historico.eventos[1].detectado_em, '2026-11-11T12:03:20.000Z')
   assert.equal((await lerHistorico(db, 'voo2')).trilha.length, 1)
+  sqlite.close()
+})
+
+test('persiste posições ADS-B atrasadas até o limite válido de 120 segundos', async () => {
+  const { db, sqlite } = banco()
+  const idadesAceitas = [30, 31, 120]
+  const idadesRejeitadas = [121, null, -1]
+  for (const idade of idadesAceitas) {
+    const observadoEm = instantePosicao({ ...posicao, visto_ha_s: idade }, t0)
+    assert.equal(observadoEm, new Date(t0 - idade * 1000).toISOString())
+    await registrarSinal(db, `aceito-${idade}`, 'trilha', { ...posicao, visto_ha_s: idade }, false, t0)
+  }
+  for (const idade of idadesRejeitadas) {
+    assert.equal(instantePosicao({ ...posicao, visto_ha_s: idade }, t0), null)
+    await registrarSinal(db, `rejeitado-${idade}`, 'trilha', { ...posicao, visto_ha_s: idade }, false, t0)
+  }
+  for (const idade of idadesAceitas) assert.equal((await lerHistorico(db, `aceito-${idade}`)).trilha.length, 1)
+  for (const idade of idadesRejeitadas) assert.equal((await lerHistorico(db, `rejeitado-${idade}`)).trilha.length, 0)
   sqlite.close()
 })
 

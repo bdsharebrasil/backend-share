@@ -111,7 +111,7 @@ function icao(valor: unknown): string {
 function statusRastreio(posicao: PosicaoAeronave | null, semIdentificador: boolean, indisponivel: boolean): string {
   if (semIdentificador) return 'sem_identificador'
   if (indisponivel) return 'indisponivel'
-  if (!posicao || posicao.visto_ha_s === null || posicao.visto_ha_s > LIMITE_SINAL_S) return 'sem_sinal'
+  if (!posicao || posicao.visto_ha_s === null || posicao.visto_ha_s < 0 || posicao.visto_ha_s > LIMITE_SINAL_S) return 'sem_sinal'
   if (posicao.visto_ha_s > 30) return 'atrasado'
   return 'ao_vivo'
 }
@@ -120,7 +120,7 @@ export function statusOperacaoRastreio(statusBruto: string, rastreio: PosicaoAer
   const normalizado = String(statusBruto || '').trim().toLowerCase()
   if (['encerrada', 'concluida'].includes(normalizado)) return 'encerrada'
   // O sinal atual também vale quando a tripulação ainda não preencheu AC/DEP/POU.
-  if (rastreio && rastreio.visto_ha_s !== null && rastreio.visto_ha_s <= 30) {
+  if (rastreio && rastreio.visto_ha_s !== null && rastreio.visto_ha_s >= 0 && rastreio.visto_ha_s <= 30) {
     if (!rastreio.no_solo) return 'em_voo'
     return normalizado === 'aprovada' ? 'aguardando' : 'em_solo'
   }

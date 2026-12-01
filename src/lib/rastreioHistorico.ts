@@ -7,7 +7,7 @@ export type HistoricoRastreio = { trilha: PontoTrilha[]; eventos: EventoRastreio
 
 export function instantePosicao(posicao: PosicaoAeronave | null, agora: number): string | null {
   const idade = posicao?.visto_ha_s
-  return idade != null && idade >= 0 && idade <= 30 ? new Date(agora - idade * 1000).toISOString() : null
+  return idade != null && idade >= 0 && idade <= LIMITE_SINAL_S ? new Date(agora - idade * 1000).toISOString() : null
 }
 
 /** D1 batch mantém evento e estado na mesma transação; condições SQL evitam eventos duplicados entre cron e tela. */
