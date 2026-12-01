@@ -2724,6 +2724,20 @@ app.get('/api/sharebrasil/aniversariantes-hoje', async c => {
   const aniversariantes = (await aniversariosVisiveis(c.env.SHARE_DB)).filter((item) => String(item.data_aniversario || '').slice(5, 10) === hoje.slice(5, 10))
   return c.json({ hoje, aniversariantes })
 })
+app.get('/api/sharebrasil/aniversariantes/:id/foto', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const aniversario = await c.env.SHARE_DB.prepare('SELECT url_avatar FROM aniversarios WHERE id = ?1').bind(c.req.param('id')).first<{ url_avatar: string | null }>()
+  const avatar = aniversario?.url_avatar?.trim() || ''
+  if (!avatar || /^https?:\/\//i.test(avatar)) return c.notFound()
+  const object = await bucketParaChaveColaborador(c, avatar).get(avatar)
+  if (!object) return c.notFound()
+  const headers = new Headers()
+  object.writeHttpMetadata(headers)
+  headers.set('Cache-Control', 'private, max-age=300')
+  headers.set('X-Content-Type-Options', 'nosniff')
+  return new Response(object.body, { headers })
+})
 app.get('/api/interno/aerodromos', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   const q = (c.req.query('q') || '').trim(); const termo = `%${q}%`
