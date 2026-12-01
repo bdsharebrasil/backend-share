@@ -21,7 +21,9 @@ globalThis.fetch = async (input, init) => {
   console.log('ORIGEM', url.pathname, url.searchParams.get('request') ?? url.searchParams.get('REQUEST'), url.searchParams.get('LAYERS') ?? '', response.status, response.headers.get('content-type'))
   return response
 }
-const request = path => geoaiswebRoutes.fetch(new Request('https://worker.test' + path), env, ctx)
+const request = path => process.argv.includes('--producao')
+  ? networkFetch('https://api.share-brasil.com' + path, { signal: AbortSignal.timeout(60000) })
+  : geoaiswebRoutes.fetch(new Request('https://worker.test' + path), env, ctx)
 try {
   const response = await request('/api/cartas/camadas')
   const catalog = await response.json()
