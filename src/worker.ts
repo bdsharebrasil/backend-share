@@ -2625,6 +2625,33 @@ async function isMeetingManager(c: Context<{ Bindings: Bindings }>, user: Colabo
 
 type AniversarioPayload = { nome: string; data_aniversario: string; empresa: string | null; categoria: string; url_avatar: string | null }
 const CATEGORIAS_ANIVERSARIO = new Set(['cliente', 'colaborador', 'fornecedor', 'hotel'])
+function dataHojeSaoPaulo(): string {
+  const partes = new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Sao_Paulo', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date())
+  const valor = Object.fromEntries(partes.filter((parte) => parte.type !== 'literal').map((parte) => [parte.type, parte.value])) as Record<string, string>
+  return `${valor.year}-${valor.month}-${valor.day}`
+}
+async function aniversariosVisiveis(db: D1Database): Promise<any[]> {
+  const [perfis, manuais] = await Promise.all([
+    db.prepare("SELECT 'user_profiles:' || id AS id, COALESCE(NULLIF(trim(nome_exibicao), ''), NULLIF(trim(nome_completo), ''), email) AS nome, data_nascimento AS data_aniversario, departamento AS empresa, 'colaborador' AS categoria, url_avatar, 'user_profiles' AS origem FROM user_profiles WHERE data_nascimento IS NOT NULL AND trim(data_nascimento) <> '' AND lower(COALESCE(status, 'ativo')) NOT IN ('inativo', 'inactive')").all(),
+    db.prepare("SELECT id, nome, data_aniversario, empresa, categoria, url_avatar, 'aniversarios' AS origem FROM aniversarios").all(),
+  ])
+  return [...(perfis.results || []), ...(manuais.results || [])]
+}
+function aniversariosNoPeriodo(itens: any[], inicio: string, fim: string): any[] {
+  const inicioMs = Date.parse(`${inicio}T00:00:00Z`); const fimMs = Date.parse(`${fim}T00:00:00Z`)
+  if (!Number.isFinite(inicioMs) || !Number.isFinite(fimMs)) return []
+  const inicioAno = Number(inicio.slice(0, 4)); const fimAno = Number(fim.slice(0, 4)); const eventos: any[] = []
+  for (const item of itens) {
+    const data = String(item.data_aniversario || '').slice(0, 10); const mesDia = data.slice(5, 10)
+    if (!/^\d{2}-\d{2}$/.test(mesDia)) continue
+    for (let ano = inicioAno; ano <= fimAno; ano += 1) {
+      const dataEvento = `${ano}-${mesDia}`; const dataMs = Date.parse(`${dataEvento}T00:00:00Z`)
+      if (dataMs < inicioMs || dataMs > fimMs) continue
+      eventos.push({ id: `aniversario:${item.origem}:${item.id}:${dataEvento}`, usuario_id: item.id, titulo: `Aniversário: ${item.nome}`, descricao: item.empresa || 'Aniversariante do dia', data: dataEvento, hora: null, visibilidade: 'TODOS', cor_categoria_id: null, categoria_nome: 'Aniversários', categoria_cor: '#f59e0b', origem: 'ANIVERSARIO', recorrente_anual: true, aniversariante_nome: item.nome, url_avatar: item.url_avatar || null })
+    }
+  }
+  return eventos.sort((a, b) => a.data.localeCompare(b.data) || a.titulo.localeCompare(b.titulo, 'pt-BR'))
+}
 function validarAniversarioPayload(body: Record<string, unknown>): { payload?: AniversarioPayload; error?: string } {
   const nome = String(body.nome || '').trim()
   if (!nome || nome.length > 160) return { error: 'nome_obrigatorio_ou_invalido' }
@@ -2691,7 +2718,13 @@ app.delete('/api/interno/aniversarios/:id', async c => {
   if (!result.meta.changes) return c.notFound()
   return c.json({ success: true })
 })
-
+app.get('/api/sharebrasil/aniversariantes-hoje', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const hoje = dataHojeSaoPaulo()
+  const aniversariantes = (await aniversariosVisiveis(c.env.SHARE_DB)).filter((item) => String(item.data_aniversario || '').slice(5, 10) === hoje.slice(5, 10))
+  return c.json({ hoje, aniversariantes })
+})
 app.get('/api/interno/aerodromos', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   const q = (c.req.query('q') || '').trim(); const termo = `%${q}%`
@@ -3176,8 +3209,11 @@ app.get('/api/sharebrasil/calendario', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const inicio = c.req.query('inicio') || '1900-01-01'; const fim = c.req.query('fim') || '2999-12-31'
-  const result = await c.env.SHARE_DB.prepare("SELECT l.*, c.nome AS categoria_nome, c.cor AS categoria_cor FROM lembretes_calendario l LEFT JOIN categorias_calendario c ON c.id = l.cor_categoria_id WHERE l.data BETWEEN ?1 AND ?2 AND (l.visibilidade = 'TODOS' OR l.usuario_id = ?3) ORDER BY l.data, l.hora").bind(inicio, fim, user.id).all()
-  return c.json(result.results)
+  const [result, aniversarios] = await Promise.all([
+    c.env.SHARE_DB.prepare("SELECT l.*, c.nome AS categoria_nome, c.cor AS categoria_cor, 'CALENDARIO' AS origem FROM lembretes_calendario l LEFT JOIN categorias_calendario c ON c.id = l.cor_categoria_id WHERE l.data BETWEEN ?1 AND ?2 AND (l.visibilidade = 'TODOS' OR l.usuario_id = ?3) ORDER BY l.data, l.hora").bind(inicio, fim, user.id).all(),
+    aniversariosVisiveis(c.env.SHARE_DB),
+  ])
+  return c.json([...(result.results || []), ...aniversariosNoPeriodo(aniversarios, inicio, fim)].sort((a: any, b: any) => String(a.data).localeCompare(String(b.data)) || String(a.hora || '').localeCompare(String(b.hora || ''))))
 })
 
 app.post('/api/sharebrasil/calendario', async c => {
