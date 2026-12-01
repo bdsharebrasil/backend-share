@@ -4,6 +4,7 @@ on:
     paths:
       - 'src/routes/geoaiswebRoutes.ts'
       - 'tests/geoaisweb*.test.mjs'
+      - 'tests/verificar-cartas-enrc.test.mjs'
       - 'scripts/verificar-cartas-enrc.mjs'
       - '.github/workflows/verificar-cartas-enrc.yml'
   workflow_dispatch:
@@ -24,6 +25,10 @@ jobs:
           cache: pnpm
       - run: pnpm install --frozen-lockfile
       - name: Verificar coordenadas, catálogo e respostas HTTP
-        run: node --import tsx --test tests/geoaisweb*.test.mjs
+        run: node --import tsx --test tests/geoaisweb*.test.mjs tests/verificar-cartas-enrc.test.mjs
       - name: Verificar cartas reais no GeoAISWEB
+        if: github.event_name == 'workflow_dispatch'
         run: node --import tsx scripts/verificar-cartas-enrc.mjs
+      - name: Verificar cartas reais pelo Worker publicado
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' }}
+        run: node --import tsx scripts/verificar-cartas-enrc.mjs --producao

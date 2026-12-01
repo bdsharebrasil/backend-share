@@ -47,6 +47,9 @@ jobs:
       - name: Type-check
         run: pnpm type-check
 
+      - name: Verificar integração de cartas sem depender da rede externa
+        run: node --import tsx --test tests/geoaisweb*.test.mjs tests/verificar-cartas-enrc.test.mjs
+
       - name: Verificar categorias e reembolsos dos relatórios de viagem
         run: node --import tsx --test tests/relatorio-despesa-viagem-financeiro.test.mjs tests/relatorio-viagem-categorias.test.mjs tests/relatorio-baixa-recebimento.test.mjs
 
@@ -154,7 +157,16 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: Verificar imagens ENRC-H e ENRC-L em produção
+        id: cartas
+        continue-on-error: true
         run: node --import tsx scripts/verificar-cartas-enrc.mjs --producao
+
+      - name: Avisar sobre falha na consulta das cartas oficiais
+        if: always() && steps.cartas.outcome == 'failure'
+        run: |
+          echo '::warning::O Worker foi publicado, mas a consulta das cartas oficiais falhou. Consulte os logs da verificação ENRC.'
+          echo '### Cartas oficiais indisponíveis na verificação' >> "$GITHUB_STEP_SUMMARY"
+          echo 'O Worker foi publicado. A verificação ENRC falhou após novas tentativas; consulte os logs e execute o workflow Verificar cartas ENRC para conferir novamente. A disponibilidade das cartas ainda não foi confirmada.' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Conferir e remover tabelas antigas de pagamentos
         if: github.event_name == 'workflow_dispatch' && inputs.remover_tabelas_pagamentos

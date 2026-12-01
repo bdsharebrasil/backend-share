@@ -26,6 +26,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
   globalThis.fetch = async input => {
     const url = new URL(input)
     calls.push(url)
+    if (mode === 'blocked') return new Response('Forbidden', { status: 403 })
     if (url.searchParams.get('request') === 'GetCapabilities') return new Response(capabilities)
     if (mode === 'primary-down' && url.pathname.endsWith('/wms')) return new Response('indisponível', { status: 403 })
     if (mode === 'xml') return new Response('<ServiceException>erro</ServiceException>', { headers: { 'Content-Type': 'text/xml' } })
@@ -34,6 +35,16 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
   }
   const request = path => geoaiswebRoutes.fetch(new Request('https://worker.test' + path), env, ctx)
   try {
+    await t.test('403 nos dois endpoints mantém 502 sem cache e recupera na próxima consulta', async () => {
+      mode = 'blocked'
+      const response = await request('/api/cartas/camadas')
+      assert.equal(response.status, 502)
+      assert.match((await response.json()).detail, /GetCapabilities respondeu HTTP 403/)
+      assert.equal(calls.length, 2)
+      assert.equal(memory.size, 0)
+      mode = 'png'
+      assert.equal((await request('/api/cartas/camadas')).status, 200)
+    })
     await t.test('coordenadas de três ou mais dígitos retornam PNG de alta e baixa', async () => {
       for (const family of ['alta', 'baixa']) {
         const response = await request('/api/cartas/enrc/' + family + '/8/100/145')
