@@ -46,7 +46,7 @@ import { escapeHtml } from './lib/format'
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento } from './lib/schedule'
 import { checkRateLimit, clientIp } from './lib/cache'
 import { normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
-import { uuid } from './lib/strings'
+import { uuid, arrayBufferToBase64 } from './lib/strings'
 import { prepararFechamentoMensal } from './lib/pontoServico'
 import { shareBrasilPontoRoutes } from './routes/shareBrasilPontoRoutes'
 import { createLogger } from './lib/logger'
@@ -2819,6 +2819,56 @@ async function sincronizarTripulacaoColaborador(c: Context<{ Bindings: Bindings 
   }
 }
 
+app.get('/api/gestor/empresas-medicina-trabalho', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  const result = await c.env.SHARE_DB.prepare('SELECT id, nome, email, telefone, endereco FROM empresa_medicina_trabalho WHERE ativo = 1 ORDER BY nome').all()
+  return c.json(result.results)
+})
+
+function htmlTexto(valor: unknown): string {
+  return escapeHtml(String(valor ?? '').trim() || 'Não informado')
+}
+
+app.post('/api/gestor/gestao-colaborador/:id/medicina-trabalho', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  const id = c.req.param('id')
+  const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
+  const db = c.env.SHARE_DB
+  const perfil = await db.prepare('SELECT id, nome_completo, nome_exibicao, email, cpf, rg, telefone, endereco, cidade, uf, departamento, canac, data_admissao, departamentos_email, exame_admissional_realizado FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first<any>()
+  if (!perfil) return c.notFound()
+  if (Number(perfil.exame_admissional_realizado || 0) === 1) return c.json({ error: 'exame_ja_realizado' }, 409)
+  const empresaId = String(body.empresa_id || '').trim()
+  const empresa = await db.prepare('SELECT id, nome, email, telefone, endereco FROM empresa_medicina_trabalho WHERE id = ?1 AND ativo = 1').bind(empresaId).first<any>()
+  if (!empresa?.email) return c.json({ error: 'empresa_medicina_trabalho_obrigatoria' }, 400)
+  const ids = Array.isArray(body.documento_ids) ? body.documento_ids.map(String).filter(Boolean) : []
+  const docs: any[] = []
+  for (const documentoId of ids) {
+    const doc = await db.prepare('SELECT id, nome_arquivo, caminho_arquivo, tipo_arquivo FROM documentos_usuarios WHERE id = ?1 AND user_id = ?2').bind(documentoId, id).first<any>()
+    if (doc) docs.push(doc)
+  }
+  const nome = perfil.nome_exibicao || perfil.nome_completo
+  const assinatura = perfil.departamentos_email || 'financeiro@share-brasil.com'
+  const html = `<div style="font-family:Arial,sans-serif;color:#20252b;line-height:1.55"><p>Olá ${htmlTexto(empresa.nome)},</p><p>Gostaria de solicitar o agendamento de <strong>Exame Admissional</strong> e a emissão da guia/kit de encaminhamento para o(a) candidato(a) abaixo:</p><h3>Dados da empresa</h3><p><strong>Razão Social:</strong> SHARE BRASIL SERVIÇOS AERONAUTICOS<br><strong>CNPJ:</strong> 30.898.549/0001-06<br><strong>Endereço:</strong> Av. Presidente Artur Bernardes, 1457 - Vila Ipase, Várzea Grande - MT, 78125-100</p><h3>Dados do candidato</h3><p><strong>Nome:</strong> ${htmlTexto(nome)}<br><strong>CPF:</strong> ${htmlTexto(perfil.cpf)}<br><strong>RG:</strong> ${htmlTexto(perfil.rg)}<br><strong>Telefone:</strong> ${htmlTexto(perfil.telefone)}<br><strong>Endereço:</strong> ${htmlTexto([perfil.endereco, perfil.cidade, perfil.uf].filter(Boolean).join(', '))}<br><strong>Cargo/função:</strong> ${htmlTexto(body.cargo || perfil.departamento)}<br><strong>Data prevista de admissão:</strong> ${htmlTexto(perfil.data_admissao)}<br><strong>Riscos ocupacionais/exames previstos:</strong> ${htmlTexto(body.riscos_ocupacionais)}<br><strong>Preferência de agendamento:</strong> ${htmlTexto(body.preferencia_agendamento)}<br><strong>Unidade de atendimento:</strong> ${htmlTexto(body.unidade_atendimento)}</p><p>Fico no aguardo da confirmação da empresa e da data do exame.</p><p>Atenciosamente,<br>${htmlTexto(assinatura)}<br>SHARE BRASIL SERVIÇOS AERONAUTICOS</p></div>`
+  const attachments: { filename: string; content: string }[] = [{ filename: `solicitacao-exame-${id}.html`, content: arrayBufferToBase64(new TextEncoder().encode(html).buffer as ArrayBuffer) }]
+  const documentosJson: Array<{ id: string; nome: string }> = []
+  for (const doc of docs) {
+    const object = await bucketParaChaveColaborador(c, doc.caminho_arquivo).get(doc.caminho_arquivo)
+    if (!object) continue
+    attachments.push({ filename: doc.nome_arquivo, content: arrayBufferToBase64(await object.arrayBuffer()) })
+    documentosJson.push({ id: doc.id, nome: doc.nome_arquivo })
+  }
+  if (!c.env.RESEND_API_KEY || !c.env.EMAIL_FROM) return c.json({ error: 'resend_nao_configurado' }, 503)
+  const subject = `Solicitação de exame admissional — ${nome}`
+  const resposta = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${c.env.RESEND_API_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ from: c.env.EMAIL_FROM, to: [empresa.email], subject, html, attachments }) })
+  const data = await resposta.json().catch(() => ({}))
+  if (!resposta.ok) return c.json({ error: 'falha_ao_enviar_medicina_trabalho', detalhe: data }, 502)
+  const solicitacaoId = uuid()
+  await db.prepare('INSERT INTO solicitacoes_medicina_trabalho (id, colaborador_id, empresa_id, status, data_exame, enviado_para, assunto, documento_html, documentos_json, criado_por) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(solicitacaoId, id, empresa.id, 'enviada', body.data_exame || null, empresa.email, subject, html, JSON.stringify(documentosJson), user.id).run()
+  return c.json({ success: true, id: solicitacaoId, destinatario: empresa.email })
+})
+
 app.get('/api/gestor/gestao-colaborador', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
@@ -2832,11 +2882,10 @@ app.post('/api/gestor/gestao-colaborador', async c => {
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const email = String(body.email || '').trim().toLowerCase()
   const senha = String(body.senha || '')
-  const nome = String(body.nome_completo || '').trim()
-  const departamento = String(body.departamentos_email || body.departamento || '').trim()
+  const nome = String(body.nome_completo || '').trim().toUpperCase()
+  const departamento = String(body.departamentos_email || body.departamento || '').trim().toUpperCase()
   if (!email || !/^\S+@\S+\.\S+$/.test(email) || senha.length < 6 || !nome) return c.json({ error: 'nome_email_e_senha_validos_sao_obrigatorios' }, 400)
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
-  if (!body.exame_admissional_realizado && !String(body.exame_admissional_prazo || '').trim()) return c.json({ error: 'prazo_do_exame_admissional_obrigatorio' }, 400)
   const emailEnvio = await gerarEmailEnvioColaborador(c, nome)
   if (!c.env.SUPABASE_URL || !c.env.SUPABASE_SERVICE_ROLE_KEY) return c.json({ error: 'supabase_admin_nao_configurado' }, 503)
   const authResponse = await fetch(`${c.env.SUPABASE_URL}/auth/v1/admin/users`, { method: 'POST', headers: { apikey: c.env.SUPABASE_SERVICE_ROLE_KEY, Authorization: `Bearer ${c.env.SUPABASE_SERVICE_ROLE_KEY}`, 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password: senha, email_confirm: true, user_metadata: { nome_completo: nome, tipo_user: 'colaborador' } }) })
@@ -2846,7 +2895,7 @@ app.post('/api/gestor/gestao-colaborador', async c => {
   try {
     const db = c.env.SHARE_DB
     await db.batch([
-      db.prepare(`INSERT INTO user_profiles (id, email, email_envio, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, email, emailEnvio, nome, body.nome_exibicao || nome, body.telefone || null, body.cidade || null, body.uf || null, body.data_nascimento || null, body.data_admissao || null, body.cpf || null, body.rg || null, body.canac || null, 'ativo', 'colaborador', departamento || null, departamento || null, body.exame_admissional_realizado ? 1 : 0, body.exame_admissional_data || null, body.exame_admissional_local || null, body.exame_admissional_empresa || null, body.exame_admissional_prazo || null, body.exame_admissional_documento_id || null, body.endereco || null, body.nome_banco || null, body.tipo_conta || 'corrente', body.conta_numero || null, body.agencia_numero || null, body.tipo_chave_pix || null, body.pix || null),
+      db.prepare(`INSERT INTO user_profiles (id, email, email_envio, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, email, emailEnvio, nome, String(body.nome_exibicao || nome).toUpperCase(), body.telefone || null, String(body.cidade || '').toUpperCase() || null, String(body.uf || '').toUpperCase() || null, body.data_nascimento || null, body.data_admissao || null, body.cpf || null, String(body.rg || '').toUpperCase() || null, String(body.canac || '').toUpperCase() || null, 'ativo', 'colaborador', departamento || null, departamento || null, body.exame_admissional_realizado ? 1 : 0, body.exame_admissional_data || null, String(body.exame_admissional_local || '').toUpperCase() || null, String(body.exame_admissional_empresa || '').toUpperCase() || null, body.exame_admissional_prazo || null, body.exame_admissional_documento_id || null, String(body.endereco || '').toUpperCase() || null, String(body.nome_banco || '').toUpperCase() || null, body.tipo_conta || 'corrente', body.conta_numero || null, body.agencia_numero || null, body.tipo_chave_pix || null, body.pix || null),
       db.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)').bind(uuid(), id, String(departamento || body.funcao || 'colaborador').trim().toLowerCase().replace(/[\s-]+/g, '_')),
       db.prepare('INSERT INTO assinaturas_email (id, usuario_id, nome, cargo, telefone, endereco, email) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(uuid(), id, nome, body.cargo || departamento || null, body.telefone || null, null, emailEnvio),
     ])
@@ -2868,10 +2917,11 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   const id = c.req.param('id'); const current = await c.env.SHARE_DB.prepare('SELECT id FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first()
   if (!current) return c.notFound()
   const fields = ['nome_completo', 'nome_exibicao', 'telefone', 'endereco', 'nome_banco', 'tipo_conta', 'conta_numero', 'agencia_numero', 'tipo_chave_pix', 'pix', 'cidade', 'uf', 'data_nascimento', 'data_admissao', 'cpf', 'rg', 'canac', 'departamento', 'departamentos_email', 'status', 'exame_admissional_realizado', 'exame_admissional_data', 'exame_admissional_local', 'exame_admissional_empresa', 'exame_admissional_prazo', 'exame_admissional_documento_id']
+  const camposMaiusculos = ['nome_completo', 'nome_exibicao', 'endereco', 'nome_banco', 'cidade', 'uf', 'rg', 'canac', 'departamento', 'departamentos_email', 'exame_admissional_local', 'exame_admissional_empresa']
+  for (const campo of camposMaiusculos) if (typeof body[campo] === 'string') body[campo] = body[campo].toUpperCase()
   const updates = fields.filter(field => body[field] !== undefined)
   if (body.exame_admissional_realizado !== undefined) body.exame_admissional_realizado = body.exame_admissional_realizado ? 1 : 0
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
-  if (!body.exame_admissional_realizado && body.exame_admissional_prazo !== undefined && !String(body.exame_admissional_prazo || '').trim()) return c.json({ error: 'prazo_do_exame_admissional_obrigatorio' }, 400)
   if (!updates.length) return c.json({ error: 'nenhum_campo_informado' }, 400)
   await c.env.SHARE_DB.prepare(`UPDATE user_profiles SET ${updates.map(field => `${field} = ?`).join(', ')}, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(field => body[field] === '' ? null : body[field]), id).run()
   if (updates.some(field => ['nome_completo', 'canac', 'status', 'departamento', 'departamentos_email'].includes(field))) await sincronizarTripulacaoColaborador(c, id, body)

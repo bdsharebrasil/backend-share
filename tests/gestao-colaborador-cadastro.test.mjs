@@ -154,7 +154,7 @@ test("criação grava e retorna endereço e todos os dados bancários com zeros 
       "tipo_chave_pix",
       "pix",
     ])
-      assert.equal(result.body[campo], dados[campo], campo);
+      assert.equal(result.body[campo], ["endereco", "nome_banco"].includes(campo) ? dados[campo].toUpperCase() : dados[campo], campo);
     assert.equal(result.body.exame_admissional_realizado, 0);
     assert.equal(
       db.prepare("SELECT COUNT(*) AS total FROM user_profiles").get().total,
@@ -175,7 +175,7 @@ test("ficha retorna os dados e edição parcial mantém campos omitidos e exame 
       "get",
       "/api/gestor/gestao-colaborador/:id/ficha",
     )(contexto(db));
-    assert.equal(ficha.body.perfil.nome_banco, dados.nome_banco);
+    assert.equal(ficha.body.perfil.nome_banco, dados.nome_banco.toUpperCase());
     assert.equal(ficha.body.perfil.pix, dados.pix);
     const patch = await handler(
       "patch",
@@ -189,10 +189,10 @@ test("ficha retorna os dados e edição parcial mantém campos omitidos e exame 
       }),
     );
     assert.equal(patch.status, 200);
-    assert.equal(patch.body.endereco, "Novo endereço");
+    assert.equal(patch.body.endereco, "NOVO ENDEREÇO");
     assert.equal(patch.body.conta_numero, "000009-2");
     assert.equal(patch.body.agencia_numero, "0001");
-    assert.equal(patch.body.nome_banco, dados.nome_banco);
+    assert.equal(patch.body.nome_banco, dados.nome_banco.toUpperCase());
     assert.equal(patch.body.exame_admissional_realizado, 0);
   } finally {
     db.close();
@@ -244,13 +244,13 @@ test("alterar apenas cidade ou comprovante não depende de pendências de exame 
     const patch = handler("patch", "/api/gestor/gestao-colaborador/:id", true, syncNaoEsperado);
     const cidade = await patch(contexto(db, { cidade: "Sinop" }));
     assert.equal(cidade.status, 200);
-    assert.equal(cidade.body.cidade, "Sinop");
+    assert.equal(cidade.body.cidade, "SINOP");
     assert.equal(cidade.body.exame_admissional_realizado, 1);
     assert.equal(cidade.body.exame_admissional_documento_id, null);
     const documento = await patch(contexto(db, { exame_admissional_documento_id: "doc-imagem" }));
     assert.equal(documento.status, 200);
     assert.equal(documento.body.exame_admissional_documento_id, "doc-imagem");
-    assert.equal(documento.body.cidade, "Sinop");
+    assert.equal(documento.body.cidade, "SINOP");
   } finally { db.close(); }
 });
 
@@ -262,7 +262,7 @@ test("edição dos dados de tripulação continua sincronizando o cadastro", asy
     const result = await handler("patch", "/api/gestor/gestao-colaborador/:id", true, async (_c, id, body) => {
       chamadas++;
       assert.equal(id, "colaborador-1");
-      assert.equal(body.nome_completo, "Novo nome");
+      assert.equal(body.nome_completo, "NOVO NOME");
     })(contexto(db, { nome_completo: "Novo nome" }));
     assert.equal(result.status, 200);
     assert.equal(chamadas, 1);
