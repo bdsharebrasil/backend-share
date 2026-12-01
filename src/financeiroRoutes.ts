@@ -176,6 +176,8 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           mh.socio_id, hs.nome AS socio_nome, mh.aeronave_id, a.matricula_registro AS aeronave_matricula,
           mh.data_emissao, mh.data_vencimento, mh.data_vencimento AS vencimento,
           mh.descricao, mh.categoria_nome, mh.valor_centavos,
+          mh.numero_doc, mh.numero_nf, mh.numero_recibo, mh.numero_boleto, mh.numero_demonstrativo,
+          mh.url_doc, mh.url_nf, mh.url_recibo, mh.url_boleto, mh.url_demonstrativo,
           CAST(mh.valor_centavos AS REAL) / 100 AS valor, mh.status, mh.fornecedor_nome,
           mh.fornecedor_id, mh.conta_bancaria_id, mh.pago_diretamente, mh.comprovante_url,
           'HOLDING' AS tipo_caixa, NULL AS lancamento_id, NULL AS conta_a_pagar_id,
