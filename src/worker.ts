@@ -2631,11 +2631,8 @@ function dataHojeSaoPaulo(): string {
   return `${valor.year}-${valor.month}-${valor.day}`
 }
 async function aniversariosVisiveis(db: D1Database): Promise<any[]> {
-  const [perfis, manuais] = await Promise.all([
-    db.prepare("SELECT 'user_profiles:' || id AS id, COALESCE(NULLIF(trim(nome_exibicao), ''), NULLIF(trim(nome_completo), ''), email) AS nome, data_nascimento AS data_aniversario, departamento AS empresa, 'colaborador' AS categoria, url_avatar, 'user_profiles' AS origem FROM user_profiles WHERE data_nascimento IS NOT NULL AND trim(data_nascimento) <> '' AND lower(COALESCE(status, 'ativo')) NOT IN ('inativo', 'inactive')").all(),
-    db.prepare("SELECT id, nome, data_aniversario, empresa, categoria, url_avatar, 'aniversarios' AS origem FROM aniversarios").all(),
-  ])
-  return [...(perfis.results || []), ...(manuais.results || [])]
+  const result = await db.prepare("SELECT id, user_profile_id, nome, data_aniversario, empresa, categoria, url_avatar, criado_em, atualizado_em, CASE WHEN user_profile_id IS NULL THEN 'aniversarios' ELSE 'user_profiles' END AS origem FROM aniversarios").all()
+  return result.results || []
 }
 function aniversariosNoPeriodo(itens: any[], inicio: string, fim: string): any[] {
   const inicioMs = Date.parse(`${inicio}T00:00:00Z`); const fimMs = Date.parse(`${fim}T00:00:00Z`)
@@ -2681,12 +2678,9 @@ function validarAniversarioPayload(body: Record<string, unknown>): { payload?: A
 
 app.get('/api/interno/aniversarios', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
-  const db = c.env.SHARE_DB
-  const [manuais, perfis] = await Promise.all([
-    db.prepare("SELECT id, nome, data_aniversario, empresa, categoria, url_avatar, criado_em, atualizado_em, 'aniversarios' AS origem FROM aniversarios ORDER BY nome COLLATE NOCASE").all(),
-    db.prepare("SELECT 'user_profiles:' || id AS id, COALESCE(NULLIF(trim(nome_exibicao), ''), NULLIF(trim(nome_completo), ''), email) AS nome, data_nascimento AS data_aniversario, departamento AS empresa, 'colaborador' AS categoria, url_avatar, data_criacao AS criado_em, data_atualizacao AS atualizado_em, 'user_profiles' AS origem FROM user_profiles WHERE data_nascimento IS NOT NULL AND trim(data_nascimento) <> '' ORDER BY COALESCE(NULLIF(trim(nome_exibicao), ''), NULLIF(trim(nome_completo), ''), email) COLLATE NOCASE").all(),
-  ])
-  return c.json({ aniversarios: [...(perfis.results || []), ...(manuais.results || [])] })
+  const aniversarios = await aniversariosVisiveis(c.env.SHARE_DB)
+  aniversarios.sort((a, b) => String(a.nome || '').localeCompare(String(b.nome || ''), 'pt-BR'))
+  return c.json({ aniversarios })
 })
 
 app.post('/api/interno/aniversarios', async c => {
@@ -2702,6 +2696,9 @@ app.post('/api/interno/aniversarios', async c => {
 
 const atualizarAniversario = async (c: Context<{ Bindings: Bindings }>) => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const atual = await c.env.SHARE_DB.prepare('SELECT user_profile_id FROM aniversarios WHERE id = ?1').bind(c.req.param('id')).first<{ user_profile_id: string | null }>()
+  if (!atual) return c.notFound()
+  if (atual.user_profile_id) return c.json({ error: 'aniversario_de_user_profile_deve_ser_editado_no_cadastro_do_colaborador' }, 409)
   const body = await c.req.json<Record<string, unknown>>().catch(() => ({}))
   const validacao = validarAniversarioPayload(body)
   if (!validacao.payload) return c.json({ error: validacao.error || 'aniversario_invalido' }, 400)
@@ -2714,8 +2711,10 @@ app.patch('/api/interno/aniversarios/:id', atualizarAniversario)
 app.put('/api/interno/aniversarios/:id', atualizarAniversario)
 app.delete('/api/interno/aniversarios/:id', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
-  const result = await c.env.SHARE_DB.prepare('DELETE FROM aniversarios WHERE id = ?1').bind(c.req.param('id')).run()
-  if (!result.meta.changes) return c.notFound()
+  const atual = await c.env.SHARE_DB.prepare('SELECT user_profile_id FROM aniversarios WHERE id = ?1').bind(c.req.param('id')).first<{ user_profile_id: string | null }>()
+  if (!atual) return c.notFound()
+  if (atual.user_profile_id) return c.json({ error: 'aniversario_de_user_profile_deve_ser_removido_do_cadastro_do_colaborador' }, 409)
+  await c.env.SHARE_DB.prepare('DELETE FROM aniversarios WHERE id = ?1').bind(c.req.param('id')).run()
   return c.json({ success: true })
 })
 app.get('/api/sharebrasil/aniversariantes-hoje', async c => {
