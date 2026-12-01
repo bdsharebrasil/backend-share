@@ -27,6 +27,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
     const url = new URL(input)
     calls.push(url)
     if (url.searchParams.get('request') === 'GetCapabilities') return new Response(capabilities)
+    if (mode === 'primary-down' && url.pathname.endsWith('/ows')) return new Response('indisponível', { status: 403 })
     if (mode === 'xml') return new Response('<ServiceException>erro</ServiceException>', { headers: { 'Content-Type': 'text/xml' } })
     if (mode === 'fake-png') return new Response('not a png', { headers: { 'Content-Type': 'image/png' } })
     return new Response(png, { headers: { 'Content-Type': 'image/png' } })
@@ -68,6 +69,13 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
       const count = calls.length
       assert.equal((await request('/api/cartas/enrc/alta/8/256/145')).status, 400)
       assert.equal(calls.length, count)
+    })
+    await t.test('usa o outro endpoint oficial quando o primeiro falha', async () => {
+      mode = 'primary-down'
+      const response = await request('/api/cartas/enrc/alta/8/104/145')
+      assert.equal(response.status, 200)
+      assert.equal(calls.at(-1).pathname.endsWith('/wms'), true)
+      await Promise.all(pending.splice(0))
     })
     await t.test('erros XML e falsos PNG nunca entram no cache', async () => {
       for (const [index, value] of ['xml', 'fake-png'].entries()) {

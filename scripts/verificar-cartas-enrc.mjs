@@ -1,46 +1,47 @@
 import assert from 'node:assert/strict'
-import { GEOAISWEB_WMS, parseCatalog, xyzBbox } from '../src/routes/geoaiswebRoutes.ts'
+import { geoaiswebRoutes } from '../src/routes/geoaiswebRoutes.ts'
 
-// Verificação real sem credenciais, executável no CI ou em qualquer máquina com Node + tsx.
-let endpoint = GEOAISWEB_WMS
-let response
-for (const base of [
-  GEOAISWEB_WMS,
-  'https://geoaisweb.decea.mil.br/geoserver/ICA/ows',
-  'https://geoaisweb.decea.mil.br/geoserver/ICA/wms',
-  'https://geoaisweb.decea.mil.br/geoserver/wms',
-]) {
-  const url = new URL(base)
-  url.search = new URLSearchParams({ service: 'WMS', version: '1.1.1', request: 'GetCapabilities' })
-  try {
-    const probe = await fetch(url, { signal: AbortSignal.timeout(12000), headers: { 'User-Agent': 'ShareBrasil-Cartas/1.0', Accept: '*/*' } })
-    console.log('GetCapabilities:', base, probe.status, probe.headers.get('content-type'))
-    if (probe.ok) { response = probe; endpoint = base; break }
-    console.log('Motivo:', (await probe.text()).match(/<title>(.*?)<\/title>/)?.[1])
-  } catch (error) { console.log('Falha:', base, String(error)) }
+// Exercita as próprias rotas do Worker com rede real. Apenas cache e rate limiter
+// são locais; catálogo e imagens vêm dos geosserviços oficiais, sem credenciais.
+const memory = new Map()
+const pending = []
+globalThis.caches = { default: {
+  match: async request => memory.get(request.url)?.clone(),
+  put: async (request, response) => { memory.set(request.url, new Response(await response.arrayBuffer(), { headers: response.headers })) },
+} }
+const env = { RATE_LIMITER: {
+  idFromName: name => name,
+  get: () => ({ fetch: async () => Response.json({ allowed: true }) }),
+} }
+const ctx = { waitUntil: promise => pending.push(promise), passThroughOnException() {} }
+const networkFetch = globalThis.fetch
+globalThis.fetch = async (input, init) => {
+  const url = new URL(input)
+  const response = await networkFetch(input, init)
+  console.log('ORIGEM', url.pathname, url.searchParams.get('request') ?? url.searchParams.get('REQUEST'), url.searchParams.get('LAYERS') ?? '', response.status, response.headers.get('content-type'))
+  return response
 }
-assert.ok(response, 'Nenhum endpoint oficial respondeu com sucesso')
-const xml = await response.text()
-const catalog = parseCatalog(xml)
-console.log('Camadas ENRC:', JSON.stringify(catalog.layers))
-assert.equal(catalog.supports3857, true)
-for (const family of ['alta', 'baixa']) {
-  const layers = catalog.layers.filter(layer => layer.family === family)
-  assert.ok(layers.length > 0, 'Família ausente: ' + family)
-  // São Paulo: z=8 contém coordenadas que o código anterior rejeitava.
-  const query = new URLSearchParams({
-    SERVICE: 'WMS', VERSION: '1.1.1', REQUEST: 'GetMap',
-    LAYERS: layers.map(layer => layer.name).join(','), STYLES: '',
-    SRS: 'EPSG:3857', BBOX: xyzBbox(8, 94, 145), WIDTH: '256', HEIGHT: '256',
-    FORMAT: 'image/png', TRANSPARENT: 'TRUE', EXCEPTIONS: 'application/vnd.ogc.se_xml',
-  })
-  const tile = await fetch(endpoint + '?' + query, { signal: AbortSignal.timeout(30000), headers: { 'User-Agent': 'ShareBrasil-Cartas/1.0', Accept: 'image/png' } })
-  const body = Buffer.from(await tile.arrayBuffer())
-  console.log('GetMap', family, tile.status, tile.headers.get('content-type'), body.length, 'bytes')
-  if (!tile.ok || !tile.headers.get('content-type')?.startsWith('image/png')) console.log(body.toString('utf8').slice(0, 1000))
-  assert.equal(tile.ok, true)
-  assert.equal(body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
-  assert.equal(body.readUInt32BE(16), 256)
-  assert.equal(body.readUInt32BE(20), 256)
-  assert.ok(body.length > 2000, 'Tile suspeito: carta sem conteúdo no ponto de teste')
+const request = path => geoaiswebRoutes.fetch(new Request('https://worker.test' + path), env, ctx)
+try {
+  const response = await request('/api/cartas/camadas')
+  const catalog = await response.json()
+  console.log('CATÁLOGO', response.status, JSON.stringify(catalog))
+  assert.equal(response.status, 200)
+  assert.equal(catalog.available.alta, true)
+  assert.equal(catalog.available.baixa, true)
+  for (const family of ['alta', 'baixa']) {
+    const tile = await request('/api/cartas/enrc/' + family + '/8/94/145')
+    const body = Buffer.from(await tile.arrayBuffer())
+    console.log('TILE', family, tile.status, tile.headers.get('content-type'), body.length, 'bytes')
+    if (!tile.ok) console.log(body.toString('utf8'))
+    assert.equal(tile.status, 200)
+    assert.equal(tile.headers.get('content-type'), 'image/png')
+    assert.equal(body.subarray(0, 8).toString('hex'), '89504e470d0a1a0a')
+    assert.equal(body.readUInt32BE(16), 256)
+    assert.equal(body.readUInt32BE(20), 256)
+    assert.ok(body.length > 2000, 'Tile suspeito: carta sem conteúdo no ponto de teste')
+  }
+} finally {
+  await Promise.all(pending)
+  globalThis.fetch = networkFetch
 }

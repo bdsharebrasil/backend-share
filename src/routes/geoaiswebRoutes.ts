@@ -4,12 +4,13 @@ import { checkRateLimit, clientIp } from '../lib/cache'
 
 type Bindings = { RATE_LIMITER: DurableObjectNamespace }
 type Family = 'alta' | 'baixa'
-type Layer = { name: string; title: string; family: Family }
-type Catalog = { layers: Layer[]; supports3857: boolean; fetchedAt: string }
+type Layer = { name: string; title: string; family: Family; bounds?: [number, number, number, number] }
+type Catalog = { layers: Layer[]; supports3857: boolean; fetchedAt: string; endpoint?: string }
 
-export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ows'
+export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ICA/ows'
+const WMS_ENDPOINTS = [GEOAISWEB_WMS, 'https://geoaisweb.decea.mil.br/geoserver/ICA/wms']
 const CACHE_ORIGIN = 'https://worker-cache.share-brasil.invalid'
-const CAPABILITIES_CACHE = CACHE_ORIGIN + '/geoaisweb/v2/capabilities'
+const CAPABILITIES_CACHE = CACHE_ORIGIN + '/geoaisweb/v3/capabilities'
 const MAX_ZOOM = 18
 const WORLD_HALF = 20037508.342789244
 const TILE_CACHE_SECONDS = 300
@@ -30,14 +31,18 @@ export function parseCatalog(xml: string): Catalog {
     const supported = inherited3857 || [...list(layer.SRS), ...list(layer.CRS)].some(item => value(item).split(/\s+/).includes('EPSG:3857'))
     const name = value(layer.Name)
     const title = value(layer.Title)
-    // Classificar pelo identificador primeiro: títulos de grupos podem mencionar ambas as famílias.
-    const familyOf = (text: string): Family | null => {
-      const normalized = text.toUpperCase().replace(/[^A-Z0-9]/g, '')
-      return normalized.includes('ENRCH') ? 'alta' : normalized.includes('ENRCL') ? 'baixa' : null
-    }
-    const family = familyOf(name) ?? familyOf(title)
+    // Excluir os mapas-índice MAP_ENRCH_OTHER / MAP_ENRCL_OTHER do catálogo real.
+    const match = name.split(':').pop()?.toUpperCase().replace(/[^A-Z0-9]/g, '').match(/^ENRC([HL])(?:[0-9]+)?$/)
+    const family: Family | null = match ? (match[1] === 'H' ? 'alta' : 'baixa') : null
+    const box = layer.LatLonBoundingBox
+    const geographic = layer.EX_GeographicBoundingBox
+    const rawBounds = box ? [box['@_minx'], box['@_miny'], box['@_maxx'], box['@_maxy']]
+      : geographic ? [geographic.westBoundLongitude, geographic.southBoundLatitude, geographic.eastBoundLongitude, geographic.northBoundLatitude] : []
+    const numbers = rawBounds.map(Number)
+    const bounds = numbers.length === 4 && numbers.every(Number.isFinite) && numbers[0] < numbers[2] && numbers[1] < numbers[3]
+      ? numbers as [number, number, number, number] : undefined
     if (name && family && supported && !layers.some(item => item.name === name)) {
-      layers.push({ name, title: title || name, family })
+      layers.push({ name, title: title || name, family, ...(bounds ? { bounds } : {}) })
       supports3857 = true
     }
     for (const child of list(layer.Layer)) visit(child, supported)
@@ -53,24 +58,27 @@ async function getCatalog(): Promise<Catalog> {
     const cacheKey = new Request(CAPABILITIES_CACHE)
     const cached = await cache.match(cacheKey)
     if (cached) return cached.json<Catalog>()
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 8_000)
-    try {
-      const url = new URL(GEOAISWEB_WMS)
-      url.search = new URLSearchParams({ service: 'WMS', version: '1.1.1', request: 'GetCapabilities' }).toString()
-      const response = await fetch(url, { signal: controller.signal, headers: { Accept: 'text/xml,application/xml', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
-      if (!response.ok) throw new Error('GeoServer GetCapabilities respondeu HTTP ' + response.status)
-      const catalog = parseCatalog(await response.text())
-      if (!catalog.supports3857) throw new Error('O catálogo oficial não publica camadas ENRC em EPSG:3857')
-      const payload = new Response(JSON.stringify(catalog), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } })
-      await cache.put(cacheKey, payload).catch(error => console.warn('[geoaisweb:cache]', String(error)))
-      return catalog
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw new Error('Timeout ao consultar o GeoServer oficial após 8000ms')
-      throw error
-    } finally {
-      clearTimeout(timeout)
+    let lastError: unknown
+    for (const endpoint of WMS_ENDPOINTS) {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 8_000)
+      try {
+        const url = new URL(endpoint)
+        url.search = new URLSearchParams({ service: 'WMS', version: '1.1.1', request: 'GetCapabilities' }).toString()
+        const response = await fetch(url, { signal: controller.signal, headers: { Accept: '*/*', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
+        if (!response.ok) throw new Error('GeoServer GetCapabilities respondeu HTTP ' + response.status)
+        const catalog = { ...parseCatalog(await response.text()), endpoint }
+        if (!catalog.supports3857) throw new Error('O catálogo oficial não publica camadas ENRC em EPSG:3857')
+        const payload = new Response(JSON.stringify(catalog), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } })
+        await cache.put(cacheKey, payload).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+        return catalog
+      } catch (error) {
+        lastError = error
+      } finally {
+        clearTimeout(timeout)
+      }
     }
+    throw lastError
   })()
   try { return await catalogPending } finally { catalogPending = undefined }
 }
@@ -92,12 +100,25 @@ export function xyzBbox(z: number, x: number, y: number): string {
   return `${minX},${minY},${maxX},${maxY}`
 }
 
+export function layersForTile(catalog: Catalog, family: Family, z: number, x: number, y: number): Layer[] {
+  const n = 2 ** z
+  const latitude = (row: number) => Math.atan(Math.sinh(Math.PI * (1 - 2 * row / n))) * 180 / Math.PI
+  const west = x / n * 360 - 180, east = (x + 1) / n * 360 - 180
+  const south = latitude(y + 1), north = latitude(y)
+  const familyLayers = catalog.layers.filter(layer => layer.family === family)
+  const intersecting = familyLayers.filter(layer => !layer.bounds || (
+    layer.bounds[0] <= east && layer.bounds[2] >= west && layer.bounds[1] <= north && layer.bounds[3] >= south
+  ))
+  // Fora da cobertura, o WMS ainda devolve o PNG transparente nas dimensões pedidas.
+  return intersecting.length ? intersecting : familyLayers
+}
+
 async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
   const coordinates = parseTileCoordinates(c.req.param('z') ?? '', c.req.param('x') ?? '', c.req.param('y') ?? '')
   if (!coordinates) return c.json({ error: 'Coordenadas XYZ fora dos limites suportados', code: 'coordenadas_invalidas' }, 400)
   const { z, x, y } = coordinates
   try {
-    const cacheKey = new Request(`${CACHE_ORIGIN}/api/cartas/v2/enrc/${family}/${z}/${x}/${y}`)
+    const cacheKey = new Request(`${CACHE_ORIGIN}/api/cartas/v3/enrc/${family}/${z}/${x}/${y}`)
     // Um tile já renderizado não depende de uma nova consulta ao catálogo ou ao DECEA.
     const cached = await caches.default.match(cacheKey)
     if (cached) return new Response(cached.body, { status: cached.status, headers: cached.headers })
@@ -106,29 +127,35 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
       return c.json({ error: 'Limite de tiles excedido', code: 'limite_tiles' }, 429)
     }
     const catalog = await getCatalog()
-    const layers = catalog.layers.filter(layer => layer.family === family)
+    const layers = layersForTile(catalog, family, z, x, y)
     if (!layers.length) return c.json({ error: `O catálogo oficial não publica camada ENRC-${family === 'alta' ? 'H' : 'L'}`, code: 'camada_ausente' }, 404)
     const query = new URLSearchParams({
       SERVICE: 'WMS', VERSION: '1.1.1', REQUEST: 'GetMap', LAYERS: layers.map(layer => layer.name).join(','),
       STYLES: '', SRS: 'EPSG:3857', BBOX: xyzBbox(z, x, y), WIDTH: '256', HEIGHT: '256', FORMAT: 'image/png', TRANSPARENT: 'TRUE',
       EXCEPTIONS: 'application/vnd.ogc.se_xml',
     })
-    const controller = new AbortController()
-    const timeout = setTimeout(() => controller.abort(), 12_000)
-    let data: ArrayBuffer
-    try {
-      const upstream = await fetch(`${GEOAISWEB_WMS}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
-      if (!upstream.ok) throw new Error('GeoServer GetMap respondeu HTTP ' + upstream.status)
-      const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
-      if (contentType !== 'image/png') throw new Error('GeoServer não retornou image/png')
-      data = await upstream.arrayBuffer()
-      const signature = new Uint8Array(data, 0, Math.min(data.byteLength, 8))
-      if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => signature[index] === byte)) {
-        throw new Error('GeoServer não retornou um PNG válido')
+    let data: ArrayBuffer | undefined
+    let lastError: unknown
+    const endpoints = [...new Set([catalog.endpoint ?? GEOAISWEB_WMS, ...WMS_ENDPOINTS])]
+    for (const endpoint of endpoints) {
+      const controller = new AbortController()
+      const timeout = setTimeout(() => controller.abort(), 20_000)
+      try {
+        const upstream = await fetch(`${endpoint}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
+        if (!upstream.ok) throw new Error('GeoServer GetMap respondeu HTTP ' + upstream.status)
+        if (upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase() !== 'image/png') throw new Error('GeoServer não retornou image/png')
+        const body = await upstream.arrayBuffer()
+        const signature = new Uint8Array(body, 0, Math.min(body.byteLength, 8))
+        if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => signature[index] === byte)) throw new Error('GeoServer não retornou um PNG válido')
+        data = body
+        break
+      } catch (error) {
+        lastError = error
+      } finally {
+        clearTimeout(timeout)
       }
-    } finally {
-      clearTimeout(timeout)
     }
+    if (!data) throw lastError
     const response = new Response(data, { headers: {
       'Content-Type': 'image/png', 'Cache-Control': `public, max-age=${TILE_CACHE_SECONDS}`,
       'X-Map-Source': 'GeoAISWEB/DECEA', 'X-Chart-Family': family,
@@ -147,7 +174,7 @@ routes.get('/api/cartas/camadas', async c => {
     if (!(await checkRateLimit(c as any, `geoaisweb:catalog:${clientIp(c as any)}`, 30))) return c.json({ error: 'Limite de consultas excedido' }, 429)
     const catalog = await getCatalog()
     return c.json({
-      source: 'GeoAISWEB/DECEA WMS', endpoint: GEOAISWEB_WMS, authRequired: false, supports3857: catalog.supports3857,
+      source: 'GeoAISWEB/DECEA WMS', endpoint: catalog.endpoint ?? GEOAISWEB_WMS, authRequired: false, supports3857: catalog.supports3857,
       updatedAt: catalog.fetchedAt, validity: null,
       layers: { alta: catalog.layers.filter(layer => layer.family === 'alta'), baixa: catalog.layers.filter(layer => layer.family === 'baixa') },
       available: { alta: catalog.layers.some(layer => layer.family === 'alta'), baixa: catalog.layers.some(layer => layer.family === 'baixa') },
