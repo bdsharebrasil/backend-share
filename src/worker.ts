@@ -2921,6 +2921,31 @@ app.get('/api/gestor/gestao-colaborador/:id/foto', async c => {
   return new Response(object.body, { headers: { 'Content-Type': object.httpMetadata?.contentType || 'image/jpeg', 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
 })
 
+app.post('/api/gestor/gestao-colaborador/:id/foto', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  const userId = c.req.param('id')
+  const perfil = await c.env.SHARE_DB.prepare("SELECT id, url_avatar FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, 'colaborador')) = 'colaborador'").bind(userId).first<{ id: string; url_avatar: string | null }>()
+  if (!perfil) return c.notFound()
+  const formData = await parseColaboradorUploadForm(c)
+  if (!formData) return c.json({ error: 'arquivo_excede_10mb' }, 413)
+  const fileValue = formData.get('foto') as unknown
+  if (!fileValue || typeof fileValue !== 'object' || !('type' in fileValue) || !('size' in fileValue)) return c.json({ error: 'foto_obrigatoria' }, 400)
+  const file = fileValue as File
+  if (!file.size) return c.json({ error: 'arquivo_vazio' }, 400)
+  if (!file.type.startsWith('image/')) return c.json({ error: 'foto_invalida' }, 415)
+  let caminho: string | null = null
+  try {
+    caminho = await salvarArquivoColaborador(c, userId, file, 'avatar_profiles')
+    await c.env.SHARE_DB.prepare('UPDATE user_profiles SET url_avatar = ?1, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?2').bind(caminho, userId).run()
+    if (perfil.url_avatar && !/^https?:\/\//i.test(perfil.url_avatar)) await bucketParaChaveColaborador(c, perfil.url_avatar).delete(perfil.url_avatar).catch(() => undefined)
+    return c.json({ foto_url: `/api/gestor/gestao-colaborador/${encodeURIComponent(userId)}/foto`, key: caminho })
+  } catch (error: any) {
+    if (caminho) await bucketColaborador(c).delete(caminho).catch(() => undefined)
+    return c.json({ error: error?.message || 'falha_ao_salvar_foto' }, 400)
+  }
+})
+
 app.post('/api/gestor/gestao-colaborador/:id/documentos', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
