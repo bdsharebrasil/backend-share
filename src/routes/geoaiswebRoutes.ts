@@ -7,7 +7,7 @@ type Family = 'alta' | 'baixa'
 type Layer = { name: string; title: string; family: Family }
 type Catalog = { layers: Layer[]; supports3857: boolean; fetchedAt: string }
 
-export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/wms'
+export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ows'
 const CACHE_ORIGIN = 'https://worker-cache.share-brasil.invalid'
 const CAPABILITIES_CACHE = CACHE_ORIGIN + '/geoaisweb/v2/capabilities'
 const MAX_ZOOM = 18
@@ -58,7 +58,7 @@ async function getCatalog(): Promise<Catalog> {
     try {
       const url = new URL(GEOAISWEB_WMS)
       url.search = new URLSearchParams({ service: 'WMS', version: '1.1.1', request: 'GetCapabilities' }).toString()
-      const response = await fetch(url, { signal: controller.signal, headers: { Accept: 'text/xml,application/xml' } })
+      const response = await fetch(url, { signal: controller.signal, headers: { Accept: 'text/xml,application/xml', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
       if (!response.ok) throw new Error('GeoServer GetCapabilities respondeu HTTP ' + response.status)
       const catalog = parseCatalog(await response.text())
       if (!catalog.supports3857) throw new Error('O catálogo oficial não publica camadas ENRC em EPSG:3857')
@@ -117,7 +117,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
     const timeout = setTimeout(() => controller.abort(), 12_000)
     let data: ArrayBuffer
     try {
-      const upstream = await fetch(`${GEOAISWEB_WMS}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png' } })
+      const upstream = await fetch(`${GEOAISWEB_WMS}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
       if (!upstream.ok) throw new Error('GeoServer GetMap respondeu HTTP ' + upstream.status)
       const contentType = upstream.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase()
       if (contentType !== 'image/png') throw new Error('GeoServer não retornou image/png')
