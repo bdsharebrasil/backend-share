@@ -47,6 +47,9 @@ jobs:
       - name: Type-check
         run: pnpm type-check
 
+      - name: Testes de calendário e filtro de período
+        run: node --import tsx --test tests/agendamentoPeriodoListagem.test.mjs tests/agendamentoDelete.test.mjs
+
       - name: Verificar integração de cartas sem depender da rede externa
         run: node --import tsx --test tests/geoaisweb*.test.mjs tests/verificar-cartas-enrc.test.mjs
 

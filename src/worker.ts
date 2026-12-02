@@ -45,6 +45,7 @@ import { validateWorkerSchema } from './lib/schema'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from './lib/flightStatus'
 import { escapeHtml } from './lib/format'
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento } from './lib/schedule'
+import { AGENDAMENTO_SOBREPOE_PERIODO_SQL } from './lib/agendamentoPeriodoSql'
 import { checkRateLimit, clientIp } from './lib/cache'
 import { normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
 import { nextPortalFlightSequence } from './lib/flightSequence'
@@ -1699,7 +1700,7 @@ app.get('/api/interno/agendamento', async c => {
           j.numero_jornada DESC, p.numero DESC, p.id DESC
         LIMIT 1
       )
-      WHERE s.excluida_em IS NULL AND date(s.data_agendada) BETWEEN ?1 AND ?2
+      WHERE s.excluida_em IS NULL AND ${AGENDAMENTO_SOBREPOE_PERIODO_SQL}
       ORDER BY date(s.data_agendada), s.horario_previsto_agendamento, s.criado_em`).bind(inicio, fim).all().catch(error => { log.error('[agendamento] lançamentos indisponíveis', error); return { results: [] } }),
     db.prepare(`SELECT a.*, p.categoria AS performance_categoria, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.teto_servico_ft AS performance_teto_servico_ft, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm
       FROM aeronave a
