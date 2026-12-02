@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { buildLancamentoSemRateioPredicate } from "../src/financeiro/dashboardCotistaRoutes.ts";
+import { buildLancamentoSemRateioPredicate, dashboardCotistaRoutes } from "../src/financeiro/dashboardCotistaRoutes.ts";
 import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from "../src/financeiro/cotistaDashboard.ts";
 
 const source = await readFile(new URL("../src/financeiro/dashboardCotistaRoutes.ts", import.meta.url), "utf8");
@@ -232,4 +232,40 @@ test("cópia de cobrança do relatório não reaparece como despesa além do cus
   const predicate = buildLancamentoSemRateioPredicate(schema);
   assert.match(predicate, /RELATORIO_DESPESA_VIAGEM/);
   assert.match(predicate, /:LANCAMENTO_CLIENTE/);
+});
+
+test("balanço resolve documentos, aeronaves, fornecedores e pagadores acima do limite de parâmetros do D1", async () => {
+  const lancamentos = Array.from({ length: 125 }, (_, i) => ({
+    id: `lancamento-${i}`, aeronave_id: `aeronave-${i}`, fornecedor_id: `fornecedor-${i}`,
+    pago_por: `pagador-${i}`, origem_rateio: "lancamentos", data: "2026-12-02",
+  }));
+  const consultasComIds = [];
+  const db = {
+    prepare(sql) {
+      const executar = (...params) => {
+        assert.ok(params.length <= 100, "D1 rejeita mais de 100 parâmetros em uma consulta");
+        if (sql.includes("pragma_table_info")) {
+          return { results: sql.includes("'lancamentos'") ? [{ name: "comprovante_url" }] : [] };
+        }
+        if (sql.includes("FROM rateio_despesas r")) return { results: lancamentos };
+        assert.equal(params.length, 1);
+        assert.match(sql, /json_each\(\?[1]?\)/);
+        const ids = JSON.parse(params[0]);
+        assert.equal(ids.length, lancamentos.length);
+        consultasComIds.push(sql);
+        return { results: ids.map((id) => ({
+          id, comprovante_url: "/comprovante.pdf", matricula_registro: "PR-ABC",
+          nome_completo: "Fornecedor", nome: "Pagador",
+        })) };
+      };
+      return { all: async () => executar(), bind: (...params) => ({ all: async () => executar(...params) }) };
+    },
+  };
+  const resposta = await dashboardCotistaRoutes.request("/balanco", {}, { SHARE_DB: db });
+  assert.equal(resposta.status, 200);
+  assert.equal(consultasComIds.length, 4);
+  const dados = await resposta.json();
+  assert.equal(dados.lancamentos.length, 125);
+  assert.equal(dados.lancamentos[124].pagoPor, "Pagador");
+  assert.equal(dados.lancamentos[124].documentos[0].url, "/comprovante.pdf");
 });

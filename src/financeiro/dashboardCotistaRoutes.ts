@@ -1,6 +1,6 @@
 import { carregarDadosBalancoMensal } from './balancoMensalRoutes'
 import { carregarBalancoOperacional } from './balancoOperacional'
-import { Hono } from 'hono'
+import { Hono, type Context } from 'hono'
 import {
   holdingMovementColumn,
   loadSchema,
@@ -52,7 +52,7 @@ function documentosVinculados(anexosJson: unknown, campos: Array<{ nome: string;
   })
 }
 
-dashboardCotistaRoutes.get('/cotista/dashboard', async (c) => {
+async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Variables }>) {
   try {
     const db = c.env.SHARE_DB
     const schema = await loadSchema(db)
@@ -222,7 +222,7 @@ dashboardCotistaRoutes.get('/cotista/dashboard', async (c) => {
     const comprovantesPorLancamento = new Map<string, string>()
     const idsLancamentosDocumentos = [...new Set(rows.map(row => String(row.lancamento_id ?? (row.origem_rateio === 'lancamentos' ? row.id : '')).trim()).filter(Boolean))]
     if (idsLancamentosDocumentos.length && schema.get('lancamentos')?.has('comprovante_url')) {
-      const comprovantes = await listar(db, `SELECT id, comprovante_url FROM lancamentos WHERE id IN (${idsLancamentosDocumentos.map(() => '?').join(', ')})`, ...idsLancamentosDocumentos)
+      const comprovantes = await listar(db, `SELECT id, comprovante_url FROM lancamentos WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(idsLancamentosDocumentos))
       for (const item of comprovantes) if (item.comprovante_url) comprovantesPorLancamento.set(String(item.id), String(item.comprovante_url))
     }
     const rowsComDocumentos = rows.map((row) => ({
@@ -240,13 +240,13 @@ dashboardCotistaRoutes.get('/cotista/dashboard', async (c) => {
     const aeronaveIds = [...new Set(rowsParaExibicao.map(row => String(row.aeronave_id ?? '').trim()).filter(Boolean))]
     const aeronavesPorId = new Map<string, string>()
     if (aeronaveIds.length) {
-      const aeronaves = await listar(db, `SELECT id, matricula_registro FROM aeronave WHERE id IN (${aeronaveIds.map(() => '?').join(', ')})`, ...aeronaveIds)
+      const aeronaves = await listar(db, `SELECT id, matricula_registro FROM aeronave WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(aeronaveIds))
       aeronaves.forEach(row => { if (row.id && row.matricula_registro) aeronavesPorId.set(String(row.id), String(row.matricula_registro)) })
     }
     const fornecedorIds = [...new Set(rowsParaExibicao.map(row => String(row.fornecedor_id ?? '').trim()).filter(Boolean))]
     const fornecedoresPorId = new Map<string, string>()
     if (fornecedorIds.length) {
-      const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (${fornecedorIds.map(() => '?').join(', ')})`, ...fornecedorIds)
+      const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(fornecedorIds))
       fornecedores.forEach(row => { if (row.id && row.nome_completo) fornecedoresPorId.set(String(row.id), String(row.nome_completo)) })
     }
     const [movimentosHolding, sociosHolding, rateiosHolding] = aeronaveId
@@ -287,14 +287,13 @@ dashboardCotistaRoutes.get('/cotista/dashboard', async (c) => {
     const idsPagadores = [...new Set(rows.flatMap(row => [row.pago_por]).map(value => String(value ?? '').trim()).filter(Boolean))]
     const nomesPagadores = new Map<string, string>()
     if (idsPagadores.length) {
-      const placeholders = idsPagadores.map(() => '?').join(', ')
       const pagadores = await listar(db, `
         SELECT ca.id, COALESCE(NULLIF(cl.razao_social, ''), NULLIF(hs.nome, ''), ca.codigo_cliente) AS nome
         FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id
-        LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${placeholders})
-        UNION ALL SELECT id, razao_social AS nome FROM cliente WHERE id IN (${placeholders})
-        UNION ALL SELECT id, nome FROM hold_socios WHERE id IN (${placeholders})
-      `, ...idsPagadores, ...idsPagadores, ...idsPagadores)
+        LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (SELECT value FROM json_each(?1))
+        UNION ALL SELECT id, razao_social AS nome FROM cliente WHERE id IN (SELECT value FROM json_each(?1))
+        UNION ALL SELECT id, nome FROM hold_socios WHERE id IN (SELECT value FROM json_each(?1))
+      `, JSON.stringify(idsPagadores))
       for (const pagador of pagadores) if (pagador.nome) nomesPagadores.set(String(pagador.id), String(pagador.nome))
     }
     const nomePagador = (value: unknown) => {
@@ -386,7 +385,10 @@ dashboardCotistaRoutes.get('/cotista/dashboard', async (c) => {
       : []
     return c.json({ balanco_fontes: balancoFontes, balanco_detalhado_erro: balancoDetalhadoErro, balanco_operacional: balancoOperacional, emprestimos_aeronave: emprestimosAeronave, balanco_escopo: cotistaId ? 'cotista' : aeronaveId ? 'aeronave' : 'geral', lancamentos, ...compensacao, holdings, movimentos_holding: extratoHolding, medias, medias_mensais: mediasMensais, resumo: { entradas, saidas, saldo: entradas - saidas, custo_rateado: [...porMes.values()].reduce((total, item) => total + item.custoRateado, 0), pendentes: lancamentos.filter(row => ['EM_ABERTO', 'EM_ATRASO'].includes(String(row.status).toUpperCase())).length, media_mensal: porMes.size ? saidas / porMes.size : 0, media_lancamento: lancamentos.length ? saidas / lancamentos.length : 0 }, fechamento_mensal: [...porMes.values()].sort((a, b) => a.mes.localeCompare(b.mes)), ranking_gastos: [...porCategoria.entries()].map(([categoria, value]) => ({ categoria, ...value })).sort((a, b) => b.valor - a.valor), ranking_cotistas: [] })
   } catch (error) { return errorResponse(c, error) }
-})
+}
+
+dashboardCotistaRoutes.get('/cotista/dashboard', consultarBalanco)
+dashboardCotistaRoutes.get('/balanco', consultarBalanco)
 
 dashboardCotistaRoutes.get('/cotista/relatorio-geral', async (c) => {
   try {
@@ -457,10 +459,4 @@ dashboardCotistaRoutes.get('/cotista/voos-emprestimos', async (c) => {
     const rows = await listar(c.env.SHARE_DB, `SELECT a.id, a.numero_voo, a.data, a.trecho, a.local, a.litros, a.valor_total, a.status, a.numero_comanda, a.numero_nf, a.aeronave_id, ar.matricula_registro, ar.fabricante, ar.modelo, COALESCE(ad.designativo_icao, a.local) AS local_icao FROM abastecimentos a LEFT JOIN aeronave ar ON ar.id = a.aeronave_id LEFT JOIN aerodromo ad ON ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) WHERE ${filtros.join(' AND ')} ORDER BY date(a.data) DESC, a.id DESC`, ...params)
     return c.json({ voos_emprestimos: rows })
   } catch (error) { return errorResponse(c, error) }
-})
-
-dashboardCotistaRoutes.get('/balanco', async (c) => {
-  const url = new URL(c.req.url)
-  url.pathname = '/cotista/dashboard'
-  return dashboardCotistaRoutes.fetch(new Request(url, c.req.raw), c.env, c.executionCtx)
 })

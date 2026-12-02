@@ -15,6 +15,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const status = c.req.query('status')
   const cotistaId = c.req.query('cotistaId')
   const fornecedorId = c.req.query('fornecedorId')
+  const movimentoHoldingId = c.req.query('movimentoHoldingId')
   const vencidasAte = c.req.query('vencidasAte')
   const incluirReembolsos = c.req.query('incluirReembolsos') === 'true'
   const filtros: string[] = []
@@ -49,6 +50,10 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
       filtros.push('COALESCE(l.reembolsavel, 0) = 0')
       filtros.push("UPPER(COALESCE(cp.categoria_nome, '')) NOT LIKE '%REEMBOLS%'")
     }
+  }
+  if (movimentoHoldingId && table === 'contas_areceber') {
+    filtros.push("cr.movimentos_id = ? AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'")
+    params.push(movimentoHoldingId)
   }
   if (table === 'contas_areceber') filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'ENTRADA')) IN ('ENTRADA', 'RECEITA', 'ENTRADA REEMBOLSO'))")
   if (status) { filtros.push(`${alias}.status = ?`); params.push(status) }
