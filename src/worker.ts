@@ -797,10 +797,11 @@ app.post('/api/upload', async (c) => {
     const mime = file.type.toLowerCase() || mimePorExtensao[extensao] || ''
     if (uploadAeronave && !['image/jpeg', 'image/png', 'image/webp'].includes(mime)) return c.json({ error: 'Formato inválido. Envie JPG, JPEG, PNG ou WEBP.' }, 400)
     const ext = uploadAeronave ? (mime === 'image/jpeg' ? 'jpg' : mime === 'image/png' ? 'png' : 'webp') : extensao || 'bin'
-    const pasta = uploadAeronave ? `aeronaves/images/${usuario!.id}` : folder
+    const pasta = uploadAeronave ? `avatar-aeronaves/${usuario!.id}` : folder
     const key = `${pasta}/${Date.now()}-${uuid().slice(0, 8)}.${ext}`
 
-    const bucket = uploadAeronave ? c.env.AVATAR_AERONAVES : c.env.FILES
+    const bucket = uploadAeronave ? c.env.SHARE_FILES : c.env.FILES
+    if (!bucket) return c.json({ error: 'Armazenamento indisponível' }, 503)
     const contentType = uploadAeronave ? mimePorExtensao[ext] : file.type || 'application/octet-stream'
     await bucket.put(key, await file.arrayBuffer(), {
       httpMetadata: { contentType },
@@ -828,8 +829,13 @@ app.post('/api/upload', async (c) => {
 
 app.get('/api/sharebrasil/aeronave-imagem', async c => {
   const key = String(c.req.query('key') || '')
-  if (!/^aeronaves\/images\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key)) return c.notFound()
-  const object = await c.env.AVATAR_AERONAVES.get(key)
+  if (!/^(?:avatar-aeronaves|aeronaves\/images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key)) return c.notFound()
+  const legado = key.startsWith('aeronaves/images/')
+  let object = await c.env.SHARE_FILES?.get(key)
+  if (!object && legado) {
+    // TEMPORÁRIO: remover após migração
+    object = await c.env.AVATAR_AERONAVES.get(key)
+  }
   if (!object) return c.notFound()
   const headers = new Headers()
   object.writeHttpMetadata(headers)
