@@ -14,16 +14,17 @@ function banco() {
     },
     async batch(queries) { sqlite.exec('BEGIN'); try { const result = []; for (const q of queries) result.push(await q.run()); sqlite.exec('COMMIT'); return result; } catch (e) { sqlite.exec('ROLLBACK'); throw e; } },
   };
-  sqlite.exec(`CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, holding_id TEXT, descricao TEXT, fluxo TEXT, valor_centavos INTEGER, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, conta_bancaria_id TEXT, status TEXT, atualizado_em TEXT);
+  sqlite.exec(`CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, holding_id TEXT, descricao TEXT, fluxo TEXT, valor_centavos INTEGER, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, conta_bancaria_id TEXT, status TEXT, atualizado_em TEXT, pago_diretamente INTEGER DEFAULT 0);
     CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, holding_id TEXT, tipo_caixa TEXT);
-    CREATE TABLE rateio_hold (id TEXT PRIMARY KEY, movimento_id TEXT, valor_rateado_centavos INTEGER, valor_total_centavos INTEGER, valor_pago_real_centavos INTEGER, descricao_despesa TEXT, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, observacoes TEXT, status TEXT, atualizado_em TEXT);
+    CREATE TABLE rateio_hold (id TEXT PRIMARY KEY, movimento_id TEXT, valor_rateado_centavos INTEGER, valor_total_centavos INTEGER, valor_pago_real_centavos INTEGER, descricao_despesa TEXT, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, observacoes TEXT, status TEXT, atualizado_em TEXT, pago_diretamente INTEGER DEFAULT 0);
     CREATE TABLE lancamentos (id TEXT PRIMARY KEY, descricao TEXT, fluxo TEXT, tipo_caixa TEXT, valor_centavos INTEGER, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, conta_bancaria_id TEXT, comprovante_url TEXT, categoria_nome TEXT, categoria_share_id TEXT, status TEXT);
     CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, cotista_id TEXT, colaborador_id TEXT, descricao TEXT, valor_centavos INTEGER, data_vencimento TEXT, data_pagamento TEXT, banco_pagamento TEXT, comprovante_pagamento_url TEXT, categoria_id TEXT, categoria_nome TEXT, origem_tipo TEXT, status TEXT, atualizado_em TEXT);
     CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, cotista_id TEXT, descricao TEXT, valor_centavos INTEGER, data_vencimento TEXT, data_recebimento TEXT, data_pagamento TEXT, banco_recebimento TEXT, comprovante_recebimento_url TEXT, categoria_id TEXT, categoria_nome TEXT, origem_tipo TEXT, status TEXT, atualizado_em TEXT);
     INSERT INTO contas_bancarias VALUES ('h-bank', 'h', 'HOLDING'), ('other-bank', 'other', 'HOLDING'), ('s-bank', NULL, 'SHARE');
-    INSERT INTO movimentos_holding VALUES ('m', 'h', 'Despesa', 'SAIDA', 10000, '2026-12-01', '2026-12-05', '2026-12-02', 'h-bank', 'PAGO', NULL);
+    INSERT INTO movimentos_holding (id, holding_id, descricao, fluxo, valor_centavos, data_emissao, data_vencimento, data_pagamento, conta_bancaria_id, status, atualizado_em)
+      VALUES ('m', 'h', 'Despesa', 'SAIDA', 10000, '2026-12-01', '2026-12-05', '2026-12-02', 'h-bank', 'PAGO', NULL);
     INSERT INTO rateio_hold (id, movimento_id, valor_rateado_centavos, valor_total_centavos, valor_pago_real_centavos, status) VALUES ('r1', 'm', 5000, 10000, 5000, 'PAGO'), ('r2', 'm', 5000, 10000, 5000, 'PAGO');
-    INSERT INTO contas_apagar (id, movimentos_id, descricao, valor_centavos, status) VALUES ('holding-pay', 'm', 'Despesa', 10000, 'PAGO');`);
+    INSERT INTO contas_apagar (id, movimentos_id, descricao, valor_centavos, status, banco_pagamento) VALUES ('holding-pay', 'm', 'Despesa', 10000, 'PAGO', 'h-bank');`);
   return { db, sqlite };
 }
 
@@ -49,6 +50,17 @@ test('holding permite corrigir metadados de pagamento Share preservando a conta 
   sqlite.exec("UPDATE movimentos_holding SET conta_bancaria_id = 's-bank' WHERE id = 'm'");
   await editarMovimentoHolding(db, 'm', { descricao: 'Pago pela Share', conta_bancaria_id: 's-bank' });
   assert.equal(sqlite.prepare("SELECT conta_bancaria_id FROM movimentos_holding WHERE id = 'm'").get().conta_bancaria_id, 's-bank');
+});
+
+test('movimento pago permite mudar para pagamento direto sem conta da holding e sincroniza os rateios', async () => {
+  const { db, sqlite } = banco();
+  await editarMovimentoHolding(db, 'm', { pago_diretamente: true, data_pagamento: '2026-12-02' });
+  const movimento = sqlite.prepare("SELECT pago_diretamente, conta_bancaria_id, status FROM movimentos_holding WHERE id = 'm'").get();
+  assert.equal(movimento.pago_diretamente, 1);
+  assert.equal(movimento.conta_bancaria_id, null);
+  assert.equal(movimento.status, 'PAGO');
+  assert.deepEqual(sqlite.prepare('SELECT pago_diretamente FROM rateio_hold ORDER BY id').all().map(row => row.pago_diretamente), [1, 1]);
+  assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE id = 'holding-pay'").get().banco_pagamento, null);
 });
 
 test('rateio parcialmente pago impede recálculo silencioso do total', async () => {
