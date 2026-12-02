@@ -1829,40 +1829,70 @@ app.patch('/api/interno/agendamento/:id', async c => {
   const atual = await db.prepare('SELECT * FROM solicitacoes_reserva_voo WHERE id = ?1').bind(id).first<any>()
   if (!atual) return c.notFound()
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const origem = body.origem === undefined ? String(atual.origem || '').trim().toUpperCase() : String(body.origem || '').trim().toUpperCase()
-  const destino = body.destino === undefined ? String(atual.destino || '').trim().toUpperCase() : String(body.destino || '').trim().toUpperCase()
-  const dataAgendada = body.data_agendada === undefined ? String(atual.data_agendada || '').slice(0, 10) : String(body.data_agendada || '').trim()
-  if (!origem || !destino || !/^\d{4}-\d{2}-\d{2}$/.test(dataAgendada)) return c.json({ error: 'rota_e_periodo_invalidos' }, 400)
-  const dataFimAtual = new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (Math.max(1, Number(atual.dias_duracao) || 1) - 1) * 86_400_000).toISOString().slice(0, 10)
-  const dataFim = body.data_fim === undefined ? dataFimAtual : String(body.data_fim || '').trim()
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(dataFim) || dataFim < dataAgendada) return c.json({ error: 'rota_e_periodo_invalidos' }, 400)
-  const aeronaveId = body.aeronave_id === undefined ? atual.aeronave_id : String(body.aeronave_id || '').trim()
-  const aeronave = await db.prepare('SELECT id FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ id: string }>()
-  if (!aeronave) return c.json({ error: 'aeronave_nao_disponivel' }, 409)
-  const horarioEnviado = body.horario_previsto_agendamento === undefined ? atual.horario_previsto_agendamento : body.horario_previsto_agendamento
-  const horarioPrevisto = horarioEnviado ? normalizarHorarioAgendamento(dataAgendada, horarioEnviado) : null
-  if (horarioEnviado && !horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
-  const numeroPassageiros = body.numero_passageiros === undefined ? Number(atual.numero_passageiros || 1) : Number(body.numero_passageiros)
-  if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1) return c.json({ error: 'numero_passageiros_invalido' }, 400)
-  const passageiros=body.passageiros===undefined?parseNomesPassageiros(atual.passageiros_json):body.passageiros
-  if (!Array.isArray(passageiros) || passageiros.length && !validarNomesPassageiros(passageiros,numeroPassageiros).ok) return c.json({error:'Confira a quantidade e os nomes dos passageiros.'},400)
-  const pilotoId = body.piloto_id === undefined ? atual.piloto_id : String(body.piloto_id || '').trim() || null
-  const copilotoId = body.copiloto_id === undefined ? atual.copiloto_id : String(body.copiloto_id || '').trim() || null
-  if (pilotoId && copilotoId && pilotoId === copilotoId) return c.json({ error: 'tripulantes_iguais' }, 400)
-  for (const assigned of [pilotoId, copilotoId].filter((value): value is string => Boolean(value))) {
-    if (!(await buscarTripulante(c, assigned))) return c.json({ error: 'tripulante_nao_encontrado', tripulante_id: assigned }, 400)
-    const eligibility = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
-    if (eligibility) return c.json({ error: eligibility, tripulante_id: assigned }, 409)
-  }
-  const diasDuracao = calcularDiasPeriodoAgendamento(dataAgendada, dataFim)
-  if (!diasDuracao) return c.json({ error: 'periodo_invalido' }, 400)
-  await db.prepare(`UPDATE solicitacoes_reserva_voo SET aeronave_id = ?, origem = ?, destino = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, passageiros_json = ?, piloto_id = ?, copiloto_id = ?, observacoes = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
-    aeronaveId, origem, destino, dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, JSON.stringify(passageiros), pilotoId, copilotoId,
-    body.observacoes === undefined ? atual.observacoes : String(body.observacoes || '').trim() || null, id,
-  ).run()
-  return c.json({ success: true, id, data_agendada: dataAgendada, data_fim: dataFim, dias_duracao: diasDuracao, horario_previsto_agendamento: horarioPrevisto, numero_passageiros: numeroPassageiros, aeronave_id: aeronaveId, piloto_id: pilotoId, copiloto_id: copilotoId })
-})
+  const keys = Object.keys(body || {})
+  if (!keys.length) return c.json({ success: true, id })
+  const updates: string[] = []
+  const values: any[] = []
+  const set = (column: string, value: any) => { updates.push(`${column} = ?`); values.push(value) }
+  const has = (key: string) => Object.prototype.hasOwnProperty.call(body, key)
 
+  const origem = has('origem') ? String(body.origem || '').trim().toUpperCase() : String(atual.origem || '').trim().toUpperCase()
+  const destino = has('destino') ? String(body.destino || '').trim().toUpperCase() : String(atual.destino || '').trim().toUpperCase()
+  const dataAgendada = has('data_agendada') ? String(body.data_agendada || '').trim() : String(atual.data_agendada || '').slice(0, 10)
+  const dataFoiAlterada = has('data_agendada') || has('data_fim')
+  const dataFimAtual = new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (Math.max(1, Number(atual.dias_duracao) || 1) - 1) * 86_400_000).toISOString().slice(0, 10)
+  const dataFim = has('data_fim') ? String(body.data_fim || '').trim() : dataFimAtual
+  if ((has('origem') || has('destino') || dataFoiAlterada) && (!origem || !destino || !/^\d{4}-\d{2}-\d{2}$/.test(dataAgendada) || !/^\d{4}-\d{2}-\d{2}$/.test(dataFim) || dataFim < dataAgendada)) {
+    return c.json({ error: 'rota_e_periodo_invalidos' }, 400)
+  }
+  if (has('aeronave_id')) {
+    const aeronaveId = String(body.aeronave_id || '').trim()
+    const aeronave = aeronaveId ? await db.prepare('SELECT id FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ id: string }>() : null
+    if (!aeronave) return c.json({ error: 'aeronave_nao_disponivel' }, 409)
+    set('aeronave_id', aeronaveId)
+  }
+  if (has('origem')) set('origem', origem)
+  if (has('destino')) set('destino', destino)
+  if (has('data_agendada')) set('data_agendada', dataAgendada)
+  if (has('data_fim') || has('data_agendada')) {
+    const diasDuracao = calcularDiasPeriodoAgendamento(dataAgendada, dataFim)
+    if (!diasDuracao) return c.json({ error: 'periodo_invalido' }, 400)
+    set('dias_duracao', diasDuracao)
+  }
+  if (has('horario_previsto_agendamento')) {
+    const horarioEnviado = body.horario_previsto_agendamento
+    const horarioPrevisto = horarioEnviado ? normalizarHorarioAgendamento(dataAgendada, horarioEnviado) : null
+    if (horarioEnviado && !horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
+    set('horario_previsto_agendamento', horarioPrevisto)
+  }
+  if (has('numero_passageiros')) {
+    const numeroPassageiros = Number(body.numero_passageiros)
+    if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1) return c.json({ error: 'numero_passageiros_invalido' }, 400)
+    set('numero_passageiros', numeroPassageiros)
+  }
+  if (has('passageiros')) {
+    const numeroPassageiros = has('numero_passageiros') ? Number(body.numero_passageiros) : Number(atual.numero_passageiros || 1)
+    const passageiros = body.passageiros
+    if (!Array.isArray(passageiros) || (passageiros.length && !validarNomesPassageiros(passageiros, numeroPassageiros).ok)) {
+      return c.json({ error: 'Confira a quantidade e os nomes dos passageiros.' }, 400)
+    }
+    set('passageiros_json', JSON.stringify(passageiros))
+  }
+  const pilotoId = has('piloto_id') ? String(body.piloto_id || '').trim() || null : atual.piloto_id
+  const copilotoId = has('copiloto_id') ? String(body.copiloto_id || '').trim() || null : atual.copiloto_id
+  for (const [key, assigned] of [['piloto_id', pilotoId], ['copiloto_id', copilotoId]] as const) {
+    if (has(key) && assigned && !(await buscarTripulante(c, assigned))) {
+      return c.json({ error: 'tripulante_nao_encontrado', tripulante_id: assigned }, 400)
+    }
+  }
+  if (has('piloto_id')) set('piloto_id', pilotoId)
+  if (has('copiloto_id')) set('copiloto_id', copilotoId)
+  if (has('observacoes')) set('observacoes', String(body.observacoes || '').trim() || null)
+  if (!updates.length) return c.json({ success: true, id })
+  updates.push('atualizado_em = CURRENT_TIMESTAMP')
+  await db.prepare(`UPDATE solicitacoes_reserva_voo SET ${updates.join(', ')} WHERE id = ?`).bind(...values, id).run()
+  return c.json({ success: true, id })
+})
 app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   await garantirTabelaDisponibilidadeTripulacao(c)
