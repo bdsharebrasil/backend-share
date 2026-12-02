@@ -46,6 +46,7 @@ import { escapeHtml } from './lib/format'
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento } from './lib/schedule'
 import { checkRateLimit, clientIp } from './lib/cache'
 import { normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
+import { nextPortalFlightSequence } from './lib/flightSequence'
 import { uuid, arrayBufferToBase64 } from './lib/strings'
 import { prepararFechamentoMensal } from './lib/pontoServico'
 import { shareBrasilPontoRoutes } from './routes/shareBrasilPontoRoutes'
@@ -1497,16 +1498,8 @@ async function garantirTabelaSequenciaVoos(c: Context<{ Bindings: Bindings }>): 
   await validateWorkerSchema(c, [{ table: 'voo_sequencia_cotista', columns: ['cotista_key', 'ultimo_numero'] }])
 }
 
-async function portalNextFlightSequence(c: Context<{ Bindings: Bindings }>, cotistaKey: string): Promise<number> {
-  const sequence = await c.env.SHARE_DB.prepare(`INSERT INTO voo_sequencia_cotista (cotista_key, ultimo_numero) VALUES (?1, 1)
-    ON CONFLICT(cotista_key) DO UPDATE SET ultimo_numero = ultimo_numero + 1
-    RETURNING ultimo_numero`).bind(cotistaKey).first<{ ultimo_numero: number }>()
-  if (!sequence) throw new Error('flight_sequence_not_initialized')
-  return sequence.ultimo_numero
-}
-
-async function portalFlightSequence(c: Context<{ Bindings: Bindings }>, clientCode: string, cotistaKey: string): Promise<string> {
-  const sequence = await portalNextFlightSequence(c, cotistaKey)
+async function portalFlightSequence(c: Context<{ Bindings: Bindings }>, clientCode: string): Promise<string> {
+  const sequence = await nextPortalFlightSequence(c.env.SHARE_DB, clientCode)
   const codigo = clientCode.trim().toUpperCase().slice(0, 3)
   const ano = String(new Date().getFullYear()).slice(-2)
   return `${codigo}-${String(sequence).padStart(4, '0')}/${ano}`
@@ -1517,10 +1510,10 @@ function portalAircraftSuffix(registration: string | null | undefined): string {
   return normalized.replace(/^PR/, '').slice(-3) || 'AER'
 }
 
-async function portalLoanFlightSequence(c: Context<{ Bindings: Bindings }>, clientCode: string, registration: string | null | undefined, cotistaKey: string): Promise<string> {
+async function portalLoanFlightSequence(c: Context<{ Bindings: Bindings }>, clientCode: string, registration: string | null | undefined): Promise<string> {
   const codigo = clientCode.trim().toUpperCase().slice(0, 3)
   const ano = String(new Date().getFullYear()).slice(-2)
-  const sequence = await portalNextFlightSequence(c, cotistaKey)
+  const sequence = await nextPortalFlightSequence(c.env.SHARE_DB, clientCode)
   return `${codigo}-${portalAircraftSuffix(registration)}${String(sequence).padStart(3, '0')}/${ano}`
 }
 
@@ -1974,10 +1967,9 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
     }, 409)
   }
 
-  const cotistaKey = cotista.socio_id ? `socio:${cotista.socio_id}` : `cliente:${reservation.cliente_id}`
   const numeroVoo = vooEmprestado
-    ? await portalLoanFlightSequence(c, cotista.codigo_cliente, aeronave.matricula_registro, cotistaKey)
-    : await portalFlightSequence(c, cotista.codigo_cliente, cotistaKey)
+    ? await portalLoanFlightSequence(c, cotista.codigo_cliente, aeronave.matricula_registro)
+    : await portalFlightSequence(c, cotista.codigo_cliente)
   const aprovadoPor = extractSupabaseUserId(c)
   const result = await c.env.SHARE_DB.prepare("UPDATE solicitacoes_reserva_voo SET status = 'aprovada', numero_voo = ?, piloto_id = ?, copiloto_id = ?, aeronave_id = ?, cliente_emprestimo_id = ?, socio_emprestimo_id = ?, voo_emprestado = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, aprovado_por = ?, aprovado_em = CURRENT_TIMESTAMP, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pendente'")
     .bind(numeroVoo, piloto.id, copiloto?.id || null, aeronaveId, clienteEmprestimoId, socioEmprestimoId, vooEmprestado ? 'sim' : 'nao', dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, aprovadoPor, id).run()
