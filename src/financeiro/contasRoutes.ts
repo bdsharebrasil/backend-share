@@ -39,6 +39,8 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome"
     : 'NULL AS colaborador_nome'
   if (table === 'contas_apagar') {
+    filtros.push("(cp.movimentos_id IS NULL OR (NOT EXISTS (SELECT 1 FROM contas_areceber receita_holding WHERE receita_holding.movimentos_id = cp.movimentos_id) AND EXISTS (SELECT 1 FROM movimentos_holding movimento JOIN contas_bancarias banco ON banco.id = movimento.conta_bancaria_id WHERE movimento.id = cp.movimentos_id AND UPPER(banco.tipo_caixa) = 'SHARE' AND UPPER(movimento.status) = 'PAGO')))")
+    filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'SAIDA')) IN ('SAIDA', 'DESPESA', 'SAIDA REEMBOLSO'))")
     filtros.push("COALESCE(UPPER(l.tipo_caixa), 'SHARE') = 'SHARE'")
     filtros.push("UPPER(COALESCE(cp.origem_tipo, '')) <> 'RELATORIO_DESPESA_VIAGEM'")
     if (incluirReembolsos) {
@@ -48,6 +50,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
       filtros.push("UPPER(COALESCE(cp.categoria_nome, '')) NOT LIKE '%REEMBOLS%'")
     }
   }
+  if (table === 'contas_areceber') filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'ENTRADA')) IN ('ENTRADA', 'RECEITA', 'ENTRADA REEMBOLSO'))")
   if (status) { filtros.push(`${alias}.status = ?`); params.push(status) }
   if (cotistaId && table === 'contas_areceber') { filtros.push(`${alias}.cotista_id = ?`); params.push(cotistaId) }
   if (fornecedorId && table === 'contas_apagar') { filtros.push(`${alias}.fornecedor_id = ?`); params.push(fornecedorId) }
@@ -67,9 +70,10 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     const nomes = await listar(c.env.SHARE_DB, `SELECT ca.id, COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS nome FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${rateioIds.map(() => '?').join(',')})`, ...rateioIds)
     for (const row of nomes) if (row.id && row.nome) rateioNomes.set(String(row.id), String(row.nome))
   }
+  const origensPorId = new Map(rows.map(row => [String(row.id), String(row.origem_tipo ?? '').toUpperCase()]))
   return mapped.map(conta => {
     const allocation = resolved.get(String(conta.id))
-    return { ...conta, rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
+    return { ...conta, fonteLancamento: Boolean(conta.lancamentoId && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA'].includes(origensPorId.get(String(conta.id)) ?? '')), rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
   })
 }
 

@@ -1,0 +1,71 @@
+type Row = Record<string, unknown>
+const entrada = (fluxo: unknown) => ['ENTRADA', 'APORTE', 'ESTORNO', 'REEMBOLSO'].includes(String(fluxo).toUpperCase())
+const dataValida = (valor: unknown) => {
+  const texto = String(valor ?? '')
+  const data = /^\d{4}-\d{2}-\d{2}$/.test(texto) ? new Date(`${texto}T00:00:00Z`) : null
+  return Boolean(data && Number.isFinite(data.getTime()) && data.toISOString().slice(0, 10) === texto)
+}
+const falhar = (mensagem: string): never => { throw new Error(mensagem) }
+
+/** Edita o movimento e suas obrigações no mesmo batch, inclusive após a baixa. */
+export async function editarMovimentoHolding(db: D1Database, id: string, body: Row) {
+  const atual = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(id).first<Row>()
+  if (!atual) return falhar('Movimento da holding não encontrado.')
+  const camposPermitidos = ['descricao', 'data_emissao', 'data_vencimento', 'periodicidade', 'observacoes', 'fluxo', 'valor_centavos', 'data_pagamento', 'conta_bancaria_id', 'forma_pagamento', 'numero_doc', 'url_doc', 'numero_nf', 'url_nf', 'numero_recibo', 'url_recibo', 'numero_boleto', 'url_boleto', 'numero_demonstrativo', 'url_demonstrativo', 'comprovante_url']
+  const campos = Object.fromEntries(camposPermitidos.filter(campo => Object.hasOwn(body, campo)).map(campo => [campo, body[campo] ?? null]))
+  if (body.data !== undefined && campos.data_emissao === undefined) campos.data_emissao = body.data
+  const novo = { ...atual, ...campos }
+  if (!String(novo.descricao ?? '').trim()) return falhar('Informe a descrição do movimento.')
+  const fluxo = String(novo.fluxo).trim().toUpperCase()
+  if (!['ENTRADA', 'SAIDA', 'APORTE', 'ESTORNO', 'REEMBOLSO'].includes(fluxo)) return falhar('Fluxo da holding inválido.')
+  if (Object.hasOwn(campos, 'fluxo')) campos.fluxo = fluxo
+  const valor = Number(novo.valor_centavos)
+  if (!Number.isSafeInteger(valor) || valor <= 0) return falhar('Informe um valor positivo em centavos.')
+  if (!dataValida(novo.data_emissao) || (novo.data_vencimento && !dataValida(novo.data_vencimento))) return falhar('Informe datas válidas para o movimento.')
+  if (campos.periodicidade && !['ÚNICO', 'EVENTUAL', 'MENSAL', 'BIMESTRAL', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL', 'A CADA 50 H', 'A CADA 100 H'].includes(String(campos.periodicidade))) return falhar('Periodicidade inválida.')
+  const baixado = ['PAGO', 'RECEBIDO'].includes(String(atual.status).toUpperCase())
+  if ((baixado || novo.data_pagamento) && !dataValida(novo.data_pagamento)) return falhar('Informe a data da baixa registrada.')
+  if (baixado || Object.hasOwn(campos, 'conta_bancaria_id')) {
+    const conta = await db.prepare('SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ?').bind(novo.conta_bancaria_id).first<Row>()
+    const preservaContaShare = baixado && novo.conta_bancaria_id === atual.conta_bancaria_id && String(conta?.tipo_caixa).toUpperCase() === 'SHARE'
+    if (!preservaContaShare && (!conta || !['HOLDING', 'HOLD'].includes(String(conta.tipo_caixa).toUpperCase()) || conta.holding_id !== atual.holding_id)) return falhar('Selecione uma conta bancária da própria holding.')
+  }
+  if (baixado && String(atual.fluxo).toUpperCase() !== fluxo) campos.status = entrada(fluxo) ? 'RECEBIDO' : 'PAGO'
+  if (entrada(atual.fluxo) !== entrada(fluxo)) {
+    const recebivel = await db.prepare('SELECT id FROM contas_areceber WHERE movimentos_id = ? LIMIT 1').bind(id).first()
+    if (recebivel) return falhar('Este movimento está vinculado a uma receita da Share. Corrija o fluxo no lançamento da Share, preservando a saída da holding.')
+  }
+  const rateios = (await db.prepare("SELECT * FROM rateio_hold WHERE movimento_id = ? AND status <> 'CANCELADO' ORDER BY id").bind(id).all<Row>()).results ?? []
+  const mudouValor = valor !== Number(atual.valor_centavos)
+  if (mudouValor && await db.prepare('SELECT id FROM contas_areceber WHERE movimentos_id = ? LIMIT 1').bind(id).first()) return falhar('O valor está vinculado a uma receita da Share. Corrija o documento na origem para manter os dois caixas conciliados.')
+  if (mudouValor && rateios.some(r => Number(r.valor_pago_real_centavos) > 0 && Number(r.valor_pago_real_centavos) !== Number(r.valor_rateado_centavos))) return falhar('O rateio possui pagamentos parciais. Concilie os valores individuais antes de alterar o total.')
+  const statements: D1PreparedStatement[] = []
+  const atualizar = (tabela: string, valores: Row, onde: string, chave: unknown) => {
+    if (!Object.keys(valores).length) return
+    statements.push(db.prepare(`UPDATE ${tabela} SET ${Object.keys(valores).map(c => `${c} = ?`).join(', ')}, atualizado_em = CURRENT_TIMESTAMP WHERE ${onde} = ?`).bind(...Object.values(valores), chave))
+  }
+  atualizar('movimentos_holding', campos, 'id', id)
+  const soma = rateios.reduce((total, r) => total + Number(r.valor_rateado_centavos), 0)
+  if (mudouValor && rateios.length && soma <= 0) return falhar('Rateio sem valores válidos para recalcular.')
+  // Distribuição por maiores restos mantém a soma exata dos centavos.
+  const parcelas = rateios.map(r => valor * Number(r.valor_rateado_centavos) / (soma || 1))
+  const inteiros = parcelas.map(Math.floor)
+  const ordem = parcelas.map((n, i) => ({ i, resto: n - inteiros[i] })).sort((a, b) => b.resto - a.resto)
+  const restantes = valor - inteiros.reduce((a, b) => a + b, 0)
+  if (mudouValor) for (let n = 0; n < restantes && n < ordem.length; n++) inteiros[ordem[n].i]++
+  for (const [i, rateio] of rateios.entries()) {
+    const dados: Row = {}
+    for (const [origem, destino] of [['descricao', 'descricao_despesa'], ['data_emissao', 'data_emissao'], ['data_vencimento', 'data_vencimento'], ['data_pagamento', 'data_pagamento'], ['observacoes', 'observacoes'], ['status', 'status']]) if (Object.hasOwn(campos, origem)) dados[destino] = campos[origem]
+    if (mudouValor) {
+      dados.valor_total_centavos = valor
+      dados.valor_rateado_centavos = inteiros[i]
+      if (baixado || Number(rateio.valor_pago_real_centavos) === Number(rateio.valor_rateado_centavos)) dados.valor_pago_real_centavos = inteiros[i]
+    }
+    atualizar('rateio_hold', dados, 'id', rateio.id)
+  }
+  const pagar: Row = {}
+  for (const [origem, destino] of [['descricao', 'descricao'], ['data_vencimento', 'data_vencimento'], ['valor_centavos', 'valor_centavos'], ['data_pagamento', 'data_pagamento'], ['conta_bancaria_id', 'banco_pagamento'], ['comprovante_url', 'comprovante_pagamento_url']]) if (Object.hasOwn(campos, origem)) pagar[destino] = campos[origem]
+  atualizar('contas_apagar', pagar, 'movimentos_id', id)
+  if (statements.length) await db.batch(statements)
+  return db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(id).first<Row>()
+}

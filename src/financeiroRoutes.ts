@@ -1,4 +1,6 @@
 import { Hono } from 'hono'
+import { editarMovimentoHolding } from './financeiro/editarMovimentoHolding'
+import { prepararCorrecaoFluxoShare } from './financeiro/corrigirFluxoShare'
 import {
   createExpense,
   createReimbursement,
@@ -554,6 +556,15 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
+    if (origem === 'movimentos_holding') {
+      try { return c.json(await editarMovimentoHolding(db, id, body)) }
+      catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Não foi possível editar o movimento da holding.' }, 400) }
+    }
+    let correcaoFluxo: D1PreparedStatement[] = []
+    if (origem === 'lancamentos') {
+      try { correcaoFluxo = await prepararCorrecaoFluxoShare(db, id, body) }
+      catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Não foi possível corrigir o fluxo.' }, 400) }
+    }
     const rateioIndividual = origem === 'rateio_despesas' && !ehRateioPai
       ? await db.prepare('SELECT lancamento_id FROM rateio_despesas WHERE id = ?').bind(id).first<{ lancamento_id: string | null }>()
       : null
@@ -573,7 +584,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (body.periodicidade !== undefined && origem !== 'lancamentos') campos.push(['periodicidade', body.periodicidade || null])
     if (body.observacoes !== undefined) campos.push(['observacoes', body.observacoes || null])
     if (origem === 'lancamentos') {
-      const camposLegados = ['data_pagamento', 'status', 'categoria_nome', 'grupo_categoria', 'fornecedor_nome', 'periodicidade', 'numero_doc', 'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_demonstrativo', 'url_doc', 'url_nf', 'url_recibo', 'url_boleto', 'url_demonstrativo', 'comprovante_url', 'forma_pagamento', 'conta_bancaria_id', 'pago_por', 'aeronave_id', 'cotista_aeronave_id']
+      const camposLegados = ['fluxo', 'data_pagamento', 'status', 'categoria_nome', 'grupo_categoria', 'fornecedor_nome', 'periodicidade', 'numero_doc', 'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_demonstrativo', 'url_doc', 'url_nf', 'url_recibo', 'url_boleto', 'url_demonstrativo', 'comprovante_url', 'forma_pagamento', 'conta_bancaria_id', 'pago_por', 'aeronave_id', 'cotista_aeronave_id']
       for (const campo of camposLegados) if (Object.prototype.hasOwnProperty.call(body, campo)) campos.push([campo, body[campo] ?? null])
       if (body.data_pagamento != null && body.data_pagamento !== '') {
         const dataPagamento = String(body.data_pagamento)
@@ -604,7 +615,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     const colunaId = atualizarGrupoRateio ? 'lancamento_id' : 'id'
     const idAtualizacao = atualizarGrupoRateio ? lancamentoPaiId : id
     const atualizacaoPrincipal = db.prepare(`UPDATE ${origem} SET ${campos.map(([campo]) => `${campo} = ?`).join(', ')}, atualizado_em = CURRENT_TIMESTAMP WHERE ${colunaId} = ?`).bind(...campos.map(([, valor]) => valor), idAtualizacao)
-    const atualizacoesBaixa: D1PreparedStatement[] = []
+    const atualizacoesBaixa: D1PreparedStatement[] = [...correcaoFluxo]
     if (origem === 'lancamentos') {
       const baixaEditada = ['data_pagamento', 'conta_bancaria_id', 'comprovante_url'].some((campo) => Object.prototype.hasOwnProperty.call(body, campo))
       if (baixaEditada) {
