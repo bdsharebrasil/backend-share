@@ -1318,6 +1318,7 @@ export async function createExpense(
         'movimentos_holding',
         {
           id: movimentoId,
+          ...buildDocumentFields(command.anexos_json),
           escopo_financeiro: escopo,
           holding_id: context.holdingId,
           socio_id: context.socioId,
@@ -1342,6 +1343,7 @@ export async function createExpense(
           valor_centavos: amount,
           pago_diretamente: direct ? 1 : 0,
           status: direct ? 'PAGO' : 'EM_ABERTO',
+          numero_doc: nullableText(command.numero_doc),
           numero_recibo: nullableText(command.numero_recibo),
           url_recibo: nullableText(command.url_recibo),
           criado_por: userId,

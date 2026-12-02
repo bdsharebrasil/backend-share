@@ -18,6 +18,9 @@ test('criação de movimento Holding grava no caixa HOLD e aceita os fluxos fina
   assert.match(routes, /fornecedor_id, fornecedor_nome, categoria_id, categoria_nome/);
   assert.match(routes, /INSERT INTO rateio_hold[\s\S]*\(id, movimento_id,/);
   assert.match(routes, /rateio_nao_confere_com_movimento/);
+  assert.match(kernel, /'movimentos_holding',[\s\S]{0,500}\.\.\.buildDocumentFields\(command\.anexos_json\)/);
+  assert.match(kernel, /holdingAllocationStatements\([\s\S]*buildDocumentFields\(command\.anexos_json, line\.cotistaId\)/);
+  assert.match(kernel, /status: direct \? 'PAGO' : 'EM_ABERTO'/);
 });
 
 test('fornecedor é validado contra fornecedores_favoritos e nome é resolvido pelo cadastro', () => {
@@ -28,10 +31,11 @@ test('fornecedor é validado contra fornecedores_favoritos e nome é resolvido p
 
 test('baixa converte entradas em RECEBIDO e saídas em PAGO e aceita somente conta da mesma Holding', () => {
   assert.match(routes, /const statusFinal = entrada \? 'RECEBIDO' : 'PAGO'/);
-  assert.match(routes, /UPPER\(tipo_caixa\) = 'HOLDING' AND ativo = 1/);
-  assert.match(routes, /conta\.holding_id !== movimento\.holding_id/);
+  assert.match(routes, /SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = \? AND ativo = 1/);
+  assert.match(routes, /\['HOLDING', 'HOLD'\]\.includes\(String\(conta\?\.tipo_caixa\)\.toUpperCase\(\)\)/);
+  assert.match(routes, /conta\?\.holding_id === movimento\.holding_id/);
   assert.match(routes, /SET status = \?, data_pagamento = \?, conta_bancaria_id = \?/);
-  assert.ok(routes.includes('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ?'));
+  assert.ok(routes.includes('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?'));
 });
 
 test('documento e comprovante Holding são atualizáveis separadamente e o comprovante anterior não é apagado na baixa', () => {
