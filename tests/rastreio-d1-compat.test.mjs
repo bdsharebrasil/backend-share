@@ -8,7 +8,7 @@ const source = await readFile(new URL('../src/routes/rastreioRoutes.ts', import.
 test('rastreio D1 tolera aeronave sem coluna icao_hex e mantém fallback por matrícula', () => {
   assert.match(source, /pragma_table_info\('aeronave'\)/)
   assert.match(source, /\?\s*'a\.icao_hex'\s*:\s*'NULL AS icao_hex'/)
-  assert.match(source, /matriculas: emVoo\.map\(\(item\) => item\.matricula_registro\)\.filter\(Boolean\)/)
+  assert.match(source, /matriculas: \[\.\.\.new Set\(alvosRastreio\.map\(\(item\) => item\.matricula_registro\)\.filter\(Boolean\)\)\]/)
 })
 
 test('ADS-B recente identifica voo sem AC/DEP e também após status de solo desatualizado', () => {
