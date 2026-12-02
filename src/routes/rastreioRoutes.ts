@@ -240,18 +240,24 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
   const itensParaRastreio = solicitacaoId
     ? itens
     : itens.filter((item) => !vooFinalizadoPorCorte(pernasPorSolicitacao.get(item.id) || []))
+  const aeronavesRegistradas = solicitacaoId ? [] : ((await db.prepare(`
+    SELECT a.id, a.matricula_registro, a.modelo, ${colunaIcaoHex}
+    FROM aeronave a
+    WHERE trim(COALESCE(a.matricula_registro, '')) <> ''
+  `).all<{ id: string; matricula_registro: string; modelo: string | null; icao_hex: string | null }>()).results || [])
   const coordenadas = await coordenadasPorIcao(db, [
     ...itensParaRastreio.flatMap((item) => [icao(item.origem), icao(item.destino)]),
     ...itensParaRastreio.flatMap((item) => (pernasPorSolicitacao.get(item.id) || []).flatMap((perna) => [perna.origem, perna.destino])),
   ])
 
   const emVoo = solicitacaoId ? [] : selecionarAgendamentosParaRastreio(itensParaRastreio)
+  const alvosRastreio = solicitacaoId ? emVoo : [...emVoo, ...aeronavesRegistradas]
   const posicoes = await buscarPosicoes({
-    hex: emVoo.map((item) => item.icao_hex).filter(Boolean),
-    matriculas: emVoo.map((item) => item.matricula_registro).filter(Boolean),
+    hex: [...new Set(alvosRastreio.map((item) => item.icao_hex).filter(Boolean))],
+    matriculas: [...new Set(alvosRastreio.map((item) => item.matricula_registro).filter(Boolean))],
   })
   const porChave = new Map<string, PosicaoAeronave>()
-  const matriculasEsperadas = new Set(emVoo.map((item) => normalizarMatricula(item.matricula_registro || '')).filter(Boolean))
+  const matriculasEsperadas = new Set([...emVoo, ...aeronavesRegistradas].map((item) => normalizarMatricula(item.matricula_registro || '')).filter(Boolean))
   posicoes.forEach((item) => {
     porChave.set(item.hex.toUpperCase(), item)
     if (item.matricula) porChave.set(normalizarMatricula(item.matricula), item)
@@ -263,7 +269,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
   const indisponivel = provedorIndisponivel()
 
   const selecionados = new Set(emVoo.map((item) => item.id))
-  const voos = itensParaRastreio.map((item) => {
+  const voosAgendados = itensParaRastreio.map((item) => {
     const identificador = String(item.icao_hex || '').trim().toUpperCase()
     const matricula = String(item.matricula_registro || '').trim().toUpperCase()
     const rastreio = selecionados.has(item.id) ? (porChave.get(identificador) || porChave.get(matricula.replace(/-/g, '')) || null) : null
@@ -280,7 +286,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     const destino = pernaAtual?.destino || icao(item.destino) || null
 
     return {
-      id: item.id as string, data_agendada: item.data_agendada, status_agendamento: item.status_bruto, numero_voo: item.numero_voo || null, status, aeronave_id: item.aeronave_id || null,
+      id: item.id as string, sem_agendamento: false, data_agendada: item.data_agendada, status_agendamento: item.status_bruto, numero_voo: item.numero_voo || null, status, aeronave_id: item.aeronave_id || null,
       matricula_registro: item.matricula_registro || null, modelo: item.modelo || null, icao_hex: item.icao_hex || null,
       // rota da PERNA ATUAL (a da solicitação só entra se ainda não há perna)
       origem, destino,
@@ -293,10 +299,31 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       fonte_rastreio: rastreio?.fonte || null,
     }
   })
+  const aeronavesComOperacao = new Set(itensParaRastreio.map((item) => String(item.aeronave_id || '')).filter(Boolean))
+  const voosSemAgendamento = aeronavesRegistradas.flatMap((aeronave) => {
+    if (aeronavesComOperacao.has(aeronave.id)) return []
+    const identificador = String(aeronave.icao_hex || '').trim().toUpperCase()
+    const matricula = String(aeronave.matricula_registro || '').trim().toUpperCase()
+    const rastreio = (identificador && porChave.get(identificador)) || porChave.get(matricula.replace(/-/g, '')) || null
+    if (!rastreio || rastreio.visto_ha_s === null || rastreio.visto_ha_s < 0 || rastreio.visto_ha_s > LIMITE_SINAL_S) return []
+    const status = rastreio.no_solo ? 'em_solo' : rastreio.visto_ha_s <= 30 ? 'em_voo' : 'aguardando'
+    return [{
+      id: `adsb:${aeronave.id}`, sem_agendamento: true, data_agendada: null, status_agendamento: null,
+      numero_voo: rastreio.callsign || null, status, aeronave_id: aeronave.id,
+      matricula_registro: aeronave.matricula_registro, modelo: aeronave.modelo || null, icao_hex: aeronave.icao_hex || null,
+      origem: null, destino: null, origem_coord: null, destino_coord: null,
+      horario_previsto_agendamento: null, cotista_nome: null, piloto_nome: null, copiloto_nome: null,
+      perna_atual: null, pernas: [], rastreio,
+      rastreio_status: statusRastreio(rastreio, false, indisponivel), fonte_rastreio: rastreio.fonte,
+    }]
+  })
+  const voos = [...voosAgendados, ...voosSemAgendamento]
 
   const completos = []
   for (const voo of voos) {
-    const anterior = await lerHistorico(db, voo.id)
+    const anterior = voo.sem_agendamento
+      ? { trilha: [], eventos: [], disponivel: false }
+      : await lerHistorico(db, voo.id)
     const apenasEstacionado = voo.status === 'aguardando' && voo.rastreio?.no_solo && !anterior.trilha.length
     if (!solicitacaoId && selecionados.has(voo.id) && !apenasEstacionado) {
       try {
@@ -322,7 +349,9 @@ rastreioRoutes.get('/api/interno/voos-em-operacao', async (c) => {
   c.header('Cache-Control', 'private, no-store')
   const voos = await carregarVoosRastreio(c.env)
   // Reservas sem sinal nem histórico aguardam no cronograma. Perder o sinal não remove o voo acompanhado.
-  return c.json({ atualizado_em: new Date().toISOString(), voos: voos.filter((voo) => voo.status !== 'aguardando' || (voo.rastreio_status === 'ao_vivo' && !voo.rastreio?.no_solo) || voo.trilha.length > 0) })
+  return c.json({ atualizado_em: new Date().toISOString(), voos: voos.filter((voo) => voo.sem_agendamento
+    ? Boolean(voo.rastreio && voo.rastreio.visto_ha_s !== null && voo.rastreio.visto_ha_s >= 0 && voo.rastreio.visto_ha_s <= LIMITE_SINAL_S)
+    : voo.status !== 'aguardando' || (voo.rastreio_status === 'ao_vivo' && !voo.rastreio?.no_solo) || voo.trilha.length > 0) })
 })
 
 rastreioRoutes.get('/api/interno/solicitacoes/:id/rastreio', async (c) => {

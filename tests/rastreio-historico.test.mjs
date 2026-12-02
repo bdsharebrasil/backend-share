@@ -144,9 +144,13 @@ test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e
     const respostaHistorico = await rastreioRoutes.request('/api/interno/solicitacoes/sem-horarios/rastreio', { headers: { 'x-internal-token': 'teste-rastreio' } }, env)
     assert.equal(respostaHistorico.status, 200)
     assert.equal((await respostaHistorico.json()).trilha.length, 1)
-    assert.equal((await carregarVoosRastreio(env)).length, 0)
+    const detectadoSemReserva = await carregarVoosRastreio(env)
+    assert.equal(detectadoSemReserva.length, 1)
+    assert.equal(detectadoSemReserva[0].sem_agendamento, true, 'a posição ADS-B mantém a aeronave visível mesmo após o voo ser encerrado')
     sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'excluida', status_antes_exclusao = 'encerrada', excluida_em = CURRENT_TIMESTAMP, data_agendada = date('now')")
-    assert.equal((await carregarVoosRastreio(env)).length, 0, 'solicitações removidas não entram no monitoramento ao vivo')
+    const detectadoAposExclusao = await carregarVoosRastreio(env)
+    assert.equal(detectadoAposExclusao.length, 1, 'a exclusão da reserva não esconde uma aeronave que o radar ainda detecta')
+    assert.equal(detectadoAposExclusao[0].sem_agendamento, true)
     const [historicoArquivado] = await carregarVoosRastreio(env, 'sem-horarios')
     assert.equal(historicoArquivado.trilha.length, 1, 'o histórico vinculado permanece disponível por ID')
     const resposta = await rastreioRoutes.request('/api/interno/solicitacoes/sem-horarios/rastreio', {}, env)
@@ -193,7 +197,7 @@ test('painel resolve nome dos autores e deixa de exibir voo cortado, mantendo o 
       horario_ac TEXT, horario_dep TEXT, horario_pouso TEXT, horario_corte TEXT,
       horario_ac_user_id TEXT, horario_dep_user_id TEXT, horario_pouso_user_id TEXT, horario_corte_user_id TEXT
     );
-    INSERT INTO aeronave VALUES ('a', 'PT-ZXY', 'Cheyenne II');
+    INSERT INTO aeronave VALUES ('a', 'PT-CUT', 'Cheyenne II');
     INSERT INTO user_profiles VALUES ('u1', 'Carlos', 'Carlos Silva'), ('u2', ' ', 'Maria Souza');
     INSERT INTO solicitacoes_reserva_voo
       (id, numero_voo, status, aeronave_id, data_agendada, dias_duracao, origem, destino)
