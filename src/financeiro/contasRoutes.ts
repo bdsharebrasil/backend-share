@@ -39,6 +39,8 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome"
     : 'NULL AS colaborador_nome'
   if (table === 'contas_apagar') {
+    filtros.push("(cp.movimentos_id IS NULL OR (NOT EXISTS (SELECT 1 FROM contas_areceber receita_holding WHERE receita_holding.movimentos_id = cp.movimentos_id) AND EXISTS (SELECT 1 FROM movimentos_holding movimento JOIN contas_bancarias banco ON banco.id = movimento.conta_bancaria_id WHERE movimento.id = cp.movimentos_id AND UPPER(banco.tipo_caixa) = 'SHARE' AND UPPER(movimento.status) = 'PAGO')))")
+    filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'SAIDA')) IN ('SAIDA', 'DESPESA', 'SAIDA REEMBOLSO'))")
     filtros.push("COALESCE(UPPER(l.tipo_caixa), 'SHARE') = 'SHARE'")
     filtros.push("UPPER(COALESCE(cp.origem_tipo, '')) <> 'RELATORIO_DESPESA_VIAGEM'")
     if (incluirReembolsos) {
@@ -48,6 +50,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
       filtros.push("UPPER(COALESCE(cp.categoria_nome, '')) NOT LIKE '%REEMBOLS%'")
     }
   }
+  if (table === 'contas_areceber') filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'ENTRADA')) IN ('ENTRADA', 'RECEITA', 'ENTRADA REEMBOLSO'))")
   if (status) { filtros.push(`${alias}.status = ?`); params.push(status) }
   if (cotistaId && table === 'contas_areceber') { filtros.push(`${alias}.cotista_id = ?`); params.push(cotistaId) }
   if (fornecedorId && table === 'contas_apagar') { filtros.push(`${alias}.fornecedor_id = ?`); params.push(fornecedorId) }

@@ -49,6 +49,7 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
         mh.data_emissao, mh.data_vencimento, mh.data_pagamento, mh.descricao, mh.categoria_nome,
         mh.valor_centavos, mh.fluxo, mh.status, COALESCE(NULLIF(TRIM(mh.fornecedor_nome), ''), NULLIF(TRIM(ff.apelido), ''), ff.nome_completo) AS fornecedor_nome, mh.fornecedor_id, mh.periodicidade,
         mh.conta_bancaria_id, cb.tipo_caixa AS conta_tipo_caixa,
+        (SELECT cr.lancamentos_id FROM contas_areceber cr WHERE cr.movimentos_id = mh.id AND cr.lancamentos_id IS NOT NULL LIMIT 1) AS receita_share_lancamento_id,
         COALESCE(NULLIF(cb.nome, ''), NULLIF(cb.banco, ''), mh.conta_bancaria_id) AS conta_bancaria_nome,
         mh.numero_doc, mh.url_doc, mh.numero_nf, mh.url_nf, mh.numero_recibo, mh.url_recibo, mh.numero_boleto, mh.url_boleto, mh.numero_demonstrativo, mh.url_demonstrativo, mh.comprovante_url, mh.pago_diretamente, mh.criado_em, mh.atualizado_em,
         COALESCE((SELECT SUM(rh.valor_rateado_centavos) FROM rateio_hold rh WHERE rh.movimento_id = mh.id AND rh.status <> 'CANCELADO'), 0) AS rateado_centavos,
@@ -159,6 +160,8 @@ movimentosHoldingRoutes.post('/movimentos-holding/:id/baixa', async (c) => {
     if (!isoDate(dataPagamento) || !bancoId) return c.json({ error: 'data_e_conta_bancaria_obrigatorias' }, 400)
     const movimento = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ? AND tipo_caixa = \'HOLD\'').bind(movimentoId).first<Row>()
     if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
+    const receitaShare = await db.prepare("SELECT id FROM contas_areceber WHERE movimentos_id = ? AND UPPER(status) <> 'CANCELADO' LIMIT 1").bind(movimentoId).first<{ id: string }>()
+    if (receitaShare) return c.json({ error: 'Este pagamento está vinculado a uma receita da Share. Registre o recebimento vinculado para conciliar os dois caixas.', conta_receber_id: receitaShare.id }, 409)
     const entrada = movimentoEhEntrada(movimento.fluxo)
     const statusFinal = entrada ? 'RECEBIDO' : 'PAGO'
     if (String(movimento.status).toUpperCase() === statusFinal) return c.json({ ...movimento, idempotent: true })
