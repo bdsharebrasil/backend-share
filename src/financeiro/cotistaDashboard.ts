@@ -275,6 +275,7 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
     grupo.valor_centavos = Number(grupo.valor_centavos ?? 0) + valorRateado
     grupo.valor_rateado_centavos = Number(grupo.valor_rateado_centavos ?? 0) + valorRateado
     grupo.valor_pago_real_centavos = Number(grupo.valor_pago_real_centavos ?? 0) + valorPago
+    grupo.baixa_direta = Boolean(grupo.baixa_direta || row.baixa_direta)
 
     const rateiosAtuais = grupo.rateio_linhas as Record<string, unknown>[]
     const statusRateios = rateiosAtuais.map((rateio) => String(rateio.status ?? '').toUpperCase())

@@ -3,6 +3,8 @@ import { parcelasDoRateio } from '../src/financeiro/baixasRateio.ts';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { Hono } from 'hono';
+import { financeiroRoutes } from '../src/financeiroRoutes.ts';
 import { contextoBaixaCotista, pagamentosContextoBaixa, settleCotista } from '../src/financeiro/FinanceiroKernel.ts';
 import { consolidarRateiosLancamentos } from '../src/financeiro/cotistaDashboard.ts';
 
@@ -13,10 +15,16 @@ function banco(comLancamento = true) {
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT);
     CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, cotista_id TEXT, aeronave_id TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT, pago_por TEXT, pago_diretamente INTEGER, atualizado_em TEXT);
     ALTER TABLE rateio_despesas ADD COLUMN baixas_json TEXT NOT NULL DEFAULT '[]';
+    ALTER TABLE rateio_despesas ADD COLUMN registrado_por TEXT;
     CREATE TABLE financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);
     CREATE TABLE contas_areceber (id TEXT, lancamentos_id TEXT, recibos_saida_id TEXT, nf_saida_id TEXT, status TEXT);
     CREATE TABLE reembolsos (conta_receber_id TEXT, lancamento_cliente_id TEXT);
     CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, tipo TEXT, tipo_caixa TEXT, descricao TEXT, aeronave_id TEXT, status TEXT, atualizado_em TEXT);
+    CREATE TABLE user_profiles (id TEXT PRIMARY KEY, status TEXT, tipo_user TEXT, departamento TEXT, nome_exibicao TEXT, nome_completo TEXT);
+    CREATE TABLE usuarios_funcoes (user_id TEXT, funcao TEXT);
+    INSERT INTO user_profiles VALUES ('usuario', 'ATIVO', 'user', NULL, NULL, 'Nome da Analista'),
+      ('leitor', 'ATIVO', 'Administrativo', NULL, NULL, 'Nome do Leitor');
+    INSERT INTO usuarios_funcoes VALUES ('usuario', 'Financeiro');
     INSERT INTO cotista_aeronave VALUES ('a','av'), ('b','av');
     INSERT INTO rateio_despesas (id,lancamento_id,cotista_id,aeronave_id,valor_rateado_centavos,valor_pago_real_centavos,status) VALUES ('ra','l','a','av',500000,NULL,'EM_ABERTO'), ('rb','l','b','av',500000,NULL,'EM_ABERTO');
   `);
@@ -36,6 +44,7 @@ test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pa
   const db=banco();
   assert.equal((await contextoBaixaCotista(db,'l')).rateios.length,2);
   await settleCotista(db,'l',baixa('a'),'usuario');
+  assert.equal(db.sqlite.prepare("SELECT registrado_por FROM rateio_despesas WHERE id='ra'").get().registrado_por, 'Nome da Analista');
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status,'EM_ABERTO');
   assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id='rb'").get().status,'EM_ABERTO');
   assert.equal(db.sqlite.prepare("SELECT valor_pago_real_centavos FROM rateio_despesas WHERE id='rb'").get().valor_pago_real_centavos,null);
@@ -103,7 +112,8 @@ test('conferência de comprovante do portal quita só o rateio enviado e aceita 
   const prova = { id: 'prova', status: 'PENDENTE', forma_pagamento: 'COMPROVANTE_PORTAL', valor_centavos: 500000,
     pagador_cotista_id: 'a', comprovante_url: 'portal-cliente/comprovantes/rateio/ra/prova.pdf' };
   db.sqlite.prepare("UPDATE rateio_despesas SET baixas_json=? WHERE id='ra'").run(JSON.stringify([prova]));
-  const aprovar = () => portalBaixasRoutes.request('/solicitacoes-baixa-portal/prova/aprovar', {
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/', portalBaixasRoutes);
+  const aprovar = () => app.request('/solicitacoes-baixa-portal/prova/aprovar', {
     method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ data_pagamento: '2026-11-24' }),
   }, { SHARE_DB: db });
   assert.equal((await aprovar()).status, 200);
@@ -114,4 +124,54 @@ test('conferência de comprovante do portal quita só o rateio enviado e aceita 
   const pagamentos = await pagamentosContextoBaixa(db, await contextoBaixaCotista(db, 'ra'));
   assert.equal(pagamentos.length, 1);
   assert.equal(pagamentos[0].comprovante_url, prova.comprovante_url);
+});
+
+test('fechamento valida o perfil e registra baixa direta por sócio sem movimentar a conta da holding', async () => {
+  const db = banco();
+  db.sqlite.exec(`
+    ALTER TABLE cotista_aeronave ADD COLUMN socio_id TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN status TEXT;
+    UPDATE cotista_aeronave SET socio_id = id;
+    ALTER TABLE contas_areceber ADD COLUMN movimentos_id TEXT;
+    ALTER TABLE envio_despesas ADD COLUMN movimentos_holding_id TEXT;
+    ALTER TABLE envio_despesas ADD COLUMN movimentacao_id TEXT;
+    CREATE TABLE hold_socios (id TEXT, nome TEXT);
+    CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, aeronave_id TEXT, descricao TEXT, tipo_caixa TEXT,
+      fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, atualizado_em TEXT);
+    CREATE TABLE rateio_hold (id TEXT PRIMARY KEY, movimento_id TEXT, aeronave_id TEXT, socio_id TEXT,
+      valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT,
+      pago_por TEXT, pago_diretamente INTEGER, registrado_por TEXT, atualizado_em TEXT, baixas_json TEXT NOT NULL DEFAULT '[]');
+    CREATE TABLE contas_apagar (movimentos_id TEXT, status TEXT, data_pagamento TEXT, banco_pagamento TEXT, atualizado_em TEXT);
+    INSERT INTO hold_socios VALUES ('a', 'Sócio A'), ('b', 'Sócio B');
+    INSERT INTO movimentos_holding (id,aeronave_id,descricao,tipo_caixa,fluxo,status) VALUES ('mh','av','Despesa Hold','HOLD','SAIDA','EM_ABERTO');
+    INSERT INTO rateio_hold (id,movimento_id,aeronave_id,socio_id,valor_rateado_centavos,status)
+      VALUES ('ra','mh','av','a',500000,'EM_ABERTO'), ('rb','mh','av','b',500000,'EM_ABERTO');
+    INSERT INTO contas_apagar (movimentos_id,status) VALUES ('mh','EM_ABERTO');
+  `);
+  let userId = 'leitor';
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', userId); await next(); }).route('/', financeiroRoutes);
+  const caminho = (cotista) => '/fechamento-cotista/baixa/rateio_hold/r' + cotista;
+  const confirmar = (cotista) => app.request(caminho(cotista), {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(baixa(cotista)),
+  }, { SHARE_DB: db });
+  assert.equal((await confirmar('a')).status, 403);
+
+  userId = 'usuario';
+  db.sqlite.exec("INSERT INTO contas_areceber (id, movimentos_id, status) VALUES ('cr', 'mh', 'EM_ABERTO')");
+  assert.equal((await confirmar('a')).status, 409);
+  db.sqlite.exec("UPDATE contas_areceber SET status = 'CANCELADO'");
+  assert.equal((await confirmar('a')).status, 200);
+  assert.equal(db.sqlite.prepare("SELECT status FROM movimentos_holding WHERE id = 'mh'").get().status, 'EM_ABERTO');
+  assert.equal(db.sqlite.prepare("SELECT registrado_por FROM rateio_hold WHERE id = 'ra'").get().registrado_por, 'Nome da Analista');
+  assert.equal(db.sqlite.prepare("SELECT registrado_por FROM rateio_hold WHERE id = 'rb'").get().registrado_por, null);
+  const leitura = await app.request(caminho('a'), {}, { SHARE_DB: db });
+  assert.equal(leitura.status, 200);
+  const contexto = await leitura.json();
+  assert.equal(contexto.pagamentos[0].comprovante_url, 'https://documentos.test/a.pdf');
+  assert.equal(contexto.rateios[0].registrado_por, undefined);
+  assert.equal((await confirmar('b')).status, 200);
+  const mov = db.sqlite.prepare("SELECT status, pago_diretamente, conta_bancaria_id FROM movimentos_holding WHERE id = 'mh'").get();
+  assert.deepEqual({ ...mov }, { status: 'PAGO', pago_diretamente: 1, conta_bancaria_id: null });
+  assert.equal(db.sqlite.prepare("SELECT status FROM contas_apagar WHERE movimentos_id = 'mh'").get().status, 'PAGO');
+  assert.equal((await (await confirmar('b')).json()).idempotent, true);
 });

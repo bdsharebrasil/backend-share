@@ -70,7 +70,7 @@ test('tipo_caixa CLIENTE mantém baixa direta quando o tipo do envio varia', asy
 });
 
 test('baixa direta de envio atualiza os rateios pelo ID de referência e conclui o envio real', () => {
-  assert.match(baixaDireta, /updateStatement\(db, schema, 'rateio_despesas'/);
+  assert.match(baixaDireta, /updateStatement\(db, schema, tabela/);
   assert.match(baixaDireta, /const envioLancamentoId = nullableText\(initial\.envio_lancamento_id\) \?\? envioId/);
   assert.match(baixaDireta, /WHERE id = \? AND status IN \('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO'\)[\s\S]*?rateio_despesas WHERE lancamento_id = \?/);
   assert.match(baixaDireta, /\.bind\(envioId, envioLancamentoId, envioLancamentoId\)/);

@@ -13,6 +13,7 @@ import {
   settleShareRevenue,
   settleReceivable,
   contextoBaixaCotista,
+  contextoBaixaFechamento,
   pagamentosContextoBaixa,
   settleCotista,
   validateFinanceSchema,
@@ -38,6 +39,7 @@ import { STATUS_LANCAMENTO } from './financeiro/statuses'
 import { requireCaixaShareAccess } from './financeiro/access'
 import { portalClienteRoutes } from './financeiro/portalClienteRoutes'
 import { portalBaixasRoutes } from './financeiro/portalBaixasRoutes'
+import { usuarioPodeDarBaixaDireta } from './financeiro/financeiroAuth'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -674,9 +676,36 @@ financeiroRoutes.get('/lancamentos/:id/contexto-baixa', async (c) => {
     const contexto = await contextoBaixaCotista(c.env.SHARE_DB, c.req.param('id'))
     if (contexto.natureza === 'RECEBIMENTO_SHARE') { const denied = await requireCaixaShareAccess(c); if (denied) return denied }
     const pagamentos = await pagamentosContextoBaixa(c.env.SHARE_DB, contexto)
-    return c.json({ ...contexto, pagamentos })
+    return c.json({ ...contexto, rateios: (contexto.rateios as Record<string, unknown>[]).map(({ registrado_por, ...rateio }) => rateio), pagamentos })
   }
   catch (error) { return errorResponse(c, error) }
+})
+
+financeiroRoutes.on(['GET', 'POST'], '/fechamento-cotista/baixa/:tabela/:id', async (c) => {
+  const db = c.env.SHARE_DB
+  const userId = c.get('userId')
+  const { tabela, id } = c.req.param()
+  if (tabela !== 'rateio_despesas' && tabela !== 'rateio_hold') return c.notFound()
+  try {
+    if (!userId || !await usuarioPodeDarBaixaDireta(db, userId)) {
+      return c.json({ error: 'Seu perfil não pode registrar pagamentos diretos', code: 'baixa_cotista_nao_autorizada' }, 403)
+    }
+    if (c.req.method === 'POST') {
+      const body = await c.req.json<Record<string, unknown>>().catch(() => null)
+      if (!body) return c.json({ error: 'Dados da baixa inválidos' }, 400)
+      return c.json(await settleCotista(db, id, body, userId, [], tabela))
+    }
+    const contexto = await contextoBaixaFechamento(db, id, tabela)
+    const pagamentos = await pagamentosContextoBaixa(db, contexto)
+    const rateios = (contexto.rateios as Record<string, unknown>[]).map(({
+      id, cotista_id, socio_id, cotista_nome, valor_rateado_centavos, valor_pago_real_centavos,
+      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo,
+    }) => ({ id, cotista_id, socio_id, cotista_nome, valor_rateado_centavos, valor_pago_real_centavos,
+      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo }))
+    const { descricao, aeronave_id } = contexto.lancamento as Record<string, unknown>
+    return c.json({ natureza: contexto.natureza, conta_id: null, cotista_id: contexto.cotista_id,
+      lancamento: { descricao, aeronave_id }, rateios, pagamentos })
+  } catch (error) { return errorResponse(c, error) }
 })
 financeiroRoutes.post('/lancamentos/:id/baixa-conciliada', async (c) => {
   try {
