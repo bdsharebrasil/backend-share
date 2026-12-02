@@ -1,7 +1,9 @@
 import { Hono } from "hono"
 import { mensagemFinanceiraStatements } from "./financeiroNotifications"
 import { errorResponse } from "./errorResponse"
-import { listar } from "./repositories/d1"
+import { listar, listarTodos } from "./repositories/d1"
+import { editarMovimentoHolding } from "./editarMovimentoHolding"
+import { parcelasDoRateio } from "./baixasRateio"
 
 type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
@@ -44,12 +46,29 @@ movimentosHoldingRoutes.get('/movimentos-holding/pendentes', async (c) => {
 
 movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
   try {
-    const movimentos = await listar(c.env.SHARE_DB, `SELECT mh.id, mh.holding_id, h.nome AS holding_nome,
+    const db = c.env.SHARE_DB
+    const historico = c.req.query('historico') === 'true'
+    const colunasRateio = historico ? await listar(db, "SELECT name FROM pragma_table_info('rateio_hold')") : []
+    const temParcelas = colunasRateio.some(coluna => coluna.name === 'baixas_json')
+    const parcelas = temParcelas ? `WITH pagamentos AS (
+      SELECT cr.movimentos_id,
+        SUM(CASE WHEN p.tipo_pagador = 'HOLDING' THEN p.valor_centavos ELSE 0 END) AS pago_banco_holding_centavos,
+        SUM(CASE WHEN p.tipo_pagador = 'COTISTA' THEN p.valor_centavos ELSE 0 END) AS pago_direto_centavos
+      FROM ${parcelasDoRateio('rateio_hold')} p
+      JOIN contas_areceber cr ON cr.id = p.conta_receber_id
+      JOIN rateio_hold r ON r.id = p.rateio_id AND r.movimento_id = cr.movimentos_id
+      WHERE p.status = 'CONFIRMADO' AND p.tipo_pagador IN ('HOLDING', 'COTISTA')
+        AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'
+        AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
+      GROUP BY cr.movimentos_id
+    )` : ''
+    const sql = `${parcelas} SELECT mh.id, mh.holding_id, h.nome AS holding_nome,
         mh.socio_id, hs.nome AS socio_nome, mh.aeronave_id, a.matricula_registro AS aeronave,
         mh.data_emissao, mh.data_vencimento, mh.data_pagamento, mh.descricao, mh.categoria_nome,
         mh.valor_centavos, mh.fluxo, mh.status, COALESCE(NULLIF(TRIM(mh.fornecedor_nome), ''), NULLIF(TRIM(ff.apelido), ''), ff.nome_completo) AS fornecedor_nome, mh.fornecedor_id, mh.periodicidade,
-        mh.conta_bancaria_id, cb.tipo_caixa AS conta_tipo_caixa,
-        (SELECT cr.lancamentos_id FROM contas_areceber cr WHERE cr.movimentos_id = mh.id AND cr.lancamentos_id IS NOT NULL LIMIT 1) AS receita_share_lancamento_id,
+        mh.conta_bancaria_id, cb.tipo_caixa AS conta_tipo_caixa, mh.forma_pagamento,
+        ${temParcelas ? 'p.pago_banco_holding_centavos, p.pago_direto_centavos' : 'NULL AS pago_banco_holding_centavos, NULL AS pago_direto_centavos'},
+        (SELECT cr.lancamentos_id FROM contas_areceber cr WHERE cr.movimentos_id = mh.id AND cr.lancamentos_id IS NOT NULL AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO' ORDER BY cr.id LIMIT 1) AS receita_share_lancamento_id,
         COALESCE(NULLIF(cb.nome, ''), NULLIF(cb.banco, ''), mh.conta_bancaria_id) AS conta_bancaria_nome,
         mh.numero_doc, mh.url_doc, mh.numero_nf, mh.url_nf, mh.numero_recibo, mh.url_recibo, mh.numero_boleto, mh.url_boleto, mh.numero_demonstrativo, mh.url_demonstrativo, mh.comprovante_url, mh.pago_diretamente, mh.criado_em, mh.atualizado_em,
         COALESCE((SELECT SUM(rh.valor_rateado_centavos) FROM rateio_hold rh WHERE rh.movimento_id = mh.id AND rh.status <> 'CANCELADO'), 0) AS rateado_centavos,
@@ -59,9 +78,11 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
       LEFT JOIN hold_socios hs ON hs.id = mh.socio_id
       LEFT JOIN aeronave a ON a.id = mh.aeronave_id
       LEFT JOIN contas_bancarias cb ON cb.id = mh.conta_bancaria_id
+      ${temParcelas ? 'LEFT JOIN pagamentos p ON p.movimentos_id = mh.id' : ''}
       LEFT JOIN fornecedores_favoritos ff ON ff.id = mh.fornecedor_id
       WHERE mh.tipo_caixa = 'HOLD'
-      ORDER BY date(mh.data_emissao) DESC, mh.criado_em DESC LIMIT 1000`)
+      ORDER BY date(mh.data_emissao) DESC, mh.criado_em DESC, mh.id DESC`
+    const movimentos = historico ? await listarTodos(db, sql) : await listar(db, `${sql} LIMIT 1000`)
     return c.json({ movimentos })
   } catch (error) { return errorResponse(c, error) }
 })
@@ -147,6 +168,47 @@ movimentosHoldingRoutes.post('/movimentos-holding', async (c) => {
     await db.batch(statements)
     const created = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(movementId).first<Row>()
     return c.json(created, 201)
+  } catch (error) { return errorResponse(c, error) }
+})
+
+movimentosHoldingRoutes.get('/movimentos-holding/opcoes', async (c) => {
+  try {
+    const db = c.env.SHARE_DB
+    const [holdings, contasBancarias] = await Promise.all([
+      listar(db, 'SELECT id, nome, conta_bancaria FROM holdings ORDER BY nome'),
+      listar(db, `SELECT id, banco, nome, numero_conta, tipo_caixa, holding_id, ativo
+        FROM contas_bancarias
+        WHERE UPPER(tipo_caixa) IN ('HOLDING', 'HOLD') AND ativo = 1
+        ORDER BY banco, nome, id`),
+    ])
+    return c.json({ holdings, contas_bancarias: contasBancarias })
+  } catch (error) { return errorResponse(c, error) }
+})
+
+movimentosHoldingRoutes.get('/movimentos-holding/:id/rateios', async (c) => {
+  try {
+    const rateios = await listar(c.env.SHARE_DB, `SELECT r.id, hs.nome AS socio_nome,
+        r.valor_rateado_centavos, r.valor_pago_real_centavos, r.pago_diretamente, r.status
+      FROM rateio_hold r
+      JOIN movimentos_holding mh ON mh.id = r.movimento_id AND mh.tipo_caixa = 'HOLD'
+      LEFT JOIN hold_socios hs ON hs.id = r.socio_id
+      WHERE r.movimento_id = ? AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
+      ORDER BY hs.nome, r.id`, c.req.param('id'))
+    return c.json({ rateios })
+  } catch (error) { return errorResponse(c, error) }
+})
+
+movimentosHoldingRoutes.patch('/movimentos-holding/:id', async (c) => {
+  try {
+    const id = c.req.param('id')
+    const db = c.env.SHARE_DB
+    const atual = await db.prepare("SELECT id FROM movimentos_holding WHERE id = ? AND tipo_caixa = 'HOLD'").bind(id).first()
+    if (!atual) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
+    const body = await c.req.json<Row>()
+    try { return c.json(await editarMovimentoHolding(db, id, body)) }
+    catch (error) {
+      return c.json({ error: error instanceof Error ? error.message : 'Não foi possível editar o movimento da holding.' }, 400)
+    }
   } catch (error) { return errorResponse(c, error) }
 })
 

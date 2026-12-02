@@ -25,23 +25,24 @@ export async function editarMovimentoHolding(db: D1Database, id: string, body: R
   if (!dataValida(novo.data_emissao) || (novo.data_vencimento && !dataValida(novo.data_vencimento))) return falhar('Informe datas válidas para o movimento.')
   if (campos.periodicidade && !['ÚNICO', 'EVENTUAL', 'MENSAL', 'BIMESTRAL', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL', 'A CADA 50 H', 'A CADA 100 H'].includes(String(campos.periodicidade))) return falhar('Periodicidade inválida.')
   const baixado = ['PAGO', 'RECEBIDO'].includes(String(atual.status).toUpperCase())
-  if ((baixado || novo.data_pagamento) && !dataValida(novo.data_pagamento)) return falhar('Informe a data da baixa registrada.')
+  const mudouDirecao = entrada(atual.fluxo) !== entrada(fluxo)
+  if ((temCampo(campos, 'data_pagamento') || (baixado && mudouDirecao)) && !dataValida(novo.data_pagamento)) return falhar('Informe a data da baixa registrada.')
   const alterouPagamentoDireto = baixado && temCampo(campos, 'pago_diretamente')
   const pagamentoDireto = alterouPagamentoDireto
     ? campos.pago_diretamente === true || Number(campos.pago_diretamente) === 1
     : atual.pago_diretamente === true || Number(atual.pago_diretamente) === 1
   if (alterouPagamentoDireto) {
-    if (fluxo !== 'SAIDA') return falhar('O tipo de saída só pode ser alterado em despesas pagas.')
+    if (pagamentoDireto && fluxo !== 'SAIDA') return falhar('O tipo de saída só pode ser alterado em despesas pagas.')
     campos.pago_diretamente = pagamentoDireto ? 1 : 0
     if (pagamentoDireto) campos.conta_bancaria_id = null
   }
-  if ((baixado || temCampo(campos, 'conta_bancaria_id')) && !pagamentoDireto) {
-    const conta = await db.prepare('SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ?').bind(novo.conta_bancaria_id).first<Row>()
+  if ((temCampo(campos, 'conta_bancaria_id') || alterouPagamentoDireto || (baixado && mudouDirecao)) && !pagamentoDireto) {
+    const conta = await db.prepare('SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ?').bind(novo.conta_bancaria_id ?? null).first<Row>()
     const preservaContaShare = baixado && novo.conta_bancaria_id === atual.conta_bancaria_id && String(conta?.tipo_caixa).toUpperCase() === 'SHARE'
     if (!preservaContaShare && (!conta || !['HOLDING', 'HOLD'].includes(String(conta.tipo_caixa).toUpperCase()) || conta.holding_id !== atual.holding_id)) return falhar('Selecione uma conta bancária da própria holding.')
   }
   if (baixado && String(atual.fluxo).toUpperCase() !== fluxo) campos.status = entrada(fluxo) ? 'RECEBIDO' : 'PAGO'
-  if (entrada(atual.fluxo) !== entrada(fluxo)) {
+  if (mudouDirecao) {
     const recebivel = await db.prepare('SELECT id FROM contas_areceber WHERE movimentos_id = ? LIMIT 1').bind(id).first()
     if (recebivel) return falhar('Este movimento está vinculado a uma receita da Share. Corrija o fluxo no lançamento da Share, preservando a saída da holding.')
   }

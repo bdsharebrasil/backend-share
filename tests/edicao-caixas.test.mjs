@@ -52,6 +52,17 @@ test('holding permite corrigir metadados de pagamento Share preservando a conta 
   assert.equal(sqlite.prepare("SELECT conta_bancaria_id FROM movimentos_holding WHERE id = 'm'").get().conta_bancaria_id, 's-bank');
 });
 
+test('holding permite editar a descrição de um pagamento antigo sem data nem conta', async () => {
+  const { db, sqlite } = banco();
+  sqlite.exec("UPDATE movimentos_holding SET conta_bancaria_id = NULL, data_pagamento = NULL WHERE id = 'm'");
+  await editarMovimentoHolding(db, 'm', { descricao: 'Descrição corrigida' });
+  const movimento = sqlite.prepare("SELECT descricao, conta_bancaria_id, data_pagamento, status FROM movimentos_holding WHERE id = 'm'").get();
+  assert.equal(movimento.descricao, 'Descrição corrigida');
+  assert.equal(movimento.conta_bancaria_id, null);
+  assert.equal(movimento.data_pagamento, null);
+  assert.equal(movimento.status, 'PAGO');
+});
+
 test('movimento pago permite mudar para pagamento direto sem conta da holding e sincroniza os rateios', async () => {
   const { db, sqlite } = banco();
   await editarMovimentoHolding(db, 'm', { pago_diretamente: true, data_pagamento: '2026-12-02' });
