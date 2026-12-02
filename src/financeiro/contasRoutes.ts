@@ -72,7 +72,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   }
   return mapped.map(conta => {
     const allocation = resolved.get(String(conta.id))
-    return { ...conta, rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
+    return { ...conta, fonteLancamento: Boolean(conta.lancamentoId && !conta.cotistaId && !allocation?.rateios.length), rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
   })
 }
 
