@@ -157,26 +157,35 @@ movimentosHoldingRoutes.post('/movimentos-holding/:id/baixa', async (c) => {
     const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>))
     const dataPagamento = String(body.data_pagamento ?? '').trim()
     const bancoId = String(body.conta_bancaria_id ?? '').trim()
-    if (!isoDate(dataPagamento) || !bancoId) return c.json({ error: 'data_e_conta_bancaria_obrigatorias' }, 400)
+    const caixaOrigem = String(body.caixa_origem ?? 'HOLDING').trim().toUpperCase()
+    const marcouPagamentoDireto = body.pago_diretamente === true || Number(body.pago_diretamente) === 1
+    const pagamentoDireto = caixaOrigem === 'HOLDING' && marcouPagamentoDireto
+    if (!['SHARE', 'HOLDING'].includes(caixaOrigem)) return c.json({ error: 'caixa_origem_invalido' }, 400)
+    if (caixaOrigem === 'SHARE' && marcouPagamentoDireto) return c.json({ error: 'pagamento_direto_so_disponivel_no_caixa_holding' }, 400)
+    if (!isoDate(dataPagamento) || (!bancoId && !pagamentoDireto)) return c.json({ error: 'data_e_conta_bancaria_obrigatorias' }, 400)
     const movimento = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ? AND tipo_caixa = \'HOLD\'').bind(movimentoId).first<Row>()
     if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
     const receitaShare = await db.prepare("SELECT id FROM contas_areceber WHERE movimentos_id = ? AND UPPER(status) <> 'CANCELADO' LIMIT 1").bind(movimentoId).first<{ id: string }>()
     if (receitaShare) return c.json({ error: 'Este pagamento está vinculado a uma receita da Share. Registre o recebimento vinculado para conciliar os dois caixas.', conta_receber_id: receitaShare.id }, 409)
     const entrada = movimentoEhEntrada(movimento.fluxo)
+    if (pagamentoDireto && entrada) return c.json({ error: 'pagamento_direto_apenas_para_saida' }, 400)
     const statusFinal = entrada ? 'RECEBIDO' : 'PAGO'
     if (String(movimento.status).toUpperCase() === statusFinal) return c.json({ ...movimento, idempotent: true })
     if (['PAGO', 'RECEBIDO', 'CANCELADO'].includes(String(movimento.status).toUpperCase())) return c.json({ error: 'movimento_holding_ja_baixado_ou_cancelado' }, 409)
-    const conta = await db.prepare("SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ? AND UPPER(tipo_caixa) = 'HOLDING' AND ativo = 1").bind(bancoId).first<{ id: string; tipo_caixa: string; holding_id: string | null }>()
-    if (!conta || conta.holding_id !== movimento.holding_id) return c.json({ error: 'conta_bancaria_holding_invalida' }, 400)
+    const conta = pagamentoDireto ? null : await db.prepare("SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ? AND ativo = 1").bind(bancoId).first<{ id: string; tipo_caixa: string; holding_id: string | null }>()
+    const contaValida = caixaOrigem === 'SHARE'
+      ? String(conta?.tipo_caixa).toUpperCase() === 'SHARE'
+      : ['HOLDING', 'HOLD'].includes(String(conta?.tipo_caixa).toUpperCase()) && conta?.holding_id === movimento.holding_id
+    if (!pagamentoDireto && !contaValida) return c.json({ error: caixaOrigem === 'SHARE' ? 'conta_bancaria_share_invalida' : 'conta_bancaria_holding_invalida' }, 400)
     const envio = await db.prepare(`SELECT id, criado_por, descricao FROM envio_despesas
       WHERE movimentos_holding_id = ? OR movimentacao_id = ? LIMIT 1`).bind(movimentoId, movimentoId).first<Record<string, unknown>>()
     const statements = [
-      db.prepare('UPDATE movimentos_holding SET status = ?, data_pagamento = ?, conta_bancaria_id = ?, forma_pagamento = ?, comprovante_url = COALESCE(?, comprovante_url), atualizado_em = CURRENT_TIMESTAMP WHERE id = ?')
-        .bind(statusFinal, dataPagamento, bancoId, body.forma_pagamento ?? null, body.comprovante_url ?? null, movimentoId),
-      db.prepare('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> \'CANCELADO\'')
-        .bind(statusFinal, dataPagamento, movimentoId),
+      db.prepare('UPDATE movimentos_holding SET status = ?, data_pagamento = ?, conta_bancaria_id = ?, pago_diretamente = ?, forma_pagamento = ?, comprovante_url = COALESCE(?, comprovante_url), atualizado_em = CURRENT_TIMESTAMP WHERE id = ?')
+        .bind(statusFinal, dataPagamento, pagamentoDireto ? null : bancoId, pagamentoDireto ? 1 : 0, body.forma_pagamento ?? null, body.comprovante_url ?? null, movimentoId),
+      db.prepare('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> \'CANCELADO\'')
+        .bind(statusFinal, dataPagamento, pagamentoDireto ? 1 : 0, movimentoId),
       ...(!entrada ? [db.prepare("UPDATE contas_apagar SET status = 'PAGO', data_pagamento = ?, banco_pagamento = ?, comprovante_pagamento_url = COALESCE(?, comprovante_pagamento_url), atualizado_em = CURRENT_TIMESTAMP WHERE movimentos_id = ? AND UPPER(status) NOT IN ('PAGO', 'CANCELADO')")
-        .bind(dataPagamento, bancoId, body.comprovante_url ?? null, movimentoId)] : []),
+        .bind(dataPagamento, pagamentoDireto ? null : bancoId, body.comprovante_url ?? null, movimentoId)] : []),
       ...(envio ? [
         db.prepare("UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO')").bind(envio.id),
         ...mensagemFinanceiraStatements(db, String(envio.criado_por ?? '') || null, c.get('userId') || null, entrada ? 'Recebimento Holding registrado' : 'Solicitação Holding concluída', `${entrada ? 'O recebimento' : 'O pagamento'} do movimento “${String(envio.descricao ?? 'Movimento Holding')}” foi registrado em ${dataPagamento}.`),

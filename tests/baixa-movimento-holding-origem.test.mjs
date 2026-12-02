@@ -1,0 +1,70 @@
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import { test } from 'node:test';
+import { Hono } from 'hono';
+import { movimentosHoldingRoutes } from '../src/financeiro/movimentosHoldingRoutes.ts';
+
+function ambiente() {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE movimentos_holding (
+      id TEXT PRIMARY KEY, tipo_caixa TEXT, holding_id TEXT, fluxo TEXT, status TEXT,
+      data_pagamento TEXT, conta_bancaria_id TEXT, pago_diretamente INTEGER DEFAULT 0,
+      forma_pagamento TEXT, comprovante_url TEXT, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, tipo_caixa TEXT, holding_id TEXT, ativo INTEGER);
+    CREATE TABLE contas_areceber (id TEXT, movimentos_id TEXT, status TEXT);
+    CREATE TABLE rateio_hold (
+      id TEXT, movimento_id TEXT, status TEXT, data_pagamento TEXT,
+      valor_pago_real_centavos INTEGER, valor_rateado_centavos INTEGER,
+      pago_diretamente INTEGER DEFAULT 0, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE contas_apagar (
+      id TEXT, movimentos_id TEXT, status TEXT, data_pagamento TEXT,
+      banco_pagamento TEXT, comprovante_pagamento_url TEXT, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
+    );
+    CREATE TABLE envio_despesas (id TEXT, movimentos_holding_id TEXT, movimentacao_id TEXT, criado_por TEXT, descricao TEXT, status TEXT, atualizado_em TEXT);
+    INSERT INTO movimentos_holding(id,tipo_caixa,holding_id,fluxo,status) VALUES ('m','HOLD','h','SAIDA','EM_ABERTO');
+    INSERT INTO rateio_hold(id,movimento_id,status,valor_pago_real_centavos,valor_rateado_centavos) VALUES ('r','m','EM_ABERTO',0,10000);
+    INSERT INTO contas_apagar(id,movimentos_id,status) VALUES ('ap','m','EM_ABERTO');
+    INSERT INTO contas_bancarias(id,tipo_caixa,holding_id,ativo) VALUES ('share','SHARE',NULL,1),('holding','HOLDING','h',1);
+  `);
+  const prepare = (sql, values = []) => ({
+    bind(...args) { return prepare(sql, args); },
+    async first() { return sqlite.prepare(sql).get(...values) ?? null; },
+    async all() { return { results: sqlite.prepare(sql).all(...values) }; },
+    async run() { return { meta: sqlite.prepare(sql).run(...values) }; },
+  });
+  const env = { SHARE_DB: { prepare, async batch(statements) { for (const statement of statements) await statement.run(); } } };
+  const app = new Hono();
+  app.route('/api/financeiro', movimentosHoldingRoutes);
+  return { sqlite, app, env };
+}
+
+test('baixa feita no caixa Share valida e registra a conta Share', async (t) => {
+  const { sqlite, app, env } = ambiente();
+  t.after(() => sqlite.close());
+  const response = await app.request('/api/financeiro/movimentos-holding/m/baixa', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data_pagamento: '2026-12-02', conta_bancaria_id: 'share', caixa_origem: 'SHARE' }),
+  }, env);
+  assert.equal(response.status, 200);
+  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente FROM movimentos_holding WHERE id='m'").get() };
+  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: 'share', pago_diretamente: 0 });
+  assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE movimentos_id='m'").get().banco_pagamento, 'share');
+});
+
+test('baixa feita no caixa Holding aceita pagamento direto sem conta e marca rateios', async (t) => {
+  const { sqlite, app, env } = ambiente();
+  t.after(() => sqlite.close());
+  const response = await app.request('/api/financeiro/movimentos-holding/m/baixa', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data_pagamento: '2026-12-02', caixa_origem: 'HOLDING', pago_diretamente: true }),
+  }, env);
+  assert.equal(response.status, 200);
+  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente FROM movimentos_holding WHERE id='m'").get() };
+  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: null, pago_diretamente: 1 });
+  const rateio = { ...sqlite.prepare("SELECT status,pago_diretamente,valor_pago_real_centavos FROM rateio_hold WHERE id='r'").get() };
+  assert.deepEqual(rateio, { status: 'PAGO', pago_diretamente: 1, valor_pago_real_centavos: 10000 });
+  assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE movimentos_id='m'").get().banco_pagamento, null);
+});

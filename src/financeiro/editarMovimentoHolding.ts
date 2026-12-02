@@ -6,26 +6,27 @@ const dataValida = (valor: unknown) => {
   return Boolean(data && Number.isFinite(data.getTime()) && data.toISOString().slice(0, 10) === texto)
 }
 const falhar = (mensagem: string): never => { throw new Error(mensagem) }
+const temCampo = (valor: object, campo: PropertyKey) => Object.prototype.hasOwnProperty.call(valor, campo)
 
 /** Edita o movimento e suas obrigações no mesmo batch, inclusive após a baixa. */
 export async function editarMovimentoHolding(db: D1Database, id: string, body: Row) {
   const atual = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(id).first<Row>()
   if (!atual) return falhar('Movimento da holding não encontrado.')
   const camposPermitidos = ['descricao', 'data_emissao', 'data_vencimento', 'periodicidade', 'observacoes', 'fluxo', 'valor_centavos', 'data_pagamento', 'conta_bancaria_id', 'pago_diretamente', 'forma_pagamento', 'numero_doc', 'url_doc', 'numero_nf', 'url_nf', 'numero_recibo', 'url_recibo', 'numero_boleto', 'url_boleto', 'numero_demonstrativo', 'url_demonstrativo', 'comprovante_url']
-  const campos = Object.fromEntries(camposPermitidos.filter(campo => Object.hasOwn(body, campo)).map(campo => [campo, body[campo] ?? null]))
+  const campos = Object.fromEntries(camposPermitidos.filter(campo => temCampo(body, campo)).map(campo => [campo, body[campo] ?? null]))
   if (body.data !== undefined && campos.data_emissao === undefined) campos.data_emissao = body.data
   const novo = { ...atual, ...campos }
   if (!String(novo.descricao ?? '').trim()) return falhar('Informe a descrição do movimento.')
   const fluxo = String(novo.fluxo).trim().toUpperCase()
   if (!['ENTRADA', 'SAIDA', 'APORTE', 'ESTORNO', 'REEMBOLSO'].includes(fluxo)) return falhar('Fluxo da holding inválido.')
-  if (Object.hasOwn(campos, 'fluxo')) campos.fluxo = fluxo
+  if (temCampo(campos, 'fluxo')) campos.fluxo = fluxo
   const valor = Number(novo.valor_centavos)
   if (!Number.isSafeInteger(valor) || valor <= 0) return falhar('Informe um valor positivo em centavos.')
   if (!dataValida(novo.data_emissao) || (novo.data_vencimento && !dataValida(novo.data_vencimento))) return falhar('Informe datas válidas para o movimento.')
   if (campos.periodicidade && !['ÚNICO', 'EVENTUAL', 'MENSAL', 'BIMESTRAL', 'TRIMESTRAL', 'SEMESTRAL', 'ANUAL', 'A CADA 50 H', 'A CADA 100 H'].includes(String(campos.periodicidade))) return falhar('Periodicidade inválida.')
   const baixado = ['PAGO', 'RECEBIDO'].includes(String(atual.status).toUpperCase())
   if ((baixado || novo.data_pagamento) && !dataValida(novo.data_pagamento)) return falhar('Informe a data da baixa registrada.')
-  const alterouPagamentoDireto = baixado && Object.hasOwn(campos, 'pago_diretamente')
+  const alterouPagamentoDireto = baixado && temCampo(campos, 'pago_diretamente')
   const pagamentoDireto = alterouPagamentoDireto
     ? campos.pago_diretamente === true || Number(campos.pago_diretamente) === 1
     : atual.pago_diretamente === true || Number(atual.pago_diretamente) === 1
@@ -34,7 +35,7 @@ export async function editarMovimentoHolding(db: D1Database, id: string, body: R
     campos.pago_diretamente = pagamentoDireto ? 1 : 0
     if (pagamentoDireto) campos.conta_bancaria_id = null
   }
-  if ((baixado || Object.hasOwn(campos, 'conta_bancaria_id')) && !pagamentoDireto) {
+  if ((baixado || temCampo(campos, 'conta_bancaria_id')) && !pagamentoDireto) {
     const conta = await db.prepare('SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = ?').bind(novo.conta_bancaria_id).first<Row>()
     const preservaContaShare = baixado && novo.conta_bancaria_id === atual.conta_bancaria_id && String(conta?.tipo_caixa).toUpperCase() === 'SHARE'
     if (!preservaContaShare && (!conta || !['HOLDING', 'HOLD'].includes(String(conta.tipo_caixa).toUpperCase()) || conta.holding_id !== atual.holding_id)) return falhar('Selecione uma conta bancária da própria holding.')
@@ -64,7 +65,7 @@ export async function editarMovimentoHolding(db: D1Database, id: string, body: R
   if (mudouValor) for (let n = 0; n < restantes && n < ordem.length; n++) inteiros[ordem[n].i]++
   for (const [i, rateio] of rateios.entries()) {
     const dados: Row = {}
-    for (const [origem, destino] of [['descricao', 'descricao_despesa'], ['data_emissao', 'data_emissao'], ['data_vencimento', 'data_vencimento'], ['data_pagamento', 'data_pagamento'], ['observacoes', 'observacoes'], ['status', 'status']]) if (Object.hasOwn(campos, origem)) dados[destino] = campos[origem]
+    for (const [origem, destino] of [['descricao', 'descricao_despesa'], ['data_emissao', 'data_emissao'], ['data_vencimento', 'data_vencimento'], ['data_pagamento', 'data_pagamento'], ['observacoes', 'observacoes'], ['status', 'status']]) if (temCampo(campos, origem)) dados[destino] = campos[origem]
     if (alterouPagamentoDireto) dados.pago_diretamente = pagamentoDireto ? 1 : 0
     if (mudouValor) {
       dados.valor_total_centavos = valor
@@ -74,7 +75,7 @@ export async function editarMovimentoHolding(db: D1Database, id: string, body: R
     atualizar('rateio_hold', dados, 'id', rateio.id)
   }
   const pagar: Row = {}
-  for (const [origem, destino] of [['descricao', 'descricao'], ['data_vencimento', 'data_vencimento'], ['valor_centavos', 'valor_centavos'], ['data_pagamento', 'data_pagamento'], ['conta_bancaria_id', 'banco_pagamento'], ['comprovante_url', 'comprovante_pagamento_url']]) if (Object.hasOwn(campos, origem)) pagar[destino] = campos[origem]
+  for (const [origem, destino] of [['descricao', 'descricao'], ['data_vencimento', 'data_vencimento'], ['valor_centavos', 'valor_centavos'], ['data_pagamento', 'data_pagamento'], ['conta_bancaria_id', 'banco_pagamento'], ['comprovante_url', 'comprovante_pagamento_url']]) if (temCampo(campos, origem)) pagar[destino] = campos[origem]
   if (alterouPagamentoDireto && pagamentoDireto) pagar.banco_pagamento = null
   atualizar('contas_apagar', pagar, 'movimentos_id', id)
   if (statements.length) await db.batch(statements)
