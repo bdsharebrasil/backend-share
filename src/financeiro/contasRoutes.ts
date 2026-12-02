@@ -70,9 +70,10 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     const nomes = await listar(c.env.SHARE_DB, `SELECT ca.id, COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS nome FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${rateioIds.map(() => '?').join(',')})`, ...rateioIds)
     for (const row of nomes) if (row.id && row.nome) rateioNomes.set(String(row.id), String(row.nome))
   }
+  const origensPorId = new Map(rows.map(row => [String(row.id), String(row.origem_tipo ?? '').toUpperCase()]))
   return mapped.map(conta => {
     const allocation = resolved.get(String(conta.id))
-    return { ...conta, fonteLancamento: Boolean(conta.lancamentoId && !conta.cotistaId && !allocation?.rateios.length), rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
+    return { ...conta, fonteLancamento: Boolean(conta.lancamentoId && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA'].includes(origensPorId.get(String(conta.id)) ?? '')), rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })), conciliacaoErro: allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.') }
   })
 }
 
