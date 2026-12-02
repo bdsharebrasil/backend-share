@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import ts from 'typescript';
 import { Hono } from 'hono';
+import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts';
 import {
   retornarRelatorioRascunho,
   CONCORRENCIA_RELATORIO_SQL,
@@ -141,6 +142,7 @@ function ambiente(campos = {}) {
     },
   };
   const deps = {
+    semSegredos,
     extractSupabaseUserId: () => null,
     retornarRelatorioRascunho,
     CONCORRENCIA_RELATORIO_SQL,
@@ -218,13 +220,11 @@ test('aguardando aprovação com links volta a rascunho e invalida links e PDF',
   assert.equal(row.status_aprovacao_tripulante, 'pendente');
   assert.equal(row.numero_relatorio, 'REL-ARM-007/26 PR-LRM');
   assert.equal(row.total_valor, 900);
-  for (const campo of [
-    'pdf_path',
-    'pdf_url',
-    'token_aprovacao_tripulante_1',
-    'token_aprovacao_tripulante_2',
-    'enviado_para_tripulante_em',
-  ])
+  for (const campo of ['pdf_path', 'token_aprovacao_tripulante_1', 'token_aprovacao_tripulante_2']) {
+    assert.equal(campo in row, false, campo);
+    assert.equal(a.atual()[campo], null, campo);
+  }
+  for (const campo of ['pdf_url', 'enviado_para_tripulante_em'])
     assert.equal(row[campo], null, campo);
   assert.deepEqual(a.apagados, ['share/relatorios/r1.pdf']);
   for (const token of ['token1', 'token2']) {

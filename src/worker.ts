@@ -34,12 +34,13 @@ import { colaboradorVoosRoutes } from './routes/colaboradorVoosRoutes'
 import { ctmRoutes } from './routes/ctmRoutes'
 import { rastreioRoutes, coletarRastreioAgendado } from './routes/rastreioRoutes'
 import { criarV1Routes } from './routes/v1Routes'
-import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, usuarioTemPapel } from './financeiro/financeiroAuth'
+import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, usuarioTemPapel, ESCOPO_LEITURA_RELATORIO_SQL } from './financeiro/financeiroAuth'
 import { FinanceError, processFinanceQueue } from './financeiro/FinanceiroKernel'
 import { CATEGORIA_CLIENTE_RELATORIO_ID, CATEGORIA_SHARE_DESPESA_RELATORIO, CATEGORIA_SHARE_ENTRADA_RELATORIO_ID, calcularVencimentoReembolsoTripulante, findLancamentoClientId, registrarDespesaDiretaRelatorioViagem, sincronizarRelatorioViagemFinanceiro } from './relatorioFinanceiro'
 import { ensureRelatorioContaAReceber, repairRelatorioContaReceberLinkStatements } from './financeiro/relatorioContaReceber'
 import { lotesIcaoRelatorio, nomearRotaRelatorio, sequenciaRotaRelatorio, type PernaRotaRelatorio } from './relatorioViagemRota'
 import { calcularTotaisDespesasTripulante, dataFimProvisoriaVoo, normalizarDespesasTripulante, type PosicaoTripulante } from './relatorioDespesaViagemTripulante'
+import { semSegredos } from './relatorioDespesaViagemResposta'
 import { validateWorkerSchema } from './lib/schema'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from './lib/flightStatus'
 import { escapeHtml } from './lib/format'
@@ -4173,7 +4174,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/minhas', async c => {
         ajustesPorRelatorio.set(ajuste.relatorio_despesa_viagem_id, lista)
       }
     }
-    return c.json({ relatorios: reportRows.map((row) => ({
+    return c.json({ relatorios: reportRows.map((row) => semSegredos({
       ...row,
       status: statusRelatorioViagem(row.status),
       despesas: despesasRelatorioViagem(row.despesas),
@@ -4203,6 +4204,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   try {
     await garantirTabelaRelatorioDespesaViagem(c)
+    const podeConsultarTodos = await usuarioPodeGerenciarFinanceiro(c.env.SHARE_DB, user.id)
     const rows = await c.env.SHARE_DB.prepare(`SELECT r.*,
         CASE WHEN r.socio_id IS NOT NULL
           THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente)
@@ -4236,8 +4238,9 @@ app.get('/api/financeiro/relatorios-despesa-viagem', async c => {
       LEFT JOIN tripulacao_freelancer f1 ON f1.id = r.tripulacao_id
       LEFT JOIN tripulacao t2 ON t2.id = r.tripulante_id_2
       LEFT JOIN tripulacao_freelancer f2 ON f2.id = r.tripulante_id_2
-      ORDER BY date(r.data_inicio) DESC, r.criado_em DESC LIMIT 200`).all<Record<string, any>>()
-    return c.json({ relatorios: (rows.results || []).map((row) => ({ ...row, status: statusRelatorioViagem(row.status), despesas: despesasRelatorioViagem(row.despesas) })) })
+      ${podeConsultarTodos ? '' : `WHERE ${ESCOPO_LEITURA_RELATORIO_SQL}`}
+      ORDER BY date(r.data_inicio) DESC, r.criado_em DESC LIMIT 200`).bind(...(podeConsultarTodos ? [] : [user.id])).all<Record<string, any>>()
+    return c.json({ relatorios: (rows.results || []).map((row) => semSegredos({ ...row, status: statusRelatorioViagem(row.status), despesas: despesasRelatorioViagem(row.despesas) })) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:listar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_listar_relatorios' }, 500)
@@ -4354,7 +4357,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
         return c.json({ error: 'relatorio_existente_de_outro_tripulante' }, 409)
       }
       const relatorio = await buscarRelatorioViagemComNomes(c, relatorioExistente.id)
-      return c.json({ relatorio: relatorio ? { ...relatorio, tripulante_pos: tripulantePos } : null })
+      return c.json({ relatorio: semSegredos(relatorio ? { ...relatorio, tripulante_pos: tripulantePos } : null) })
     }
     if (!voo.cliente_id || !voo.aeronave_id || !voo.matricula_aeronave) return c.json({ error: 'dados_do_voo_incompletos' }, 409)
     const dataInicio = String(voo.data_agendada || '').slice(0, 10)
@@ -4378,7 +4381,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
     ).run()
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.json({ error: 'falha_ao_carregar_relatorio_criado' }, 500)
-    return c.json({ relatorio: { ...relatorio, tripulante_pos: tripulantePos } }, 201)
+    return c.json({ relatorio: semSegredos({ ...relatorio, tripulante_pos: tripulantePos }) }, 201)
   } catch (error: any) {
     if (String(error?.message || '').includes('UNIQUE constraint failed')) {
       // O banco legado mantém índice UNIQUE(numero_voo). Para dois clientes
@@ -4395,7 +4398,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
           FROM relatorio_despesa_viagem r LEFT JOIN tripulacao t1 ON t1.id = r.tripulacao_id
           LEFT JOIN tripulacao t2 ON t2.id = r.tripulante_id_2 WHERE r.id = ?2 AND (t1.user_id = ?1 OR t2.user_id = ?1)`)
           .bind(userId, existente.id).first<{ tripulante_pos: 1 | 2 }>()
-        if (relatorio && posicao) return c.json({ relatorio: { ...relatorio, tripulante_pos: posicao.tripulante_pos } })
+        if (relatorio && posicao) return c.json({ relatorio: semSegredos({ ...relatorio, tripulante_pos: posicao.tripulante_pos }) })
       }
     }
     log.error('[relatorio-despesa-viagem:iniciar-do-voo]', error?.message || error)
@@ -4410,7 +4413,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
     await garantirTabelaRelatorioDespesaViagem(c)
     const relatorio = await buscarRelatorioViagemComNomes(c, c.req.param('id'))
     if (!relatorio) return c.notFound()
-    return c.json({ relatorio })
+    return c.json({ relatorio: semSegredos(relatorio) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:detalhe]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_carregar_relatorio' }, 500)
@@ -4476,7 +4479,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem', async c => {
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.json({ error: 'falha_ao_carregar_relatorio_criado' }, 500)
     if (['finalizado', 'enviado_cliente'].includes(status)) await sincronizarRelatorioViagemFinanceiro(db, relatorio, user.id)
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) }, 201)
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) }, 201)
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:criar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_criar_relatorio' }, 500)
@@ -4620,7 +4623,7 @@ app.patch('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
         await db.prepare("UPDATE lancamentos SET url_doc = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?1").bind(id).run()
       }
     }
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:atualizar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_atualizar_relatorio' }, 400)
@@ -4665,7 +4668,7 @@ app.put('/api/financeiro/relatorios-despesa-viagem/:id/despesas-tripulante', asy
     if (!resultado.meta.changes) return c.json({ error: 'relatorio_alterado_ou_finalizado' }, 409)
     await reindexarAnexosDespesasTripulante(c, id, atual.despesas, despesas)
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
-    return c.json({ relatorio: relatorio ? { ...relatorio, tripulante_pos: posicao } : null })
+    return c.json({ relatorio: semSegredos(relatorio ? { ...relatorio, tripulante_pos: posicao } : null) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:despesas-tripulante]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_salvar_despesas' }, 400)
@@ -4787,7 +4790,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/finalizar', async c => {
       ]))[2]
       : await updateStatement.run()
     if (!result.meta.changes) return c.json({ error: 'relatorio_alterado_concorrente' }, 409)
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:finalizar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_finalizar_relatorio' }, 400)
@@ -4803,7 +4806,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/voltar-rascunho', async 
     const db = c.env.SHARE_DB
     const retorno = await retornarRelatorioRascunho(db, id)
     if (retorno.status !== 200) return c.json({ error: retorno.error }, retorno.status)
-    if (!retorno.alterado) return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) })
+    if (!retorno.alterado) return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
     const atual = retorno.atual
     await db.prepare(`INSERT INTO auditoria_financeira (id, entidade, entidade_id, operacao, usuario_id, motivo)
       VALUES (?1, 'relatorio_despesa_viagem', ?2, 'VOLTAR_RASCUNHO', ?3, ?4)`).bind(
@@ -4811,7 +4814,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/voltar-rascunho', async 
     ).run()
     if (atual.pdf_path) await shareBrasilBucket(c).delete(atual.pdf_path).catch(() => undefined)
     await db.prepare("UPDATE lancamentos SET url_doc = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?1").bind(id).run()
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:voltar-rascunho]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_voltar_rascunho' }, 400)
@@ -4851,7 +4854,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-aprovacao', async
     const numeroRelatorio = encodeURI(String(dadosEnvio.numero_relatorio || ''))
     const link = `https://gestao.share-brasil.com/aprovar-relatorio?${numeroRelatorio}#${encodeURIComponent(token)}`
     const mensagem = `Olá tripulante, segue a sua despesa de viagem para aprovação\n\n${link}`
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id), token, link, mensagem })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), token, link, mensagem })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:enviar-aprovacao]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_enviar_aprovacao' }, 400)
@@ -4878,7 +4881,7 @@ app.get('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
     }, { tripulante: 0, cliente: 0, sharebrasil: 0 })
     const anexos = await c.env.SHARE_DB.prepare('SELECT id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, tipo_arquivo, tamanho_arquivo, criado_em FROM relatorio_despesa_viagem_anexos WHERE relatorio_despesa_viagem_id = ?1 ORDER BY indice_despesa, criado_em').bind(row.id).all()
     const comprovantes = (anexos.results || []).map((anexo: any) => ({ ...anexo, url_arquivo: `/api/public/relatorios-despesa-viagem/aprovacao/${encodeURIComponent(token)}/comprovantes/${encodeURIComponent(anexo.id)}` }))
-    return c.json({ relatorio: { ...row, despesas, anexos: comprovantes }, resumo: { total_a_receber: totais.tripulante, cliente_pagou: totais.cliente, share_brasil_pagou: totais.sharebrasil }, tripulante_pos: row.tripulante_pos })
+    return c.json({ relatorio: semSegredos({ ...row, despesas, anexos: comprovantes }, token), resumo: { total_a_receber: totais.tripulante, cliente_pagou: totais.cliente, share_brasil_pagou: totais.sharebrasil }, tripulante_pos: row.tripulante_pos })
   } catch (error: any) { return c.json({ error: error?.message || 'falha_ao_consultar_aprovacao' }, 400) }
 })
 
@@ -5005,7 +5008,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/aprovacao', async c => {
       }
     }
     if (!body.aprovado && !retryApprovedSync) await notifyReportRejection(c, updated, String(body.observacoes || '').trim(), userId)
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, id) })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
   } catch (error: any) { log.error('[relatorio-despesa-viagem:aprovacao-direta]', error?.message || error); return c.json({ error: error?.message || 'falha_ao_decidir_aprovacao' }, 400) }
 })
 app.get('/api/financeiro/relatorios-despesa-viagem/:id/programacao-reembolso', async c => {
@@ -5063,7 +5066,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
           emailId: body.email_enviado_id || null,
         })
       }
-      return c.json({ success: true, status: 'enviado_cliente', relatorio: await buscarRelatorioViagemComNomes(c, id), message: 'Despesa enviada diretamente ao cliente.' })
+      return c.json({ success: true, status: 'enviado_cliente', relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: 'Despesa enviada diretamente ao cliente.' })
     }
     const cotista = await db.prepare(`SELECT id FROM cotista_aeronave WHERE aeronave_id = ?1
       AND ((?2 IS NOT NULL AND socio_id = ?2) OR (?3 IS NOT NULL AND cliente_id = ?3))
@@ -5146,7 +5149,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
           AND UPPER(COALESCE(status, '')) <> 'CANCELADO' LIMIT 1`).bind(id, cotista.id).first<{ id: string }>()
       const recebivelHoldingCriado = holdingReceivable.status === 'created' && contaHoldingPersistida?.id === holdingReceivable.id
       await persistirMetadadosFinanceirosRelatorio(db, id, user.id, body.email_enviado_id || null, true, body.data_vencimento)
-      return c.json({ success: true, status: 'enviado_cliente', conta_receber_id: contaHoldingPersistida?.id || contaIdHolding, movimento_holding_id: movimentoId, relatorio: await buscarRelatorioViagemComNomes(c, id), message: recebivelHoldingCriado ? 'Reembolso programado ao cliente.' : 'Reembolso já enviado ao cliente.' })
+      return c.json({ success: true, status: 'enviado_cliente', conta_receber_id: contaHoldingPersistida?.id || contaIdHolding, movimento_holding_id: movimentoId, relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: recebivelHoldingCriado ? 'Reembolso programado ao cliente.' : 'Reembolso já enviado ao cliente.' })
     }
     const clienteKey = `${idempotencyBase}:LANCAMENTO_CLIENTE`
     const shareKey = `${idempotencyBase}:LANCAMENTO_SHARE`
@@ -5193,7 +5196,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
         AND UPPER(COALESCE(status, '')) <> 'CANCELADO' LIMIT 1`).bind(id, cotista.id).first<{ id: string }>()
     const recebivelCriado = receivable.status === 'created' && contaReceberPersistida?.id === receivable.id
     await persistirMetadadosFinanceirosRelatorio(db, id, user.id, body.email_enviado_id || null, true, body.data_vencimento)
-    return c.json({ success: true, status: 'enviado_cliente', conta_receber_id: contaReceberPersistida?.id || receivable.id, lancamento_cliente_id: clienteLancamentoFinalId, lancamento_share_id: shareLancamentoFinalId, relatorio: await buscarRelatorioViagemComNomes(c, id), message: existingClientLancamento || existingShareLancamento || !recebivelCriado ? 'Reembolso já enviado ao cliente.' : 'Reembolso programado ao cliente.' })
+    return c.json({ success: true, status: 'enviado_cliente', conta_receber_id: contaReceberPersistida?.id || receivable.id, lancamento_cliente_id: clienteLancamentoFinalId, lancamento_share_id: shareLancamentoFinalId, relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: existingClientLancamento || existingShareLancamento || !recebivelCriado ? 'Reembolso já enviado ao cliente.' : 'Reembolso programado ao cliente.' })
   } catch (error: any) { log.error('[relatorio-despesa-viagem:enviar-cliente]', error?.message || error); return c.json({ error: error?.message || 'falha_ao_enviar_cliente' }, 400) }
 })
 app.post('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
@@ -5286,7 +5289,7 @@ app.post('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
         return c.json({ error: 'aprovacao_registrada_falha_conta_a_pagar', message: 'A aprovação foi registrada, mas a conta a pagar não pôde ser gerada. Reenvie a aprovação para tentar novamente.' }, 500)
       }
     }
-    return c.json({ relatorio: await buscarRelatorioViagemComNomes(c, row.id), aprovado: body.aprovado })
+    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, row.id), token), aprovado: body.aprovado })
   } catch (error: any) { log.error('[relatorio-despesa-viagem:aprovacao-publica]', error?.message || error); return c.json({ error: error?.message || 'falha_ao_decidir_aprovacao' }, 400) }
 })
 app.delete('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
