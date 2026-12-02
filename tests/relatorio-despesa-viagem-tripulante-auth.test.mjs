@@ -13,24 +13,29 @@ function contextoAtivo() {
   }
 }
 
-test('usuário autenticado acessa as consultas do relatório, inclusive sem ser tripulante', async (t) => {
+test('usuário autenticado acessa opções e listagens; recursos individuais exigem vínculo', async (t) => {
   const fetchOriginal = globalThis.fetch
   t.after(() => { globalThis.fetch = fetchOriginal })
   globalThis.fetch = async () => Response.json({ id: 'tripulante-teste' })
   const caminhosPermitidos = [
     ['GET', '/api/financeiro/relatorios-despesa-viagem/opcoes'],
     ['GET', '/api/financeiro/relatorios-despesa-viagem'],
-    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1'],
-    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/pdf'],
-    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos/anexo-1/arquivo'],
-    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos-tripulante/anexo-1/arquivo'],
-    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos-rejeicao/anexo-1/arquivo'],
     ['GET', '/api/financeiro/relatorios-despesa-viagem/meus-voos'],
     ['GET', '/api/financeiro/relatorios-despesa-viagem/minhas'],
   ]
   for (const [metodo, caminho] of caminhosPermitidos) {
     const acesso = await autorizarRequisicaoFinanceira(contextoAtivo(), caminho, metodo)
     assert.deepEqual(acesso, { autorizado: true, userId: 'tripulante-teste' }, `${metodo} ${caminho}`)
+  }
+  for (const [metodo, caminho] of [
+    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1'],
+    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/pdf'],
+    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos/anexo-1/arquivo'],
+    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos-tripulante/anexo-1/arquivo'],
+    ['GET', '/api/financeiro/relatorios-despesa-viagem/relatorio-1/anexos-rejeicao/anexo-1/arquivo'],
+  ]) {
+    const acesso = await autorizarRequisicaoFinanceira(contextoAtivo(), caminho, metodo)
+    assert.deepEqual(acesso, { autorizado: false, status: 403 }, `${metodo} ${caminho}`)
   }
 })
 

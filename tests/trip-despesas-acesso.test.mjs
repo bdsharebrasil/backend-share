@@ -35,17 +35,17 @@ test("finalização da tripulação é autorizada no middleware e protegida por 
   assert.match(finalize, /statusFinalizado/);
 });
 
-test("PDF privado exige autenticação, mas a leitura é comum aos perfis autenticados", () => {
+test("PDF privado exige autenticação e passa pelo controle de vínculo do middleware", () => {
   const pdf = route(worker,
     "app.get('/api/financeiro/relatorios-despesa-viagem/:id/pdf'",
     "function parseRejectionAttachments(");
   assert.match(pdf, /authenticatedColaborador\(c\)/);
-  assert.doesNotMatch(pdf, /relatorio_nao_pertence_ao_tripulante/);
+  assert.match(auth, /usuarioPodeAcessarRelatorio\(c\.env\.SHARE_DB, userId, relatorioId\)/);
   assert.match(pdf, /Cache-Control': 'private, no-store'/);
   assert.match(pdf, /Content-Type': 'application\/pdf'/);
 });
 
-test("comprovantes do relatório usam rota autenticada comum aos perfis", () => {
+test("comprovantes do relatório usam rota autenticada com vínculo validado no middleware", () => {
   const minhas = route(worker,
     "app.get('/api/financeiro/relatorios-despesa-viagem/minhas'",
     "app.get('/api/financeiro/relatorios-despesa-viagem',");
@@ -54,5 +54,5 @@ test("comprovantes do relatório usam rota autenticada comum aos perfis", () => 
     "app.get('/api/financeiro/relatorios-despesa-viagem/:id/anexos-tripulante/:anexoId/arquivo'",
     "app.post('/api/financeiro/relatorios-despesa-viagem/:id/finalizar'");
   assert.match(proof, /authenticatedColaborador\(c\)/);
-  assert.doesNotMatch(proof, /relatorio_nao_pertence_ao_tripulante/);
+  assert.match(auth, /usuarioPodeAcessarRelatorio\(c\.env\.SHARE_DB, userId, relatorioId\)/);
 });

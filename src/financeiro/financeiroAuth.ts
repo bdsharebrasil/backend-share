@@ -51,6 +51,20 @@ export async function usuarioPodeGerenciarFinanceiro(db: FinanceiroAuthDb, userI
   return usuarioTemPapel(db, userId, PAPEIS_FINANCEIROS)
 }
 
+// Compartilhado entre a listagem e o acesso individual aos documentos.
+export const ESCOPO_LEITURA_RELATORIO_SQL = `(r.criado_por = ?1 OR EXISTS (
+  SELECT 1 FROM tripulacao t WHERE t.user_id = ?1
+    AND (t.id = r.tripulacao_id OR t.id = r.tripulante_id_2)
+))`
+
+export async function usuarioPodeAcessarRelatorio(db: FinanceiroAuthDb, userId: string, relatorioId: string): Promise<boolean> {
+  if (!userId || !relatorioId) return false
+  if (await usuarioPodeGerenciarFinanceiro(db, userId)) return true
+  const row = await db.prepare(`SELECT 1 FROM relatorio_despesa_viagem r
+    WHERE r.id = ?2 AND ${ESCOPO_LEITURA_RELATORIO_SQL} LIMIT 1`).bind(userId, relatorioId).first()
+  return Boolean(row)
+}
+
 export async function usuarioPodeAcessarRecibo(
   db: FinanceiroAuthDb,
   userId: string,
@@ -156,10 +170,15 @@ export async function autorizarRequisicaoFinanceira(
   if (path === '/pagamentos-folha' || path.startsWith('/pagamentos-folha/')) {
     return { autorizado: true, userId }
   }
-  // Consultas de relatórios são permitidas a qualquer usuário autenticado.
-  // As rotas de escrita continuam passando pelas regras de colaborador ativo
-  // ou pelo papel financeiro abaixo.
+  // A listagem filtra o escopo na consulta. Detalhe, PDF e todos os tipos de
+  // anexo exigem vínculo ao relatório ou papel financeiro antes de ler o R2.
   if (usuarioPodeConsultarRelatorio(path, method)) {
+    const recurso = path.match(/^\/relatorios-despesa-viagem\/([^/]+)(?:\/pdf|\/anexos(?:-tripulante|-rejeicao)?\/[^/]+\/arquivo)?$/)
+    if (recurso && !['opcoes', 'minhas', 'meus-voos'].includes(recurso[1])) {
+      let relatorioId: string
+      try { relatorioId = decodeURIComponent(recurso[1]) } catch { return { autorizado: false, status: 403 } }
+      if (!await usuarioPodeAcessarRelatorio(c.env.SHARE_DB, userId, relatorioId)) return { autorizado: false, status: 403 }
+    }
     return { autorizado: true, userId }
   }
   if (usuarioPodeConsultarDashboard(path, method)) {
