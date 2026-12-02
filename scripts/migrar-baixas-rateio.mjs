@@ -19,10 +19,16 @@ function exigir(condicao, erro) {
 
 export function planejarMigracao(consultar, remover = false) {
   const comandos = []
+  if (!remover && !consultar('PRAGMA table_info(financeiro_baixa_revisoes)').length) {
+    comandos.push('CREATE TABLE IF NOT EXISTS financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);')
+  }
   for (const [rateio, legado] of dominios) {
     const colunas = tabela => consultar(`PRAGMA table_info(${tabela})`).map(c => c.name)
     const destino = colunas(rateio)
     if (!destino.includes('id')) throw new Error(`Rateio ausente: ${rateio}`)
+    if (!remover && !destino.includes('registrado_por')) {
+      comandos.push(`ALTER TABLE ${rateio} ADD COLUMN registrado_por TEXT;`)
+    }
     const preparado = destino.includes('baixas_json')
     if (!preparado) {
       if (remover) throw new Error(`Prepare ${rateio} antes de remover o legado`)

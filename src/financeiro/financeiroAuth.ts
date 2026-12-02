@@ -51,6 +51,13 @@ export async function usuarioPodeGerenciarFinanceiro(db: FinanceiroAuthDb, userI
   return usuarioTemPapel(db, userId, PAPEIS_FINANCEIROS)
 }
 
+export function usuarioPodeDarBaixaDireta(db: FinanceiroAuthDb, userId: string): Promise<boolean> {
+  return usuarioTemPapel(db, userId, [
+    'admin', 'administrador', 'gestor_master', 'gestormaster',
+    'financeiro_master', 'financeiromaster', 'financeiro',
+  ])
+}
+
 // Compartilhado entre a listagem e o acesso individual aos documentos.
 export const ESCOPO_LEITURA_RELATORIO_SQL = `(r.criado_por = ?1 OR EXISTS (
   SELECT 1 FROM tripulacao t WHERE t.user_id = ?1
