@@ -96,3 +96,26 @@ test('subdomínio falso não corresponde ao wildcard Share Brasil', async () => 
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), null)
   }
 })
+
+test('sharebrasil.app permite preflight e respostas da API para a raiz e subdomínios HTTPS', async () => {
+  for (const origin of ['https://sharebrasil.app', 'https://gestao.sharebrasil.app', 'https://app.interno.sharebrasil.app']) {
+    const options = await preflight(origin)
+    assert.equal(options.status, 204)
+    assert.equal(options.headers.get('Access-Control-Allow-Origin'), origin)
+
+    const response = await app.request('https://api.share-brasil.com/api/interno/agendamento', { headers: { Origin: origin } })
+    assert.equal(response.status, 200)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin)
+  }
+})
+
+test('CORS rejeita origens parecidas com sharebrasil.app e origens fora do padrão HTTPS', async () => {
+  for (const origin of [
+    'https://sharebrasil.app.example.com', 'https://evilsharebrasil.app',
+    'http://gestao.sharebrasil.app', 'https://gestao.sharebrasil.app:8443',
+    'https://gestao.sharebrasil.app/path',
+  ]) {
+    const response = await preflight(origin)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), null, origin)
+  }
+})
