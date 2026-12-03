@@ -1,3 +1,5 @@
+import { calcularCelulasDiario, recalcularCelulasDiario } from './celulasDiario'
+
 /**
  * Espelha cada perna da jornada no Diário de Bordo, sem assinar nem confirmar.
  * Fonte única dos horários: pernas_jornada_voo. Um ID determinístico por perna
@@ -61,7 +63,7 @@ export async function sincronizarDiarioDaPerna(db: D1Database, pernaId: string, 
   let diarioMesId = dbMes?.id
   if (!diarioMesId) {
     const anterior = await db.prepare(`
-      SELECT celula_atual_ttotal, celula_atual_tvoo, celula_prox_revisao_ttotal, celula_prox_revisao_tvoo,
+      SELECT id, celula_atual_ttotal, celula_atual_tvoo, celula_prox_revisao_ttotal, celula_prox_revisao_tvoo,
         horimetro_final, aerodromo_base, consumo_combustivel, tem_tarifa_diaria, tarifa_diaria, modo_celula
       FROM diario_mes WHERE aeronave_id = ?1 AND (ano < ?2 OR (ano = ?2 AND mes < ?3))
       ORDER BY ano DESC, mes DESC LIMIT 1
@@ -69,7 +71,9 @@ export async function sincronizarDiarioDaPerna(db: D1Database, pernaId: string, 
     // ID estável: duas requisições simultâneas para o mesmo mês não abrem
     // dois diários. O valor inicial é herdado do mês anterior quando existe.
     const id = `auto-${p.aeronave_id}-${String(ano)}${String(mes).padStart(2, '0')}`
-    const baseTotal = numero(anterior?.celula_atual_ttotal), baseVoo = numero(anterior?.celula_atual_tvoo)
+    const celulasAnteriores = anterior ? await calcularCelulasDiario(db, anterior.id) : null
+    const baseTotal = numero(celulasAnteriores?.totais.celula_atual_ttotal ?? anterior?.celula_atual_ttotal)
+    const baseVoo = celulasAnteriores?.referenciaVoo ? celulasAnteriores.totais.celula_atual_tvoo : 0
     await db.prepare(`
       INSERT OR IGNORE INTO diario_mes
       (id, aeronave_id, ano, mes, celula_anterior_ttotal, celula_atual_ttotal,
@@ -84,7 +88,7 @@ export async function sincronizarDiarioDaPerna(db: D1Database, pernaId: string, 
       numero(anterior?.horimetro_final), anterior?.aerodromo_base || null,
       numero(anterior?.tarifa_diaria), anterior?.consumo_combustivel || null,
       anterior?.tem_tarifa_diaria == null ? 1 : Number(anterior.tem_tarifa_diaria),
-      baseVoo, baseVoo, numero(anterior?.celula_prox_revisao_tvoo),
+      baseVoo, baseVoo, celulasAnteriores?.referenciaVoo ? numero(anterior?.celula_prox_revisao_tvoo) : 0,
       anterior?.modo_celula === 'tvoo' ? 'tvoo' : 'tempo_total',
     ).run()
     const aberto = await db.prepare('SELECT id, fechado FROM diario_mes WHERE aeronave_id = ?1 AND ano = ?2 AND mes = ?3 ORDER BY id LIMIT 1').bind(p.aeronave_id, ano, mes).first<{ id: string; fechado: number }>()
@@ -179,36 +183,6 @@ export async function sincronizarDiarioDaPerna(db: D1Database, pernaId: string, 
     hhmm(p.horario_pouso), hhmm(p.horario_corte), tempoVoo, tempoTotal, lancamentoId,
     p.horario_pouso ? 1 : 0,
   ).run()
-  await recalcularTotaisDiarioAutomatico(db, diarioMesId)
+  await recalcularCelulasDiario(db, diarioMesId)
   return { status: 'rascunho', lancamento_id: lancamentoId, diario_mes_id: diarioMesId }
-}
-
-export async function recalcularTotaisDiarioAutomatico(db: D1Database, diarioMesId: string): Promise<void> {
-  const mes = await db.prepare(`
-    SELECT celula_anterior_ttotal, celula_anterior_tvoo, celula_prox_revisao_ttotal, celula_prox_revisao_tvoo
-    FROM diario_mes WHERE id = ?1
-  `).bind(diarioMesId).first<Record<string, number>>()
-  if (!mes) return
-  const rows = await db.prepare(`
-    SELECT id, tempo_voo, tempo_total FROM lancamentos_diario_bordo
-    WHERE diario_mes_id = ?1 ORDER BY date(data_registro), numero_sequencial, id
-  `).bind(diarioMesId).all<{ id: string; tempo_voo: number; tempo_total: number }>()
-  let total = numero(mes.celula_anterior_ttotal), voo = numero(mes.celula_anterior_tvoo)
-  const updates: D1PreparedStatement[] = []
-  for (const row of rows.results || []) {
-    total = arredondar(total + numero(row.tempo_total))
-    voo = arredondar(voo + numero(row.tempo_voo))
-    updates.push(db.prepare('UPDATE lancamentos_diario_bordo SET celula = ?1, celula_tvoo = ?2 WHERE id = ?3').bind(total, voo, row.id))
-  }
-  if (updates.length) await db.batch(updates)
-  const limiteTotal = numero(mes.celula_prox_revisao_ttotal), limiteVoo = numero(mes.celula_prox_revisao_tvoo)
-  const proximaTotal = limiteTotal <= 0 && limiteVoo > 0 ? arredondar(total + limiteVoo - voo) : limiteTotal
-  const proximaVoo = limiteVoo <= 0 && limiteTotal > 0 ? arredondar(voo + limiteTotal - total) : limiteVoo
-  await db.prepare(`
-    UPDATE diario_mes SET celula_atual_ttotal = ?1, celula_atual_tvoo = ?2,
-    celula_prox_revisao_ttotal = ?3, celula_prox_revisao_tvoo = ?4,
-    celula_disponivel_ttotal = ?5, celula_disponivel_tvoo = ?6 WHERE id = ?7
-  `).bind(total, voo, proximaTotal, proximaVoo,
-    proximaTotal > 0 ? arredondar(proximaTotal - total) : 0,
-    proximaVoo > 0 ? arredondar(proximaVoo - voo) : 0, diarioMesId).run()
 }
