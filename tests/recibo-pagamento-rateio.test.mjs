@@ -96,7 +96,7 @@ test("programação de reembolso vincula rateio ao lançamento cliente e transfe
   const fim = routes.indexOf("recibosRoutes.post('/recibos/:id/cancelar'", inicio);
   const caminho = routes.slice(inicio, fim);
   assert.match(caminho, /const reembolso = await programarReciboReembolso/);
-  assert.match(caminho, /SELECT id, tipo_recibo, status, categoria_movimentacao_id, categoria_nome FROM recibos WHERE id = \?/);
+  assert.match(caminho, /SELECT \* FROM recibos WHERE id = \?/);
   assert.doesNotMatch(caminho, /receiptInicial\[campo\]/);
   assert.match(caminho, /reembolso\.lancamento_share_id \?\? reembolso\.lancamento_origem_id/);
   assert.match(caminho, /const lancamentoClienteId = String\(reembolso\.lancamento_cliente_id \?\? ''\)/);
@@ -137,7 +137,7 @@ test("histórico reconhece rateio de recibo sem depender de um lançamento espel
 
 test("respostas de recibo normalizam tipo_caixa para o contrato público", () => {
   assert.match(routes, /function normalizarTipoCaixaRecibo\(value: unknown, pagadorTipo\?: unknown\): 'SHARE' \| 'CLIENTE' \| 'HOLDING'/);
-  assert.match(routes, /tipo_caixa: normalizarTipoCaixaRecibo\(recibo\.tipo_caixa, recibo\.pagador_tipo\)/);
+  assert.match(routes, /tipo_caixa: recibo\.holding_id \? 'HOLDING' : normalizarTipoCaixaRecibo\(recibo\.tipo_caixa, recibo\.pagador_tipo\)/);
   assert.match(kernel, /tipo_caixa: \['cotista_aeronave', 'cliente'\]\.includes\(input\.pagador_tipo\) \? 'CLIENTE' : 'SHARE'/);
 });
 

@@ -106,19 +106,26 @@ async function prepareInsert(db: D1Database, table: string, row: Record<string, 
   return db.prepare(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).bind(...entries.map(([, value]) => value ?? null))
 }
 
-async function selectCotistas(db: D1Database, report: ReportRow): Promise<{ kind: OwnerKind; rows: CotistaRow[] }> {
-  const kind: OwnerKind = text(report.socio_id) ? 'HOLDING' : 'CLIENTE'
+export async function selectCotistas(db: D1Database, report: ReportRow): Promise<{ kind: OwnerKind; rows: CotistaRow[] }> {
+  const socioId = text(report.socio_id)
+  const clienteId = text(report.cliente_id)
+  const selected = socioId
+    ? await db.prepare('SELECT holding_id FROM hold_socios WHERE id = ?1 LIMIT 1').bind(socioId).first<{ holding_id: string | null }>()
+    : clienteId
+      ? await db.prepare('SELECT id AS holding_id FROM holdings WHERE id = ?1 LIMIT 1').bind(clienteId).first<{ holding_id: string }>()
+      : null
+  const holdingId = text(selected?.holding_id)
+  if (socioId && !holdingId) throw new Error('holding_do_socio_nao_encontrada')
+
+  const kind: OwnerKind = holdingId ? 'HOLDING' : 'CLIENTE'
   let result: D1Result<CotistaRow>
-  if (kind === 'HOLDING') {
-    const selected = await db.prepare('SELECT holding_id FROM hold_socios WHERE id = ?1 LIMIT 1').bind(text(report.socio_id)).first<{ holding_id: string | null }>()
-    const holdingId = text(selected?.holding_id)
-    if (!holdingId) throw new Error('holding_do_socio_nao_encontrada')
+  if (holdingId) {
     result = await db.prepare(`SELECT ca.id, ca.socio_id, hs.holding_id, ca.percentual_sociedade,
           COALESCE(hs.nome, ca.codigo_cliente) AS nome
        FROM cotista_aeronave ca
        INNER JOIN hold_socios hs ON hs.id = ca.socio_id
        WHERE ca.aeronave_id = ?1 AND hs.holding_id = ?2
-       ORDER BY ca.id`).bind(text(report.aeronave_id), holdingId).all<CotistaRow>()
+       ORDER BY hs.id, ca.id`).bind(text(report.aeronave_id), holdingId).all<CotistaRow>()
   } else {
     result = await db.prepare(`SELECT ca.id, ca.socio_id, NULL AS holding_id, ca.percentual_sociedade,
           COALESCE(cl.razao_social, ca.codigo_cliente) AS nome
@@ -129,7 +136,8 @@ async function selectCotistas(db: D1Database, report: ReportRow): Promise<{ kind
        ORDER BY CASE WHEN ca.id = ?2 THEN 0 ELSE 1 END, ca.id
        LIMIT 1`).bind(text(report.aeronave_id), text(report.cliente_id)).all<CotistaRow>()
   }
-  const rows = (result.results || []).filter((row) => text(row.id))
+  const rows = (result.results || []).filter((row, index, all) => text(row.id)
+    && (kind === 'CLIENTE' || index === 0 || row.socio_id !== all[index - 1].socio_id))
   if (!rows.length && kind === 'HOLDING') throw new Error('cotistas_holding_nao_encontrados')
   return { kind, rows }
 }
@@ -476,11 +484,20 @@ async function addRateiosHolding(
   description: string,
   userId: string | null,
   envioDireto?: EnvioDireto,
+  movimentoExistente?: string,
 ) {
   const movimentoStatus = 'EM_ABERTO'
   const rateioStatus = 'EM_ABERTO'
-  const movimentoId = envioDireto ? `relatorio-direto:${report.id}` : uuid()
-  statements.push(await prepareInsert(db, 'movimentos_holding', {
+  const movimentoId = movimentoExistente || (envioDireto ? `relatorio-direto:${report.id}` : `relatorio-holding:${report.id}`)
+  const categoria = await resolveCategoriaClienteRelatorio(db, report)
+  const rateiosExistentes = movimentoExistente
+    ? await db.prepare(`SELECT rh.socio_id
+        FROM financeiro_vinculos fv JOIN rateio_hold rh ON rh.id = fv.destino_id
+       WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ? AND fv.destino_tipo = 'RATEIO_HOLD'`)
+      .bind(text(report.id)).all<{ socio_id: string }>()
+    : null
+  const sociosComRateio = new Set(rateiosExistentes?.results.map((row) => row.socio_id) || [])
+  if (!movimentoExistente) statements.push(await prepareInsert(db, 'movimentos_holding', {
     id: movimentoId,
     holding_id: allocations[0]?.holding_id,
     socio_id: allocations[0]?.socio_id,
@@ -496,7 +513,8 @@ async function addRateiosHolding(
     data_vencimento: envioDireto?.vencimento || dateValue(report.data_vencimento_reembolso, dateValue(report.data_fim, dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)))),
     data_pagamento: null,
     descricao: description,
-    categoria_nome: 'DESPESAS DE VIAGEM',
+    categoria_id: categoria.id,
+    categoria_nome: categoria.nome,
     grupo_categoria: 'DESPESAS DE VIAGEM',
     fluxo: 'SAIDA',
     valor_centavos: amountCentavos,
@@ -508,17 +526,23 @@ async function addRateiosHolding(
   }))
   await addLinkStatements(db, statements, text(report.id), 'MOVIMENTO_HOLDING', movimentoId, 'RELATORIO_MOVIMENTO_HOLDING')
   for (const allocation of allocations) {
-    if (!allocation.socio_id) continue
+    if (!allocation.socio_id || sociosComRateio.has(allocation.socio_id)) continue
     const rateioId = envioDireto ? `relatorio-direto:${report.id}:${allocation.id}` : uuid()
     statements.push(await prepareInsert(db, 'rateio_hold', {
       id: rateioId,
+      movimento_id: movimentoId,
       movimento_holding_id: movimentoId,
       aeronave_id: text(report.aeronave_id),
       socio_id: allocation.socio_id,
       data_emissao: dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)),
       data_vencimento: envioDireto?.vencimento || dateValue(report.data_fim, dateValue(report.data_inicio, new Date().toISOString().slice(0, 10))),
       data_pagamento: null,
-      categoria_nome: 'DESPESAS DE VIAGEM',
+      categoria_id: categoria.id,
+      categoria_nome: categoria.nome,
+      subcategoria_1: categoria.subcategoria_1,
+      subcategoria_2: categoria.subcategoria_2,
+      subcategoria_3: categoria.subcategoria_3,
+      subcategoria_4: categoria.subcategoria_4,
       tipo_rateio: envioDireto?.tipoRateio || 'VARIAVEL_POR_VOO',
       periodicidade: envioDireto?.periodicidade || 'EVENTUAL',
       percentual_sociedade: numberValue(allocation.percentual_sociedade) || allocation.percentual_uso,
@@ -633,16 +657,20 @@ export async function sincronizarRelatorioViagemFinanceiro(
       ? await db.prepare(`SELECT fv.destino_id AS id FROM financeiro_vinculos fv
           INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
           WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
-            AND fv.destino_tipo = 'MOVIMENTO_HOLDING' AND mh.descricao = ?2 LIMIT 1`)
+            AND fv.destino_tipo = 'MOVIMENTO_HOLDING'
+          ORDER BY CASE WHEN mh.descricao = ?2 THEN 0 ELSE 1 END, fv.criado_em LIMIT 1`)
         .bind(reportId, reportDescription).first<{ id: string }>()
       : null
-    const consolidatedMovementId = text(consolidatedMovement?.id) || null
+    const consolidatedMovementId = kind === 'HOLDING' && rateioAllocations.length
+      ? await addRateiosHolding(db, statements, report, rateioAllocations, reportTotalCentavos,
+        reportDescription, userId, undefined, consolidatedMovement?.id)
+      : null
     if (consolidatedMovementId) {
-      await db.prepare(`UPDATE movimentos_holding SET fornecedor_nome = ?, numero_doc = ?, url_doc = ?, data_vencimento = ?
+      statements.push(db.prepare(`UPDATE movimentos_holding SET fornecedor_nome = ?, numero_doc = ?, url_doc = ?, data_vencimento = ?
         WHERE id = ?`).bind(
         FORNECEDOR_RELATORIO_VIAGEM, text(report.numero_relatorio), text(report.pdf_path) || null,
         existingDueDate, consolidatedMovementId,
-      ).run()
+      ))
     }
     const existingReceivableAmount = [...grouped.entries()]
       .filter(([payer]) => payer !== 'cliente')

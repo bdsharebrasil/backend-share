@@ -141,7 +141,7 @@ test("envio ao cliente usa uma categoria compatível com cada FK e tipo de caixa
   assert.match(rotaEnvioCliente, /SELECT id, nome FROM categoria_movimentacao_cliente WHERE id = \?1 LIMIT 1/);
   assert.match(rotaEnvioCliente, /categoria_cliente_id, categoria_nome, grupo_categoria/);
   assert.match(rotaEnvioCliente, /categoriaClienteId, categoriaCliente\.nome/);
-  assert.match(rotaEnvioCliente, /categoriaClienteId, categoriaCliente\.nome, valorCentavos/);
+  assert.match(financeiro, /categoria_id: categoria\.id,\s+categoria_nome: categoria\.nome/);
   assert.match(rotaEnvioCliente, /categoria_id: categoriaReceitaShare\.id/);
   assert.match(rotaEnvioCliente, /descricao, categoriaClienteId, categoriaCliente\.nome, categoriaCliente\.nome/);
   assert.match(rotaEnvioCliente, /categoriaReceitaShare\.id, categoriaReceitaShare\.nome, 'REEMBOLSOS ENTRADAS'/);
@@ -174,7 +174,7 @@ test("migração normaliza vínculos e protege unicidade ativa por relatório e 
 });
 
 test("holding compartilha reconciliação e vincula recebível ao movimento, não a lançamento", () => {
-  assert.match(rotaEnvioCliente, /if \(report\.socio_id\)/);
+  assert.match(rotaEnvioCliente, /if \(destino\.kind === 'HOLDING'\)/);
   assert.match(rotaEnvioCliente, /movimentos_id: movimentoId,[\s\S]*?lancamentos_id: null/);
   assert.match(rotaEnvioCliente, /communicated: true/);
   assert.match(rotaEnvioCliente, /reconciliation_required/);

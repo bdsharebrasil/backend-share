@@ -1076,6 +1076,7 @@ async function movimentoDoEnvio(db: Database, schema: SchemaCache, envioId: stri
     data_pagamento: pago ? dateValue(command.data_pagamento ?? command.data) : null,
     comprovante_url: pago ? command.comprovante_url : null, forma_pagamento: pago ? command.forma_pagamento : null,
     criado_por: userId, observacoes: command.observacoes, escopo_financeiro: escopoFinanceiro(command),
+    ...(command.colaborador_id ? { colaborador_id: command.colaborador_id } : {}),
     abastecimentos_id: command.abastecimentos_id, numero_voo: command.numero_voo,
     ...(command.numero_recibo ? { numero_recibo: command.numero_recibo, url_recibo: command.url_recibo } : {}),
     ...(holding ? { holding_id: holding.holdingId, socio_id: holding.socioId, categoria_id: categoria, fornecedor_id: fornecedor?.id }
@@ -2862,16 +2863,22 @@ export async function processFinanceQueue(
 }
 
 async function createReimbursementFinance(db: Database, schema: SchemaCache, command: Row, input: Row, receiptId: string, userId: string | null): Promise<{ shareLancamentoId: string; clienteLancamentoId: string | null; contaReceberId: string | null }> {
+  const { shareLancamentoId, statements } = await prepareReimbursementFinance(db, schema, command, input, receiptId, userId)
+  await db.batch(statements)
+  return { shareLancamentoId, clienteLancamentoId: null, contaReceberId: null }
+}
+
+async function prepareReimbursementFinance(db: Database, schema: SchemaCache, command: Row, input: Row, receiptId: string, userId: string | null) {
   const receiptMeta = await db.prepare('SELECT numero_recibo, url_recibo FROM recibos WHERE id = ? LIMIT 1').bind(receiptId).first<{ numero_recibo: string | null; url_recibo: string | null }>()
   const fornecedorId = nullableText(command.fornecedor_id ?? command.fornecedores_favoritos_id)
   const fornecedor = await buscarFornecedor(db, fornecedorId) ?? await resolverFornecedor(db, fornecedorId, command.fornecedor_nome ?? command.fornecedor)
   const abastecimentosId = await linkedAbastecimentoId(db, receiptId)
-  const categoriaClienteId = nullableText(input.categoria_movimentacao_id)
+  const categoriaClienteId = nullableText(input.holding_id ? command.categoria_cliente_id : input.categoria_movimentacao_id)
   const categoriaShare = await db.prepare(`
     SELECT id FROM categoria_movimentacao_share
-     WHERE categoria_cliente_id = ?
-     ORDER BY id LIMIT 1
-  `).bind(categoriaClienteId).first<{ id: string }>()
+     WHERE categoria_cliente_id = ?1 OR id = ?2
+     ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END, id LIMIT 1
+  `).bind(categoriaClienteId, input.holding_id ? nullableText(input.categoria_movimentacao_id) : null).first<{ id: string }>()
   if (!categoriaShare?.id) {
     throw new FinanceError(
       'A categoria Share vinculada à categoria cliente selecionada não foi encontrada',
@@ -2885,12 +2892,12 @@ async function createReimbursementFinance(db: Database, schema: SchemaCache, com
      ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1
   `).bind(command.cotista_aeronave_id || '', input.cliente_id || '', input.aeronave_id || '', command.cotista_aeronave_id || '').first<{ id: string }>()
   const cotistaId = cotista?.id ?? null
-  const clienteId = text(input.cliente_id || (input.pagador_tipo === 'cliente' ? input.pagador_id : '')) || null
-  if (!cotistaId && !clienteId) throw new FinanceError('Cliente ou cotista é obrigatório para o reembolso', 'pagador_reembolso_obrigatorio')
+  const clienteId = input.holding_id ? null : nullableText(input.cliente_id || (input.pagador_tipo === 'cliente' ? input.pagador_id : ''))
+  if (!cotistaId && !clienteId && !input.holding_id) throw new FinanceError('Cliente ou cotista é obrigatório para o reembolso', 'pagador_reembolso_obrigatorio')
 
   const shareLancamentoId = id()
   const amount = asPositiveCents(input.valor_centavos)
-  await db.batch([
+  const statements = [
     insertStatement(db, schema, 'lancamentos', {
       id: shareLancamentoId,
       aeronave_id: input.aeronave_id,
@@ -2930,8 +2937,8 @@ async function createReimbursementFinance(db: Database, schema: SchemaCache, com
     }, ['id', 'descricao', 'fluxo', 'valor_centavos']),
     linkStatement(db, schema, 'RECIBO', receiptId, 'LANCAMENTO', shareLancamentoId, 'RECIBO_LANCAMENTO', userId),
     auditStatement(db, schema, 'lancamentos', shareLancamentoId, 'CRIACAO_DESPESA_REEMBOLSO', userId, null, amount, null, `recibo-reembolso:${receiptId}`),
-  ])
-  return { shareLancamentoId, clienteLancamentoId: null, contaReceberId: null }
+  ]
+  return { shareLancamentoId, statements }
 }
 
 type ReceiptFinanceBuilder = (
@@ -3122,6 +3129,114 @@ async function buildReceiptSaida(
   }
 }
 
+async function cotistasDoReciboHolding(db: Database, holdingId: string, aeronaveId: string) {
+  if (!aeronaveId) throw new FinanceError('Selecione a aeronave da despesa da holding', 'aeronave_obrigatoria')
+  const { results } = await db.prepare(`
+    SELECT ca.id, hs.id AS socio_id, ca.percentual_sociedade
+      FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
+     WHERE ca.aeronave_id = ? AND hs.holding_id = ?
+     ORDER BY hs.id, ca.id
+  `).bind(aeronaveId, holdingId).all<{ id: string; socio_id: string; percentual_sociedade: number | null }>()
+  const socios = results.filter((row, index) => index === 0 || row.socio_id !== results[index - 1].socio_id)
+  if (!socios.length) throw new FinanceError('A holding não tem sócios vinculados à aeronave selecionada', 'cotistas_holding_nao_encontrados')
+  return socios
+}
+
+export async function programarReciboHolding(db: Database, receipt: Row, userId: string | null, registrarEnvio = false): Promise<Row> {
+  const receiptId = text(receipt.id)
+  const holdingId = text(receipt.holding_id)
+  const aeronaveId = text(receipt.aeronave_id)
+  const status = upper(receipt.status)
+  if (!(status === 'EMAIL_ENVIADO' || (registrarEnvio && status === 'EMITIDO'))) {
+    throw new FinanceError('Emita o PDF e envie o recibo por e-mail antes de programar a despesa da holding', 'recibo_precisa_ser_enviado_por_email', 409)
+  }
+  // A chave também protege o rateio de reenvios e de chamadas concorrentes.
+  const movimentoId = receiptId
+  const movimentoExiste = () => db.prepare('SELECT id FROM movimentos_holding WHERE id = ?').bind(movimentoId).first()
+  if (await movimentoExiste()) return { movimento_holding_id: movimentoId, idempotent: true }
+
+  const schema = await loadSchema(db)
+  const socios = await cotistasDoReciboHolding(db, holdingId, aeronaveId)
+  const valor = asPositiveCents(receipt.valor)
+  const parcelas = allocateCentsByPercentages(valor, socios.map(() => 1))
+  const linhas = socios.map((socio, index): AllocationLine => ({
+    cotistaId: socio.id,
+    socioId: socio.socio_id,
+    holdingId,
+    percentual: 100 / socios.length,
+    percentualSociedade: Number(socio.percentual_sociedade ?? 0),
+    valorCentavos: parcelas[index],
+    pagoPor: null,
+    pagoDiretamente: false,
+    valorPagoRealCentavos: 0,
+  }))
+  const categoriaId = nullableText(receipt.categoria_movimentacao_id)
+  const categoriaCliente = await db.prepare(`
+    SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM categoria_movimentacao_cliente
+     WHERE id = ?1 OR id = (SELECT categoria_cliente_id FROM categoria_movimentacao_share WHERE id = ?1)
+     ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END LIMIT 1
+  `).bind(categoriaId).first<Row>()
+  const subcategoria = nullableText(receipt.categoria_despesa_subcategoria)
+  const campoSubcategoria = subcategoria
+    ? ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4']
+      .find((campo) => text(categoriaCliente?.[campo]) === subcategoria)
+    : null
+  const descricao = text(receipt.descricao)
+  const data = dateValue(receipt.data_emissao)
+  const vencimento = nullableText(receipt.data_vencimento) || data
+  const rateioIds = linhas.map(() => id())
+  const command = {
+    aeronave_id: aeronaveId, descricao, data, data_vencimento: vencimento,
+    valor_centavos: valor, categoria_cliente_id: categoriaCliente?.id ?? null,
+    categoria_nome: categoriaCliente?.nome ?? nullableText(receipt.categoria_nome),
+    ...(campoSubcategoria ? { [campoSubcategoria]: subcategoria } : {}),
+    tipo_rateio: 'FIXO', periodicidade: 'EVENTUAL', recibo_id: receiptId,
+    numero_recibo: receipt.numero_recibo, url_recibo: receipt.url_recibo,
+    numero_voo: receipt.numero_voo, colaborador_id: receipt.colaborador_id, observacoes: receipt.observacoes,
+  }
+  const movimento = await movimentoDoEnvio(db, schema, movimentoId, command, userId, false, {
+    kind: 'HOLDING', holdingId, socioId: socios[0].socio_id,
+    cotistaAeronaveId: socios[0].id, aeronaveId, nome: text(receipt.nome_pagador),
+    clienteId: null, percentualSociedade: socios[0].percentual_sociedade,
+  })
+  const statements = [
+    db.prepare(`SELECT CASE WHEN EXISTS (
+      SELECT 1 FROM recibos WHERE id = ? AND status IN ('EMITIDO', 'EMAIL_ENVIADO')
+    ) THEN 1 ELSE json('recibo precisa estar emitido') END`).bind(receiptId),
+    movimento,
+    linkStatement(db, schema, 'RECIBO', receiptId, 'MOVIMENTO_HOLDING', movimentoId, 'RECIBO_MOVIMENTO_HOLDING', userId),
+    ...holdingAllocationStatements(db, schema, command, movimentoId, linhas, userId, rateioIds),
+    ...rateioIds.map((rateioId) => linkStatement(db, schema, 'RECIBO', receiptId, 'RATEIO_HOLD', rateioId, 'RECIBO_RATEIO_HOLD', userId)),
+    db.prepare(`UPDATE rateio_hold SET email_enviado_em = CURRENT_TIMESTAMP
+                WHERE origem_tipo = 'RECIBO' AND origem_id = ?`).bind(receiptId),
+    db.prepare(`UPDATE recibos SET rateado = 1, status = 'EMAIL_ENVIADO'
+                WHERE id = ? AND status IN ('EMITIDO', 'EMAIL_ENVIADO')`).bind(receiptId),
+  ]
+  const contaId = receipt.tipo_recibo === 'recibo_reembolso' ? id() : null
+  if (contaId) {
+    const preparo = await prepareReimbursementFinance(db, schema, command, {
+      ...receipt, valor_centavos: valor, data_vencimento: vencimento,
+      ...(campoSubcategoria ? { [campoSubcategoria]: subcategoria } : {}),
+    }, receiptId, userId)
+    statements.push(...preparo.statements)
+    statements.push(db.prepare('UPDATE recibos SET lancamento_id = ? WHERE id = ?').bind(preparo.shareLancamentoId, receiptId))
+    statements.push(insertStatement(db, schema, 'contas_areceber', {
+      id: contaId, valor_centavos: valor, data_vencimento: vencimento, descricao,
+      aeronave_id: aeronaveId, movimentos_id: movimentoId, lancamentos_id: preparo.shareLancamentoId, origem_tipo: 'RECIBO_REEMBOLSO',
+      origem_id: receiptId, categoria_nome: 'REEMBOLSO', status: 'EM_ABERTO', criado_por: userId,
+      idempotency_key: `recibo-holding:${receiptId}`,
+    }, ['id', 'valor_centavos', 'movimentos_id']))
+    statements.push(linkStatement(db, schema, 'RECIBO', receiptId, 'CONTA_A_RECEBER', contaId, 'RECIBO_CONTA_RECEBER', userId))
+  }
+  try {
+    await db.batch(statements)
+  } catch (error) {
+    if (!await movimentoExiste()) throw error
+    return { movimento_holding_id: movimentoId, idempotent: true }
+  }
+  return { movimento_holding_id: movimentoId, conta_receber_id: contaId, rateio_ids: rateioIds, idempotent: false }
+}
+
 export async function finalizarRecibo(
   db: Database,
   receiptId: string,
@@ -3130,6 +3245,7 @@ export async function finalizarRecibo(
 ): Promise<Row> {
   const receipt = await db.prepare('SELECT * FROM recibos WHERE id = ? LIMIT 1').bind(receiptId).first<Row>()
   if (!receipt) throw new FinanceError('Recibo não encontrado', 'recibo_nao_encontrado', 404)
+  if (receipt.holding_id) return programarReciboHolding(db, receipt, userId)
   if (text(receipt.lancamento_id)) {
     return { recibo_id: receiptId, lancamento_id: receipt.lancamento_id, idempotent: true }
   }
@@ -3170,6 +3286,7 @@ export async function enviarReciboPagamentoParaRateio(
     `SELECT * FROM recibos WHERE id = ?1 AND tipo_recibo = 'recibo_pagamento' LIMIT 1`,
   ).bind(receiptId).first<Row>()
   if (!receipt) throw new FinanceError('Recibo de pagamento não encontrado', 'recibo_pagamento_nao_encontrado', 404)
+  if (receipt.holding_id) return programarReciboHolding(db, receipt, userId)
 
   const existingClient = await db.prepare(
     `SELECT id FROM rateio_despesas WHERE lancamento_id = ?1 LIMIT 1`,
@@ -3442,6 +3559,7 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
   const schema = await loadSchema(db)
   const receiptInicial = await db.prepare('SELECT * FROM recibos WHERE id = ? AND tipo_recibo = \'recibo_reembolso\' LIMIT 1').bind(receiptId).first<Row>()
   if (!receiptInicial) throw new FinanceError('Recibo de reembolso não encontrado', 'recibo_reembolso_nao_encontrado', 404)
+  if (receiptInicial.holding_id) return programarReciboHolding(db, receiptInicial, userId)
   // A emissão inicial grava somente em recibos. A partir daqui, na ação de
   // programação após o envio, materializamos o lançamento Share e o restante
   // do fluxo financeiro.
@@ -3671,6 +3789,20 @@ async function issueReceiptInternal(
   requireTable(schema, 'recibo_rateio', ['id', 'recibo_id', 'rateio_id', 'percentual', 'valor', 'cotista_id'])
   requireTable(schema, 'sequencia_numeros_recibos', ['id', 'cotista_aeronave_id', 'codigo_cliente', 'ano', 'proximo_numero'])
 
+  if (input.holding_id) {
+    if (input.tipo_recibo === 'recibo_saida') throw new FinanceError('Tipo de recibo inválido para este rateio', 'tipo_recibo_invalido')
+    requireTable(schema, 'recibos', ['holding_id', 'categoria_despesa_subcategoria'])
+    const holding = await db.prepare('SELECT id, nome FROM holdings WHERE id = ? AND ativo = 1')
+      .bind(input.holding_id).first<{ id: string; nome: string }>()
+    if (!holding) throw new FinanceError('Selecione uma holding ativa', 'holding_nao_encontrada')
+    await cotistasDoReciboHolding(db, holding.id, text(input.aeronave_id))
+    if (input.tipo_recibo !== 'recibo_colaborador') {
+      input.pagador_tipo = 'cliente'
+      input.pagador_id = holding.id
+      body = { ...body, pagador_tipo: input.pagador_tipo, pagador_id: holding.id, nome_pagador: holding.nome }
+    }
+  }
+
   const reciboId = existingReceiptId || id()
   const comando: Row = {
     ...body,
@@ -3717,6 +3849,7 @@ async function issueReceiptInternal(
           tipo_recibo: input.tipo_recibo,
           pagador_tipo: input.pagador_tipo,
           pagador_id: input.pagador_id,
+          holding_id: input.holding_id,
           nome_pagador: body.nome_pagador || null,
           documento_pagador: body.documento_pagador || null,
           endereco_pagador: body.endereco_pagador || null,
@@ -3730,7 +3863,7 @@ async function issueReceiptInternal(
           aeronave_id: input.aeronave_id || null,
           numero_documento_anexo: input.numero_documento_anexo || null,
           numero_voo: input.numero_voo || null,
-          tipo_caixa: ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo) ? 'CLIENTE' : 'SHARE',
+          tipo_caixa: input.holding_id ? 'HOLDING' : ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo) ? 'CLIENTE' : 'SHARE',
           rateado: 0,
           valor: input.valor_centavos,
           valor_centavos: input.valor_centavos,
