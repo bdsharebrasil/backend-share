@@ -2497,6 +2497,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   const documentoSaida = ['NF_SAIDA', 'RECIBO_SAIDA'].includes(upper(row.origem_tipo))
   const holdingSaida = documentoSaida && Boolean(movimentoHoldingId)
   const reimbursement = await db.prepare('SELECT * FROM reembolsos WHERE conta_receber_id = ? LIMIT 1').bind(receivableId).first<Row>()
+  const reembolsoReclassificado = text(reimbursement?.idempotency_key).startsWith(prefixoCorrecaoPagamentoDireto)
   const resolved = await resolveReceivableAllocation(db, row)
   const rateioLancamentoId = reimbursement
     ? nullableText(reimbursement.lancamento_cliente_id) ?? nullableText((await db.prepare("SELECT id FROM lancamentos WHERE origem_id = ? AND tipo_caixa = 'CLIENTE' LIMIT 1").bind(reimbursement.id).first<Row>())?.id) ?? resolved.lancamentoId
@@ -2639,10 +2640,9 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       ...(rateioColumns?.has('pago_diretamente') && (holdingSaida || isShareRevenue)
         ? { pago_diretamente: holdingSaida ? (paymentForRateio.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1 }
         : {}),
-      ...(documentoSaida ? {
-        ...(rateioColumns?.has('pago_por') ? { pago_por: paymentForRateio.pagador_cotista_id ?? paymentForRateio.pagador_holding_id ?? null } : {}),
-        ...(rateioColumns?.has('url_doc') ? { url_doc: nullableText(paymentForRateio.comprovante_url) } : {}),
-      } : {}),
+      ...((documentoSaida || reembolsoReclassificado) && rateioColumns?.has('pago_por')
+        ? { pago_por: paymentForRateio.pagador_cotista_id ?? paymentForRateio.pagador_holding_id ?? null } : {}),
+      ...(documentoSaida && rateioColumns?.has('url_doc') ? { url_doc: nullableText(paymentForRateio.comprovante_url) } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [rid]))
   }
@@ -2692,7 +2692,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   statements.push(auditStatement(db, schema, 'contas_areceber', receivableId, 'BAIXA', userId, newTotal, finalTotal, nullableText(body.motivo), nullableText(body.idempotency_key)))
   if (reimbursement && novoStatusConta === 'RECEBIDO') {
     statements.push(db.prepare("UPDATE reembolsos SET status = 'REEMBOLSADO', recebido_em = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status <> 'REEMBOLSADO'").bind(lastDate, reimbursement.id))
-    if (text(reimbursement.idempotency_key).startsWith(prefixoCorrecaoPagamentoDireto)) {
+    if (reembolsoReclassificado) {
       statements.push(updateStatement(db, schema, 'lancamentos', {
         reembolso_quitado: 1, atualizado_em: new Date().toISOString(),
       }, 'id = ?', [reimbursement.lancamento_origem_id]))

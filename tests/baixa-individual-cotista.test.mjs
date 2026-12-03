@@ -142,7 +142,9 @@ test('reclassifica só o cotista pendente e cria os três movimentos com o reemb
   }), 'usuario');
   assert.equal(db.sqlite.prepare('SELECT status FROM reembolsos').get().status, 'REEMBOLSADO');
   assert.equal(db.sqlite.prepare('SELECT reembolso_quitado FROM lancamentos WHERE id = ?').get(r.lancamento_fornecedor_id).reembolso_quitado, 1);
-  assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id = 'rb'").get().status, 'REEMBOLSADO');
+  const recebido = db.sqlite.prepare("SELECT status, pago_por FROM rateio_despesas WHERE id = 'rb'").get();
+  assert.equal(recebido.status, 'REEMBOLSADO');
+  assert.equal(recebido.pago_por, 'b');
 });
 
 test('preserva parcela direta anterior e registra recebimento e comprovante próprios para o reembolso', async () => {
