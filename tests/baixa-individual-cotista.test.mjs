@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import { financeiroRoutes } from '../src/financeiroRoutes.ts';
 import { contextoBaixaCotista, pagamentosContextoBaixa, reclassificarPagamentoDiretoShare, settleCotista } from '../src/financeiro/FinanceiroKernel.ts';
-import { consolidarRateiosLancamentos } from '../src/financeiro/cotistaDashboard.ts';
+import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from '../src/financeiro/cotistaDashboard.ts';
 
 function banco(comLancamento = true) {
   const sqlite = new DatabaseSync(':memory:');
@@ -319,4 +319,24 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
   assert.deepEqual({ ...mov }, { status: 'PAGO', pago_diretamente: 1, conta_bancaria_id: null });
   assert.equal(db.sqlite.prepare("SELECT status FROM contas_apagar WHERE movimentos_id = 'mh'").get().status, 'PAGO');
   assert.equal((await (await confirmar('b')).json()).idempotent, true);
+});
+
+test('um cotista quita toda despesa no fechamento mantendo custos e crédito do pagador', async () => {
+  const db = banco();
+  const pagamento = baixa('a', 1000000, { rateios: [
+    {rateio_id:'ra',valor_centavos:500000}, {rateio_id:'rb',valor_centavos:500000},
+  ]});
+  await settleCotista(db, 'ra', pagamento, 'usuario', [], 'rateio_despesas');
+  const rows = db.sqlite.prepare('SELECT * FROM rateio_despesas ORDER BY id').all();
+  assert.deepEqual(rows.map(r => r.valor_rateado_centavos), [500000,500000]);
+  assert.deepEqual(rows.map(r => r.pago_por), ['a','a']);
+  assert.deepEqual(rows.map(r => r.status), ['PAGO_DIRETAMENTE','PAGO_DIRETAMENTE']);
+  const pagos = db.sqlite.prepare(`SELECT pagador_cotista_id, SUM(valor_centavos) AS valor FROM ${parcelasDoRateio('rateio_despesas')} WHERE status='CONFIRMADO' GROUP BY pagador_cotista_id`).all();
+  assert.equal(pagos.length,1);
+  assert.equal(pagos[0].pagador_cotista_id,'a');
+  assert.equal(pagos[0].valor,1000000);
+  const balanco = calcularCompensacaoBalanco(rows.map(r => ({...r, participante_id:r.cotista_id, participante_nome:r.cotista_id, fluxo:'SAIDA'})));
+  assert.equal(balanco.saldos.find(r => r.cotistaId === 'a').saldoCentavos,500000);
+  assert.equal(balanco.saldos.find(r => r.cotistaId === 'b').saldoCentavos,-500000);
+  assert.equal((await settleCotista(db, 'ra', pagamento, 'usuario', [], 'rateio_despesas')).idempotent,true);
 });
