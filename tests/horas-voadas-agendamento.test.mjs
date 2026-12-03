@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { DatabaseSync } from 'node:sqlite'
 import { readFile } from 'node:fs/promises'
+import { consolidarHorasTripulantesAgenda } from '../src/lib/horasTripulantesAgenda.ts'
 
 const fonte = await readFile(new URL('../src/routes/diarioBordoRoutes.ts', import.meta.url), 'utf8')
 const inicio = fonte.indexOf("diarioBordoRoutes.get('/api/interno/diario-bordo/horas-voadas'")
@@ -63,18 +64,42 @@ test('horas por tripulante deduplicam a mesma atribuição PIC/SIC e respeitam a
       CREATE TABLE lancamentos_diario_bordo
         (id TEXT, data_registro TEXT, tempo_voo REAL, pic_canac TEXT, pic_nome TEXT, sic_canac TEXT, sic_nome TEXT);
       INSERT INTO lancamentos_diario_bordo VALUES
-        ('hoje', '2026-12-03', 2, '123456', 'Tripulante A', '123456', 'Tripulante A'),
-        ('mes', '2026-11-10', 1, '123456', 'Tripulante A', '234567', 'Tripulante B'),
+        ('hoje', '2026-12-03', 2, '17db5e98-cdfd-4907-835b-97980c25312c', 'tripulante A', '00123-456', 'Tripulante A'),
+        ('mes', '2026-11-10', 1, '17DB5E98-CDFD-4907-835B-97980C25312C', 'Tripulante A', 'f198a441-7762-4df5-9fa4-368679340d14', 'Tripulante B'),
         ('ano', '2026-01-02', 3, '123456', 'Tripulante A', NULL, NULL),
         ('anterior', '2025-12-02', 8, '123456', 'Tripulante A', NULL, NULL),
         ('futuro', '2026-12-04', 9, '123456', 'Tripulante A', NULL, NULL);
     `)
-    const [a, b] = db.prepare(consulta.replace("date('now', '-3 hours')", "date('2026-12-03')")).all()
+    const linhas = db.prepare(consulta.replace("date('now', '-3 hours')", "date('2026-12-03')")).all()
+    const consolidados = consolidarHorasTripulantesAgenda(linhas, [
+      { id: '17db5e98-cdfd-4907-835b-97980c25312c', canac: '123456', nome: 'Tripulante A' },
+      { id: 'f198a441-7762-4df5-9fa4-368679340d14', canac: '234567', nome: 'Tripulante B' },
+    ])
+    assert.equal(consolidados.length, 2)
+    const [a, b] = consolidados
     assert.deepEqual([a.minutos_7d, a.minutos_28d, a.minutos_ano], [120, 180, 360])
     assert.deepEqual([b.minutos_7d, b.minutos_28d, b.minutos_ano], [0, 60, 60])
   } finally {
     db.close()
   }
+})
+
+test('UUIDs com o mesmo CANAC são consolidados, enquanto homônimos de códigos distintos permanecem separados', () => {
+  const trecho = (referencia, nome) => ({
+    pic_canac: referencia, pic_nome: nome, sic_canac: null, sic_nome: null,
+    minutos_7d: 30, minutos_28d: 30, minutos_ano: 30,
+  })
+  const interno = 'f060acb1-aff8-4f08-95c0-a1c5f7a03e20'
+  const freelancer = 'eea934c7-d5a6-4f00-b42e-68ed27bd394f'
+  const homonimo = '39ab73ef-5d28-4648-8419-076569d27148'
+  const linhas = [trecho(interno, 'José Pereira'), trecho(freelancer, 'José Pereira'), trecho(homonimo, 'José Pereira')]
+  const cadastro = [
+    { id: interno, canac: '0100', nome: 'José Pereira' },
+    { id: freelancer, canac: '100', nome: 'José Pereira' },
+    { id: homonimo, canac: '200', nome: 'José Pereira' },
+  ]
+  const totais = consolidarHorasTripulantesAgenda(linhas, cadastro)
+  assert.deepEqual(totais.map(t => [t.canac, t.minutos_ano]), [['100', 60], ['200', 30]])
 })
 
 test('inspeções usam itens de 100h ativos do CTM e a última leitura aplicável da célula', () => {
