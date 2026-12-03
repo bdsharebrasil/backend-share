@@ -65,7 +65,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   const valor = Number(body.valor_centavos)
   const linhas = Array.isArray(body.rateio_linhas) ? body.rateio_linhas : []
   const anexos = Array.isArray(body.anexos) ? body.anexos : []
-  const categoriaClienteId = body.categoria_cliente_id ? String(body.categoria_cliente_id) : null
+  const categoriaClienteId = tipo !== 'share' ? String(body.categoria_cliente_id || body.categoria_id || '').trim() || null : null
   const abastecimento = body.abastecimento && typeof body.abastecimento === 'object' ? body.abastecimento as Row : null
   const totalInformado = body.valor_total_despesa_centavos == null || body.valor_total_despesa_centavos === ''
     ? null
@@ -146,6 +146,9 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     throw new Error('cotista_nao_vinculado_a_aeronave_informada')
   }
   const ehHolding = Boolean(titular?.socio_id)
+  if (ehHolding && (!titular?.holding_id || titulares.some((item) => item.holding_id !== titular.holding_id))) {
+    throw new Error('socios_devem_pertencer_a_mesma_holding')
+  }
   const id = crypto.randomUUID()
   const solicitacaoCompraId = input.tipo === 'share' && userId ? crypto.randomUUID() : null
   // O fluxo de cliente não define pagador antes da baixa; os demais preservam o responsável informado.
@@ -225,6 +228,7 @@ export async function convertPaymentRequest(
   const comando: Row = {
     idempotency_key: `envio:${request.id}`,
     lancamento_id: request.id,
+    ...(ehHolding ? { id: request.id, origem_tipo: 'ENVIO_DESPESA', origem_id: request.id } : {}),
     tipo: request.tipo,
     descricao: request.descricao,
     valor_centavos: valorCentavos,
@@ -238,7 +242,7 @@ export async function convertPaymentRequest(
     socio_id: titular?.socio_id || null,
     holding_id: titular?.holding_id || null,
     categoria_id: request.categoria_id,
-    categoria_cliente_id: request.categoria_cliente_id,
+    categoria_cliente_id: request.categoria_cliente_id || (request.tipo !== 'share' ? request.categoria_id : null),
     colaborador_id: request.colaborador_id,
     fornecedor_id: request.fornecedor_id,
     fornecedor_nome: request.fornecedor || request.fornecedor_nome,
@@ -260,6 +264,7 @@ export async function convertPaymentRequest(
   }
 
   try {
+    if (ehHolding && (!titular?.socio_id || !titular.holding_id)) throw new Error('socio_holding_obrigatorio')
     // A conversão mantém a referência do envio no lançamento do cliente e nas parcelas.
     if (request.tipo === 'cliente' && !ehHolding) {
       if (!handlers.createClientExpenseRateios) throw new Error('handler_de_rateio_cliente_nao_configurado')

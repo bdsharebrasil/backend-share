@@ -25,6 +25,19 @@ const nullable = (value: unknown) => text(value) || null
 
 export const movimentosHoldingRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
+movimentosHoldingRoutes.get('/movimentos-holding/resumo-pagamentos', async (c) => {
+  try {
+    // Conta obrigações, sem multiplicá-las pelos rateios ou limitar à paginação do extrato.
+    const resumo = await c.env.SHARE_DB.prepare(`SELECT COUNT(*) AS quantidade
+      FROM movimentos_holding
+      WHERE UPPER(tipo_caixa) IN ('HOLD', 'HOLDING')
+        AND UPPER(fluxo) = 'SAIDA'
+        AND UPPER(status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO')
+        AND COALESCE(pago_diretamente, 0) = 0`).first<{ quantidade: number }>()
+    return c.json({ quantidade: Number(resumo?.quantidade ?? 0) })
+  } catch (error) { return errorResponse(c, error) }
+})
+
 movimentosHoldingRoutes.get('/movimentos-holding/pendentes', async (c) => {
   try {
     const movimentos = await listar(c.env.SHARE_DB, `SELECT mh.id, mh.holding_id, h.nome AS holding_nome,
