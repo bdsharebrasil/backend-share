@@ -107,8 +107,22 @@ ctmRoutes.get('/api/ctm/dashboard', async c => {
       return {results:[]}
     }
   }))
+  let horasVoadaMensais: any[] = []
+  if (id) {
+    try {
+      const uso = await c.env.SHARE_DB.prepare(`SELECT h.*, o.numero AS numero_oas
+        FROM ctm_oas_horas_voadas_mensais h
+        JOIN ctm_ordem_acompanhamento_servico o ON o.id = h.ordem_servico_id
+        WHERE h.aeronave_id = ?
+        ORDER BY o.data_entrada DESC, h.periodo DESC, h.fonte_aba, h.linha_fonte`).bind(id).all<any>()
+      horasVoadaMensais = uso.results || []
+    } catch (error) {
+      console.error('[ctm] leitura falhou em ctm_oas_horas_voadas_mensais', error)
+      falhas.push('horas_voadas_mensais')
+    }
+  }
   const totalOrcamento = (orcamentos.results || []).reduce((total: number, item: any) => total + Number(item.total || item.valor_total || 0), 0)
-  return c.json({ data: { falhas, aeronaves: aeronave.results, aeronave: selecionada, programa: programa.results, diretrizes: diretrizes.results, componentes: componentes.results, oas: oas.results, orcamentos: orcamentos.results, ras: ras.results, carregamentos: carregamentos.results, resumo: { itens_manutencao: programa.results.length, proximos_vencimentos: programa.results.filter((item: any) => String(item.status || '').toLowerCase() !== 'concluido').length, diretrizes_pendentes: diretrizes.results.filter((item: any) => !['complied','not_applicable', 'concluido', 'conforme'].includes(String(item.status || '').toLowerCase())).length, componentes_atencao: componentes.results.filter((item: any) => !['ok', 'regular'].includes(String(item.status || '').toLowerCase())).length, ordens_abertas: oas.results.filter((item: any) => !item.data_saida && isActiveCTMServiceOrder(item.status)).length, orcamento_total: totalOrcamento } } })
+  return c.json({ data: { falhas, aeronaves: aeronave.results, aeronave: selecionada, programa: programa.results, diretrizes: diretrizes.results, componentes: componentes.results, oas: oas.results, orcamentos: orcamentos.results, ras: ras.results, carregamentos: carregamentos.results, horas_voadas_mensais: horasVoadaMensais, resumo: { itens_manutencao: programa.results.length, proximos_vencimentos: programa.results.filter((item: any) => String(item.status || '').toLowerCase() !== 'concluido').length, diretrizes_pendentes: diretrizes.results.filter((item: any) => !['complied','not_applicable', 'concluido', 'conforme'].includes(String(item.status || '').toLowerCase())).length, componentes_atencao: componentes.results.filter((item: any) => !['ok', 'regular'].includes(String(item.status || '').toLowerCase())).length, ordens_abertas: oas.results.filter((item: any) => !item.data_saida && isActiveCTMServiceOrder(item.status)).length, orcamento_total: totalOrcamento } } })
 })
 
 ctmRoutes.get('/api/ctm/relatorios-manutencao', async c => {
