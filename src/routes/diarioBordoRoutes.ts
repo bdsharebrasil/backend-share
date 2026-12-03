@@ -389,6 +389,42 @@ diarioBordoRoutes.get('/api/interno/diario-bordo/horas-tripulantes', async c => 
   return c.json({ tripulantes: consolidarHorasTripulantesAgenda(resultado.results, cadastro.results) })
 })
 
+/** Horas efetivamente lançadas no Diário para o período da escala. */
+diarioBordoRoutes.get('/api/interno/diario-bordo/horas-tripulantes/periodo', async c => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const inicio = c.req.query('inicio') || '', fim = c.req.query('fim') || ''
+  const valida = (data: string) => /^\d{4}-\d{2}-\d{2}$/.test(data) && Number.isFinite(Date.parse(data)) && new Date(data).toISOString().slice(0, 10) === data
+  if (!valida(inicio) || !valida(fim) || fim < inicio || Date.parse(fim) - Date.parse(inicio) > 31 * 86400000) {
+    return c.json({ error: 'periodo_invalido' }, 400)
+  }
+  const db = c.env.SHARE_DB
+  const [resultado, cadastro] = await Promise.all([
+    db.prepare(`
+      SELECT pic_canac, pic_nome, sic_canac, sic_nome,
+        SUM(CAST(round(tempo_voo * 60) AS INTEGER)) AS minutos_7d,
+        0 AS minutos_28d, 0 AS minutos_ano
+      FROM lancamentos_diario_bordo
+      WHERE tempo_voo > 0
+        AND date(data_registro) BETWEEN ?1 AND min(?2, date('now', '-3 hours'))
+      GROUP BY pic_canac, pic_nome, sic_canac, sic_nome
+    `).bind(inicio, fim).all<HorasPorComposicao>(),
+    db.prepare(`
+      SELECT id, canac, nome_completo AS nome FROM tripulacao
+      UNION ALL SELECT id, canac, nome_completo AS nome FROM tripulacao_freelancer
+    `).all<CadastroHorasTripulante>(),
+  ])
+  const linhas = resultado.results.map(linha => ({
+    ...linha,
+    pic_nome: linha.pic_canac?.trim() ? linha.pic_nome : null,
+    sic_nome: linha.sic_canac?.trim() ? linha.sic_nome : null,
+  }))
+  const tripulantes = consolidarHorasTripulantesAgenda(linhas, cadastro.results)
+    .filter(t => t.id.startsWith('canac:') || t.id.startsWith('cadastro:'))
+    .map(t => ({ id: t.id, canac: t.canac, minutos: t.minutos_7d }))
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({ inicio, fim, tripulantes })
+})
+
 diarioBordoRoutes.get('/api/interno/diario-bordo/inspecoes-100h', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   const resultado = await c.env.SHARE_DB.prepare(`
