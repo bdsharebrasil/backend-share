@@ -4181,25 +4181,30 @@ export function condicaoPagamentoDiretoHolding(movimento: string) {
 export async function contextoBaixaFechamento(db: Database, entityId: string, tabela: TabelaBaixaFechamento): Promise<Row> {
   if (tabela === 'rateio_despesas') {
     const contexto = await contextoBaixaCotista(db, entityId)
-    if (contexto.natureza === 'PAGAMENTO_DIRETO') return contexto
+    if (contexto.natureza === 'PAGAMENTO_DIRETO') {
+      const origem = contexto.lancamento as Row
+      const grupoId = nullableText(origem.id) ?? nullableText(contexto.envio_lancamento_id)
+      return grupoId ? contextoBaixaCotista(db, grupoId) : contexto
+    }
     throw new FinanceError('A despesa está vinculada a um recebimento da Share', 'pagamento_direto_invalido', 409)
   }
 
   const column = holdingMovementColumn(await loadSchema(db))
-  const rateio = await db.prepare(`SELECT r.*, COALESCE(hs.nome, r.socio_id) AS cotista_nome,
+  const rateios = (await db.prepare(`SELECT r.*, COALESCE(hs.nome, r.socio_id) AS cotista_nome,
       (SELECT ca.id FROM cotista_aeronave ca WHERE ca.socio_id = r.socio_id AND ca.aeronave_id = r.aeronave_id
         ORDER BY LOWER(COALESCE(ca.status, 'ativo')) = 'ativo' DESC, ca.id LIMIT 1) AS cotista_id,
       mh.id AS movimento_baixa_id, mh.descricao AS movimento_descricao
     FROM rateio_hold r
     JOIN movimentos_holding mh ON mh.id = r.${column} AND mh.aeronave_id = r.aeronave_id
     LEFT JOIN hold_socios hs ON hs.id = r.socio_id
-    WHERE r.id = ? AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
-      AND ${condicaoPagamentoDiretoHolding('mh')}`).bind(entityId).first<Row>()
+    WHERE r.${column} = (SELECT ${column} FROM rateio_hold WHERE id = ?) AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
+      AND ${condicaoPagamentoDiretoHolding('mh')}`).bind(entityId).all<Row>()).results || []
+  const rateio = rateios[0]
   if (!rateio) throw new FinanceError('Rateio da holding indisponível para pagamento direto', 'pagamento_direto_invalido', 409)
   return {
     natureza: 'PAGAMENTO_DIRETO', conta_id: null, rateio_tabela: tabela, movimento_id: rateio.movimento_baixa_id,
     lancamento: { id: null, descricao: rateio.movimento_descricao, aeronave_id: rateio.aeronave_id },
-    rateios: [rateio], cotista_id: rateio.socio_id,
+    rateios, cotista_id: rateio.socio_id,
   }
 }
 
@@ -4426,7 +4431,7 @@ export async function settleCotista(
   if (p.conta_bancaria_id) throw new FinanceError('Pagamento direto do cotista não utiliza uma conta bancária da Share', 'conta_share_em_pagamento_direto')
   const amount = asPositiveCents(p.valor_centavos)
   const allocations = Array.isArray(p.rateios) ? p.rateios : []
-  if (!allocations.length || (fechamento && allocations.length !== 1)
+  if (!allocations.length
     || allocations.some(r => !r || typeof r.rateio_id !== 'string')
     || new Set(allocations.map(r => r.rateio_id)).size !== allocations.length) {
     throw new FinanceError('Distribuição de pagamento inválida', 'rateios_invalidos')
