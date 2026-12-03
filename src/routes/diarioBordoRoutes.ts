@@ -1,3 +1,4 @@
+import { calcularCelulasDiario, recalcularCelulasDiario } from '../lib/celulasDiario'
 import { consolidarHorasTripulantesAgenda, type CadastroHorasTripulante, type HorasPorComposicao } from '../lib/horasTripulantesAgenda'
 import { prever } from '../lib/ctmCoordenacao'
 import { Context, Hono } from 'hono'
@@ -176,9 +177,9 @@ async function calcularDadosOperacionais(
   const inicioVoo = decolagem ? new Date(decolagem).getTime() : NaN
   const fimVoo = pouso ? new Date(pouso).getTime() : NaN
   const inicioTotal = acionamento ? new Date(acionamento).getTime() : NaN
-  const fimTotal = (corte || pouso) ? new Date(corte || pouso!).getTime() : NaN
+  const fimTotal = corte ? new Date(corte).getTime() : NaN
   const tempoVoo = Number((Number.isFinite(inicioVoo) && Number.isFinite(fimVoo) && fimVoo >= inicioVoo ? (fimVoo - inicioVoo) / 3_600_000 : 0).toFixed(2))
-  const tempoTotal = Number((Number.isFinite(inicioTotal) && Number.isFinite(fimTotal) && fimTotal >= inicioTotal ? (fimTotal - inicioTotal) / 3_600_000 : tempoVoo).toFixed(2))
+  const tempoTotal = Number((Number.isFinite(inicioTotal) && Number.isFinite(fimTotal) && fimTotal >= inicioTotal ? (fimTotal - inicioTotal) / 3_600_000 : 0).toFixed(2))
   let calculoSolar = { diurnas: 0, noturnas: 0 }
   let solarCalculado = false
   if (decolagem && pouso) {
@@ -205,55 +206,6 @@ async function calcularDadosOperacionais(
     horas_noturnas: horasNoturnas,
     solar_status: temAjusteNoturno ? 'calculated_manual_night' : (solarCalculado ? 'calculated' : 'not_calculated'),
   }
-}
-
-async function recalcularDiarioMes(c: Context<{ Bindings: Bindings; Variables: Variables }>, diarioMesId: string): Promise<void> {
-  const db = c.env.SHARE_DB
-  const diario = await db.prepare('SELECT id, celula_anterior_ttotal, celula_prox_revisao_ttotal, celula_anterior_tvoo, celula_prox_revisao_tvoo FROM diario_mes WHERE id = ?1').bind(diarioMesId).first<any>()
-  if (!diario) return
-  const totais = await db.prepare(`SELECT COALESCE(SUM(tempo_total), 0) AS tempo_total, COALESCE(SUM(tempo_voo), 0) AS tempo_voo
-    FROM lancamentos_diario_bordo WHERE diario_mes_id = ?1`).bind(diarioMesId).first<any>()
-  const celulaAtualTotal = Number((Number(diario.celula_anterior_ttotal || 0) + Number(totais?.tempo_total || 0)).toFixed(2))
-  const celulaAtualVoo = Number((Number(diario.celula_anterior_tvoo || 0) + Number(totais?.tempo_voo || 0)).toFixed(2))
-  let revisaoTotal = diarioNumber(diario.celula_prox_revisao_ttotal)
-  let revisaoVoo = diarioNumber(diario.celula_prox_revisao_tvoo)
-  const disponivelTotalInformada = revisaoTotal > 0
-  const disponivelVooInformada = revisaoVoo > 0
-  if (disponivelTotalInformada && !disponivelVooInformada) {
-    revisaoVoo = Number((celulaAtualVoo + revisaoTotal - celulaAtualTotal).toFixed(2))
-  } else if (disponivelVooInformada && !disponivelTotalInformada) {
-    revisaoTotal = Number((celulaAtualTotal + revisaoVoo - celulaAtualVoo).toFixed(2))
-  }
-  const disponivelTotal = revisaoTotal > 0 ? Number((revisaoTotal - celulaAtualTotal).toFixed(2)) : 0
-  const disponivelVoo = revisaoVoo > 0 ? Number((revisaoVoo - celulaAtualVoo).toFixed(2)) : 0
-  await db.prepare('UPDATE diario_mes SET celula_atual_ttotal = ?1, celula_prox_revisao_ttotal = ?2, celula_disponivel_ttotal = ?3, celula_atual_tvoo = ?4, celula_prox_revisao_tvoo = ?5, celula_disponivel_tvoo = ?6 WHERE id = ?7')
-    .bind(celulaAtualTotal, revisaoTotal, disponivelTotal, celulaAtualVoo, revisaoVoo, disponivelVoo, diarioMesId).run()
-}
-
-type LeituraCelula = { celula: number; celula_tvoo: number }
-
-async function calcularCelulasLancamentos(c: Context<{ Bindings: Bindings; Variables: Variables }>, diarioMesId: string): Promise<Map<string, LeituraCelula>> {
-  const db = c.env.SHARE_DB
-  const diario = await db.prepare('SELECT id, celula_anterior_ttotal, celula_anterior_tvoo FROM diario_mes WHERE id = ?1').bind(diarioMesId).first<any>()
-  const leituras = new Map<string, LeituraCelula>()
-  if (!diario) return leituras
-  const lancamentos = await db.prepare(`SELECT id, tempo_total, tempo_voo FROM lancamentos_diario_bordo
-    WHERE diario_mes_id = ?1 ORDER BY date(data_registro), numero_sequencial, id`).bind(diarioMesId).all<any>()
-  let celula = diarioNumber(diario.celula_anterior_ttotal)
-  let celulaTvoo = diarioNumber(diario.celula_anterior_tvoo)
-  for (const lancamento of lancamentos.results || []) {
-    celula = Number((celula + diarioNumber(lancamento.tempo_total)).toFixed(2))
-    celulaTvoo = Number((celulaTvoo + diarioNumber(lancamento.tempo_voo)).toFixed(2))
-    leituras.set(String(lancamento.id), { celula, celula_tvoo: celulaTvoo })
-  }
-  return leituras
-}
-
-async function recalcularCelulasLancamentos(c: Context<{ Bindings: Bindings; Variables: Variables }>, diarioMesId: string): Promise<void> {
-  const db = c.env.SHARE_DB
-  const leituras = await calcularCelulasLancamentos(c, diarioMesId)
-  const updates = [...leituras].map(([id, leitura]) => db.prepare('UPDATE lancamentos_diario_bordo SET celula = ?, celula_tvoo = ? WHERE id = ?').bind(leitura.celula, leitura.celula_tvoo, id))
-  if (updates.length) await db.batch(updates)
 }
 
 async function nomeAerodromoDiario(c: Context<{ Bindings: Bindings; Variables: Variables }>, valor: string): Promise<string> {
@@ -493,11 +445,14 @@ diarioBordoRoutes.get('/api/interno/diario-bordo/detalhes', async c => {
   await garantirTabelaAbastecimentos(c)
   const aeronave = await db.prepare("SELECT id, matricula_registro, fabricante, modelo, status, consumo_combustivel, base FROM aeronave WHERE id = ?1 AND lower(COALESCE(status, 'ativa')) LIKE 'ativ%'").bind(aeronaveId).first<any>()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 404)
-  let diarioMes = await db.prepare('SELECT * FROM diario_mes WHERE aeronave_id = ?1 AND ano = ?2 AND mes = ?3 LIMIT 1').bind(aeronaveId, ano, mes).first<any>()
-  if (diarioMes) {
-    await recalcularDiarioMes(c, diarioMes.id)
-    diarioMes = await db.prepare('SELECT * FROM diario_mes WHERE id = ?1').bind(diarioMes.id).first<any>()
-  }
+  const diarioMes = await db.prepare('SELECT * FROM diario_mes WHERE aeronave_id = ?1 AND ano = ?2 AND mes = ?3 LIMIT 1').bind(aeronaveId, ano, mes).first<any>()
+  const celulas = diarioMes ? await recalcularCelulasDiario(db, diarioMes.id, false) : null
+  if (diarioMes && celulas) Object.assign(diarioMes, celulas.totais, {
+    celula_anterior_tvoo: celulas.anteriorVoo,
+    celula_tvoo_com_referencia: celulas.referenciaVoo,
+    horas_periodo_ttotal: celulas.horasPeriodoTotal,
+    horas_periodo_tvoo: celulas.horasPeriodoVoo,
+  })
   const meses = await db.prepare('SELECT id, ano, mes, fechado, celula_atual_ttotal, celula_prox_revisao_ttotal, celula_disponivel_ttotal, celula_atual_tvoo, celula_prox_revisao_tvoo, celula_disponivel_tvoo, modo_celula FROM diario_mes WHERE aeronave_id = ?1 ORDER BY ano DESC, mes DESC').bind(aeronaveId).all<any>()
   if (!diarioMes) return c.json({ aeronave, diario_mes: null, lancamentos: [], meses_disponiveis: meses.results })
   const lancamentos = await db.prepare(`SELECT l.*, (SELECT matricula_registro FROM aeronave WHERE id = l.aeronave_id) AS matricula_registro, c.razao_social AS cliente_nome, c.codigo_cliente AS cliente_codigo, c.proprietario AS cliente_proprietario, h.nome AS holding_nome, s.nome AS socio_nome,
@@ -529,10 +484,9 @@ diarioBordoRoutes.get('/api/interno/diario-bordo/detalhes', async c => {
     LEFT JOIN aerodromo adg ON upper(adg.designativo_icao) = upper(l.aerodromo_chegada)
     WHERE l.diario_mes_id = ?1
     ORDER BY date(l.data_registro), l.numero_sequencial, l.id`).bind(diarioMes.id).all<any>()
-  const leiturasCelula = await calcularCelulasLancamentos(c, diarioMes.id)
   const lancamentosComCelula = lancamentos.results.map((lancamento: any) => ({
     ...lancamento,
-    ...(leiturasCelula.get(String(lancamento.id)) || {}),
+    ...(celulas?.leituras.get(String(lancamento.id)) || {}),
   }))
   const horasCotistas = await db.prepare(`SELECT
       CASE WHEN l.natureza_voo IN ('TR - Traslado', 'VT - Voo Teste') THEN l.natureza_voo ELSE COALESCE(l.socio_id, l.cliente_id, l.holding_id) END AS cotista_id,
@@ -564,21 +518,22 @@ diarioBordoRoutes.post('/api/interno/diario-bordo/mes', async c => {
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 404)
   const existing = await db.prepare('SELECT id FROM diario_mes WHERE aeronave_id = ?1 AND ano = ?2 AND mes = ?3 LIMIT 1').bind(aeronaveId, ano, mes).first<{ id: string }>()
   if (existing) return c.json({ error: 'diario_mes_ja_existe', id: existing.id }, 409)
-  const anterior = await db.prepare('SELECT celula_atual_ttotal, celula_atual_tvoo, celula_prox_revisao_ttotal, celula_prox_revisao_tvoo, horimetro_final, aerodromo_base, consumo_combustivel, tem_tarifa_diaria, tarifa_diaria FROM diario_mes WHERE aeronave_id = ?1 AND (ano < ?2 OR (ano = ?2 AND mes < ?3)) ORDER BY ano DESC, mes DESC LIMIT 1').bind(aeronaveId, ano, mes).first<any>()
+  const anterior = await db.prepare('SELECT id, celula_atual_ttotal, celula_atual_tvoo, celula_prox_revisao_ttotal, celula_prox_revisao_tvoo, horimetro_final, aerodromo_base, consumo_combustivel, tem_tarifa_diaria, tarifa_diaria FROM diario_mes WHERE aeronave_id = ?1 AND (ano < ?2 OR (ano = ?2 AND mes < ?3)) ORDER BY ano DESC, mes DESC LIMIT 1').bind(aeronaveId, ano, mes).first<any>()
   const aerodromoBaseInformado = await normalizarAerodromoBase(db, body.aerodromo_base)
   if (body.aerodromo_base && !aerodromoBaseInformado) return c.json({ error: 'aerodromo_base_invalido' }, 400)
   const aerodromoBaseAnterior = await normalizarAerodromoBase(db, anterior?.aerodromo_base)
-  const anteriorTotal = diarioNumber(body.celula_anterior_ttotal, diarioNumber(anterior?.celula_atual_ttotal))
-  const anteriorVoo = diarioNumber(body.celula_anterior_tvoo, diarioNumber(anterior?.celula_atual_tvoo))
+  const celulasAnteriores = anterior ? await calcularCelulasDiario(db, anterior.id) : null
+  const anteriorTotal = diarioNumber(body.celula_anterior_ttotal ?? celulasAnteriores?.totais.celula_atual_ttotal ?? anterior?.celula_atual_ttotal)
+  const anteriorVoo = diarioNumber(body.celula_anterior_tvoo ?? (celulasAnteriores?.referenciaVoo ? celulasAnteriores.totais.celula_atual_tvoo : 0))
   const id = uuid()
   await db.prepare(`INSERT INTO diario_mes (id, aeronave_id, ano, mes, celula_anterior_ttotal, celula_atual_ttotal, celula_prox_revisao_ttotal, celula_disponivel_ttotal, horimetro_inicio, horimetro_final, horimetro_ativo, fechado, aerodromo_base, tarifa_diaria, consumo_combustivel, tem_tarifa_diaria, celula_atual_tvoo, celula_disponivel_tvoo, celula_anterior_tvoo, celula_prox_revisao_tvoo, modo_celula)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
     id, aeronaveId, ano, mes, anteriorTotal, anteriorTotal, diarioNumber(body.celula_prox_revisao_ttotal, diarioNumber(anterior?.celula_prox_revisao_ttotal)), 0,
     diarioNumber(body.horimetro_inicio, diarioNumber(anterior?.horimetro_final)), diarioNumber(body.horimetro_final, diarioNumber(anterior?.horimetro_final)), diarioNumber(body.horimetro_ativo), 0,
     aerodromoBaseInformado || aerodromoBaseAnterior, diarioNumber(body.tarifa_diaria, diarioNumber(anterior?.tarifa_diaria)), body.consumo_combustivel?.trim() || anterior?.consumo_combustivel || null, diarioBoolean(body.tem_tarifa_diaria ?? anterior?.tem_tarifa_diaria ?? true),
-    anteriorVoo, 0, anteriorVoo, diarioNumber(body.celula_prox_revisao_tvoo, diarioNumber(anterior?.celula_prox_revisao_tvoo)), modoCelula,
+    anteriorVoo, 0, anteriorVoo, diarioNumber(body.celula_prox_revisao_tvoo ?? (celulasAnteriores?.referenciaVoo ? anterior?.celula_prox_revisao_tvoo : 0)), modoCelula,
   ).run()
-  await recalcularDiarioMes(c, id)
+  await recalcularCelulasDiario(c.env.SHARE_DB, id)
   return c.json({ id, aeronave_id: aeronaveId, ano, mes, celula_anterior_ttotal: anteriorTotal, celula_anterior_tvoo: anteriorVoo }, 201)
 })
 
@@ -610,7 +565,7 @@ diarioBordoRoutes.patch('/api/interno/diario-bordo/mes/:id', async c => {
   if (updates.length === 0) return c.json({ error: 'nenhum_campo_informado' }, 400)
   const result = await c.env.SHARE_DB.prepare(`UPDATE diario_mes SET ${updates.map(field => `${field} = ?`).join(', ')} WHERE id = ?`).bind(...updates.map(field => allowed[field](body[field])), id).run()
   if (!result.meta.changes) return c.notFound()
-  await recalcularDiarioMes(c, id)
+  await recalcularCelulasDiario(c.env.SHARE_DB, id)
   const updated = await c.env.SHARE_DB.prepare('SELECT * FROM diario_mes WHERE id = ?1').bind(id).first()
   return c.json(updated)
 })
@@ -777,8 +732,7 @@ diarioBordoRoutes.post('/api/interno/diario-bordo/lancamentos', async c => {
     throw error
   }
   try {
-    await recalcularCelulasLancamentos(c, diarioMesId)
-    await recalcularDiarioMes(c, diarioMesId)
+    await recalcularCelulasDiario(db, diarioMesId)
   } catch (error) {
     const rollback = [
       ...(pernaId ? [db.prepare('UPDATE pernas_jornada_voo SET lancamento_diario_id = NULL WHERE id = ?1 AND lancamento_diario_id = ?2').bind(pernaId, id)] : []),
@@ -819,7 +773,7 @@ diarioBordoRoutes.patch('/api/interno/diario-bordo/lancamentos/:id', async c => 
   const perfilPic = await db.prepare('SELECT nome_completo FROM user_profiles WHERE id = ?1').bind(extractSupabaseUserId(c)).first<{ nome_completo: string | null }>()
   const [nomePic, nomeSic, trecho] = await Promise.all([nomeTripulantePorCanac(c, body.pic_canac || current.pic_canac), nomeTripulantePorCanac(c, body.sic_canac || current.sic_canac), body.aerodromo_partida || body.aerodromo_chegada ? trechoAerodromosDiario(c, body.aerodromo_partida || current.aerodromo_partida, body.aerodromo_chegada || current.aerodromo_chegada) : Promise.resolve(current.trecho)])
   const row = normalizarLancamentoDiario({ ...merged, ...dadosOperacionais, tempo_ac: dadosOperacionais.acionamento_utc?.slice(11, 16) || null, tempo_dep: dadosOperacionais.decolagem_utc?.slice(11, 16) || null, tempo_pou: dadosOperacionais.pouso_utc?.slice(11, 16) || null, tempo_cor: dadosOperacionais.corte_utc?.slice(11, 16) || null, cliente_id: body.cliente_id !== undefined ? String(body.cliente_id || '').trim() || null : current.cliente_id, socio_id: body.socio_id !== undefined ? String(body.socio_id || '').trim() || null : current.socio_id, trecho, pic_nome: nomePic || body.pic_nome || current.pic_nome || perfilPic?.nome_completo || null, sic_nome: nomeSic || body.sic_nome || current.sic_nome || null }, aeronave, { diarioMesId: current.diario_mes_id, sequencial: current.numero_sequencial, criadoPor: current.criado_por })
-  const timestampsInformados = ['acionamento_utc', 'decolagem_utc', 'pouso_utc', 'corte_utc'].some(field => body[field] !== undefined)
+  const timestampsInformados = ['acionamento_utc', 'decolagem_utc', 'pouso_utc', 'corte_utc', 'tempo_ac', 'tempo_dep', 'tempo_pou', 'tempo_cor'].some(field => body[field] !== undefined)
   const camposOperacionais = ['tempo_ac', 'tempo_dep', 'tempo_pou', 'tempo_cor', 'tempo_voo', 'tempo_total', 'horas_diurnas', 'horas_noturnas', 'consumo_combustivel_voo', 'consumo_combustivel_total']
   const recalcularOperacionais = timestampsInformados || body.horas_noturnas !== undefined
   const updates = DIARIO_LANCAMENTO_FIELDS.filter(field => body[field] !== undefined || recalcularOperacionais && camposOperacionais.includes(field)).map(field => [field, row[field]] as const)
@@ -896,8 +850,7 @@ diarioBordoRoutes.patch('/api/interno/diario-bordo/lancamentos/:id', async c => 
     }
     if (pernaAtualId) await db.prepare('UPDATE pernas_jornada_voo SET lancamento_diario_id = NULL WHERE id = ?1 AND lancamento_diario_id = ?2').bind(pernaAtualId, id).run()
   }
-  await recalcularCelulasLancamentos(c, current.diario_mes_id)
-  await recalcularDiarioMes(c, current.diario_mes_id)
+  await recalcularCelulasDiario(db, current.diario_mes_id)
   const updated = await db.prepare('SELECT * FROM lancamentos_diario_bordo WHERE id = ?1').bind(id).first()
   return c.json({ ...updated, abastecimento_id: abastecimentoIdResposta, acionamento_utc: dadosOperacionais.acionamento_utc, decolagem_utc: dadosOperacionais.decolagem_utc, pouso_utc: dadosOperacionais.pouso_utc, corte_utc: dadosOperacionais.corte_utc, solar_status: dadosOperacionais.solar_status })
 })
@@ -914,8 +867,7 @@ diarioBordoRoutes.delete('/api/interno/diario-bordo/lancamentos/:id', async c =>
     c.env.SHARE_DB.prepare('DELETE FROM lancamentos_diario_bordo WHERE id = ?1').bind(id),
   ])
   if (!result[1]?.meta.changes) return c.notFound()
-  await recalcularCelulasLancamentos(c, current.diario_mes_id)
-  await recalcularDiarioMes(c, current.diario_mes_id)
+  await recalcularCelulasDiario(c.env.SHARE_DB, current.diario_mes_id)
   return c.json({ success: true })
 })
 

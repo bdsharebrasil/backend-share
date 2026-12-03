@@ -67,7 +67,7 @@ class FakeD1 {
       const launch = this.launches.get(values[0])
       return launch ? { ...launch, fechado: 0, diario_ano: 2026, diario_mes: 10, perna_jornada_id: this.flightLeg.lancamento_diario_id === launch.id ? this.flightLeg.id : null } : null
     }
-    if (sql.includes('SELECT l.diario_mes_id, dm.fechado')) {
+    if (sql.includes('SELECT l.diario_mes_id, l.confirmado, l.assinado_pic, dm.fechado')) {
       return this.launches.has(values[0]) ? { diario_mes_id: 'month-1', fechado: 0 } : null
     }
     if (sql.includes('FROM user_profiles')) return { nome_completo: 'Piloto de Teste', id: 'user-diario-test' }
@@ -75,22 +75,16 @@ class FakeD1 {
     if (sql.includes('FROM tripulacao WHERE')) return null
     if (sql.includes('SELECT nome FROM aerodromo')) return { nome: values[0] }
     if (sql.includes('SELECT id, celula_anterior_ttotal')) return this.month
-    if (sql.includes('SELECT COALESCE(SUM(tempo_total)')) {
-      return {
-        tempo_total: [...this.launches.values()].reduce((total, launch) => total + Number(launch.tempo_total || 0), 0),
-        tempo_voo: [...this.launches.values()].reduce((total, launch) => total + Number(launch.tempo_voo || 0), 0),
-      }
-    }
     if (sql.includes('SELECT * FROM lancamentos_diario_bordo WHERE id')) return this.launches.get(values[0]) || null
     throw new Error(`Consulta first não simulada: ${sql}`)
   }
 
   async all(sql, values) {
-    if (sql.includes('SELECT id, tempo_total, tempo_voo FROM lancamentos_diario_bordo')) {
+    if (sql.includes('SELECT id, tempo_total, tempo_voo, tempo_ac, tempo_cor, tempo_dep, tempo_pou FROM lancamentos_diario_bordo')) {
       const results = [...this.launches.values()]
         .filter((launch) => launch.diario_mes_id === values[0])
         .sort((a, b) => String(a.data_registro).localeCompare(String(b.data_registro)) || Number(a.numero_sequencial) - Number(b.numero_sequencial))
-        .map(({ id, tempo_total, tempo_voo }) => ({ id, tempo_total, tempo_voo }))
+        .map(({ id, tempo_total, tempo_voo, tempo_ac, tempo_cor, tempo_dep, tempo_pou }) => ({ id, tempo_total, tempo_voo, tempo_ac, tempo_cor, tempo_dep, tempo_pou }))
       return { results }
     }
     throw new Error(`Consulta all não simulada: ${sql}`)

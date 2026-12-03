@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { readFile } from 'node:fs/promises'
 import { sincronizarDiarioDaPerna } from '../src/lib/diarioAutomatico.ts'
+import { recalcularCelulasDiario } from '../src/lib/celulasDiario.ts'
 
 function createDb() {
   const sqlite = new DatabaseSync(':memory:')
@@ -150,4 +151,52 @@ test('rotas exigem PIC autenticado para assinatura e têm proteção contra muda
   assert.match(routes, /UPDATE lancamentos_diario_bordo/)
   assert.match(jornadas, /sincronizarRascunhoSemPerderHorarios/)
   assert.match(jornadas, /diario_ja_assinado/)
+})
+
+test('diário recupera a base TVOO entre competências e soma os intervalos de cada leitura', async () => {
+  const { db, sqlite } = createDb()
+  try {
+    sqlite.exec(`
+      INSERT INTO diario_mes (id, aeronave_id, ano, mes, celula_anterior_ttotal, celula_anterior_tvoo, celula_prox_revisao_tvoo) VALUES
+        ('setembro', 'a1', 2026, 9, 2300, 2000, 2050),
+        ('outubro', 'a1', 2026, 10, 2302, 0, 0),
+        ('novembro', 'a1', 2026, 11, 2304, 0, 2050),
+        ('outra', 'a2', 2026, 10, 0, 1000, 0);
+      INSERT INTO lancamentos_diario_bordo
+        (id, diario_mes_id, data_registro, numero_sequencial, tempo_ac, tempo_cor, tempo_dep, tempo_pou, tempo_total, tempo_voo)
+        VALUES ('legado', 'setembro', '2026-09-20', 1, NULL, NULL, NULL, NULL, 2, 1.5),
+        ('outubro-1', 'outubro', '2026-10-10', 1, '23:50', '01:50', '00:00', '01:45', 2, 0),
+        ('novembro-1', 'novembro', '2026-11-20', 1, '10:00', '11:59', '10:10', '11:50', 0, 0),
+        ('novembro-2', 'novembro', '2026-11-20', 2, '12:00', '14:08', '12:05', '14:05', 0, 0);
+    `)
+    const calculo = await recalcularCelulasDiario(db, 'novembro')
+    assert.equal(calculo.referenciaVoo, true)
+    assert.equal(calculo.anteriorVoo, 2003.25)
+    assert.equal(calculo.horasPeriodoTotal, 4.12)
+    assert.equal(calculo.horasPeriodoVoo, 3.67)
+    assert.deepEqual(calculo.leituras.get('novembro-1'), {
+      celula: 2305.98, celula_tvoo: 2004.92, tempo_total: 1.98, tempo_voo: 1.67,
+    })
+    assert.equal(calculo.totais.celula_atual_tvoo, 2006.92)
+    assert.equal(calculo.totais.celula_atual_ttotal, 2308.12)
+    assert.equal(sqlite.prepare("SELECT celula_anterior_tvoo FROM diario_mes WHERE id = 'novembro'").get().celula_anterior_tvoo, 0)
+    assert.equal(sqlite.prepare("SELECT celula_tvoo FROM lancamentos_diario_bordo WHERE id = 'novembro-2'").get().celula_tvoo, 2006.92)
+  } finally { sqlite.close() }
+})
+
+test('diário sem uma base TVOO conhecida mostra as horas registradas sem inferir disponibilidade', async () => {
+  const { db, sqlite } = createDb()
+  try {
+    sqlite.exec(`
+      INSERT INTO diario_mes (id, aeronave_id, ano, mes, celula_anterior_ttotal, celula_prox_revisao_ttotal)
+        VALUES ('novembro', 'a1', 2026, 11, 2380.2, 2399.6);
+      INSERT INTO lancamentos_diario_bordo (id, diario_mes_id, tempo_total, tempo_voo)
+        VALUES ('voo-1', 'novembro', 2.5, 2.1);
+    `)
+    const mes = await recalcularCelulasDiario(db, 'novembro')
+    assert.equal(mes.referenciaVoo, false)
+    assert.equal(mes.totais.celula_atual_tvoo, 2.1)
+    assert.equal(mes.totais.celula_prox_revisao_tvoo, 0)
+    assert.equal(mes.totais.celula_disponivel_tvoo, 0)
+  } finally { sqlite.close() }
 })
