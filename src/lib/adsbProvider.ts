@@ -12,6 +12,7 @@ export type PosicaoAeronave = {
   rumo_graus: number | null
   vs_fpm: number | null
   visto_ha_s: number | null
+  observado_em_ms?: number | null
   squawk: string | null
   fonte: string
 }
@@ -22,6 +23,7 @@ type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean }
 const CACHE_TTL_MS = 10_000
 // A API anônima do adsb.lol tem cota diária. Não insistir a cada atualização do painel.
 const FALLBACK_TTL_MS = 180_000
+const FALLBACK_COM_SINAL_TTL_MS = 45_000
 const cache = new Map<string, { expiraEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
 const cacheFallback = new Map<string, { consultadoEm: number; resultado: ResultadoConsulta }>()
 const pendentes = new Map<string, Promise<ResultadoConsulta>>()
@@ -56,7 +58,7 @@ function correspondeAoIdentificador(posicao: PosicaoAeronave, hex: string[], mat
     || matriculas.includes(normalizarMatricula(posicao.callsign || ''))
 }
 
-function normalizar(item: ReadsbAircraft, fonte: string): PosicaoAeronave | null {
+function normalizar(item: ReadsbAircraft, fonte: string, recebidoEm: number): PosicaoAeronave | null {
   const lat = numero(item.lat)
   const lon = numero(item.lon)
   const hex = String(item.hex || '').trim().toUpperCase()
@@ -75,6 +77,7 @@ function normalizar(item: ReadsbAircraft, fonte: string): PosicaoAeronave | null
     rumo_graus: numero(item.track),
     vs_fpm: numero(item.baro_rate),
     visto_ha_s: visto,
+    observado_em_ms: visto !== null && visto >= 0 ? recebidoEm - visto * 1000 : null,
     squawk: String(item.squawk || '').trim() || null,
     fonte,
   }
@@ -123,10 +126,11 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       const corpo = await resposta.json() as { ac?: ReadsbAircraft[] }
       respondeu = true
       respostasOk += 1
+      const recebidoEm = Date.now()
       const aeronaves = Array.isArray(corpo.ac) ? corpo.ac : []
       aeronavesRecebidas += aeronaves.length
       for (const bruto of aeronaves) {
-        const item = normalizar(bruto, provedor)
+        const item = normalizar(bruto, provedor, recebidoEm)
         if (!item) continue
         posicoesValidas += 1
         if (!correspondeAoIdentificador(item, hex, matriculas)) continue
@@ -144,7 +148,7 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       clearTimeout(timer)
     }
   }
-  const posicoes = [...unicas.values()]
+  const posicoes = envelhecer({ posicoes: [...unicas.values()], disponivel: respondeu }, Date.now()).posicoes
   const temPosicaoUtil = posicoes.some((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120)
   if (!temPosicaoUtil) {
     console.info('[rastreio/provedor] sem posição ADS-B utilizável', JSON.stringify({
@@ -167,7 +171,8 @@ function envelhecer(resultado: ResultadoConsulta, consultadoEm: number): Resulta
     disponivel: resultado.disponivel,
     posicoes: resultado.posicoes.map((posicao) => ({
       ...posicao,
-      visto_ha_s: posicao.visto_ha_s === null ? null : posicao.visto_ha_s + segundos,
+      visto_ha_s: posicao.observado_em_ms != null ? Math.max(0, (Date.now() - posicao.observado_em_ms) / 1000)
+        : posicao.visto_ha_s === null ? null : posicao.visto_ha_s + segundos,
     })),
   }
 }
@@ -197,7 +202,9 @@ async function buscarSemCache(hex: string[], matriculas: string[]): Promise<Resu
   const chave = `${secundario}:${hex.join(',')}:${matriculas.join(',')}`
   const anterior = cacheFallback.get(chave)
   let outraFonte: ResultadoConsulta
-  if (anterior && Date.now() - anterior.consultadoEm < FALLBACK_TTL_MS) {
+  const validade = anterior?.resultado.posicoes.some(p => p.visto_ha_s != null && p.visto_ha_s <= 120)
+    ? FALLBACK_COM_SINAL_TTL_MS : FALLBACK_TTL_MS
+  if (anterior && Date.now() - anterior.consultadoEm < validade) {
     outraFonte = envelhecer(anterior.resultado, anterior.consultadoEm)
   } else {
     outraFonte = await consultar(secundario, hex, matriculas)
@@ -208,42 +215,41 @@ async function buscarSemCache(hex: string[], matriculas: string[]): Promise<Resu
   return combinar([principal, outraFonte])
 }
 
-export async function buscarPosicoes(opts: { hex: string[]; matriculas: string[] }): Promise<PosicaoAeronave[]> {
+type IdentificadoresAdsb = { hex: string[]; matriculas: string[] }
+
+export async function buscarResultadoPosicoes(opts: IdentificadoresAdsb): Promise<ResultadoConsulta> {
   const hex = [...new Set(opts.hex.map((item) => item.trim().toUpperCase()).filter((item) => /^[0-9A-F]{6}$/.test(item)))].sort()
   const matriculas = [...new Set(opts.matriculas.map(normalizarMatricula).filter(Boolean))].sort()
   const chave = `${provedorConfigurado}:${hex.join(',')}|${matriculas.join(',')}`
-  if (!hex.length && !matriculas.length) {
-    ultimoProvedorIndisponivel = false
-    return []
-  }
+  if (!hex.length && !matriculas.length) return { posicoes: [], disponivel: true }
   const armazenado = cache.get(chave)
   if (armazenado && armazenado.expiraEm > Date.now()) {
-    ultimoProvedorIndisponivel = !armazenado.disponivel
     return envelhecer(
       { posicoes: armazenado.posicoes, disponivel: armazenado.disponivel },
       armazenado.expiraEm - CACHE_TTL_MS,
-    ).posicoes
+    )
   }
   const existente = pendentes.get(chave)
-  if (existente) {
-    const resultado = await existente
-    ultimoProvedorIndisponivel = !resultado.disponivel
-    return resultado.posicoes
-  }
+  if (existente) return envelhecer(await existente, Date.now())
   const pendente = buscarSemCache(hex, matriculas)
   pendentes.set(chave, pendente)
   try {
     const resultado = await pendente
-    ultimoProvedorIndisponivel = !resultado.disponivel
     cache.set(chave, {
       expiraEm: Date.now() + CACHE_TTL_MS,
       posicoes: resultado.posicoes,
       disponivel: resultado.disponivel,
     })
-    return resultado.posicoes
+    return envelhecer(resultado, Date.now())
   } finally {
     pendentes.delete(chave)
   }
+}
+
+export async function buscarPosicoes(opts: IdentificadoresAdsb): Promise<PosicaoAeronave[]> {
+  const resultado = await buscarResultadoPosicoes(opts)
+  ultimoProvedorIndisponivel = !resultado.disponivel
+  return resultado.posicoes
 }
 
 export function provedorIndisponivel(): boolean {

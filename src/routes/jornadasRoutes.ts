@@ -239,6 +239,31 @@ export function agruparJornadasVoo(registros: any[]) {
     || a.raizId.localeCompare(b.raizId))
 }
 
+jornadasRoutes.get('/api/interno/agendamento/historico-operacional', async c => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const dias = Number(c.req.query('dias') || 30)
+  if (![30, 90, 365].includes(dias)) return c.json({ error: 'periodo_invalido' }, 400)
+  const resultado = await c.env.SHARE_DB.prepare(`
+    SELECT p.id, s.id AS operacao_id, s.numero_voo, a.matricula_registro, j.id AS jornada_id,
+      j.data, p.origem, p.destino, v.id AS trecho_agendado_id,
+      COALESCE(p.horario_programado, v.horario_previsto_agendamento,
+        CASE WHEN j.numero_jornada = 1 AND p.numero = 1 THEN s.horario_previsto_agendamento END) AS partida_prevista,
+      p.horario_dep AS partida_real, p.horario_pouso AS chegada_real,
+      CASE WHEN lower(trim(j.status)) = 'encerrada' THEN j.minutos_jornada END AS minutos_jornada
+    FROM pernas_jornada_voo p
+    JOIN jornadas_voo j ON j.id = p.jornada_id
+    JOIN solicitacoes_reserva_voo s ON s.id = j.solicitacao_id
+    LEFT JOIN solicitacoes_reserva_voo v ON v.id = p.id AND v.solicitacao_origem_id = s.id
+    LEFT JOIN aeronave a ON a.id = j.aeronave_id
+    WHERE j.jornada_principal_id IS NULL AND s.excluida_em IS NULL
+      AND (p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
+      AND date(j.data) >= date('now', '-3 hours', '-' || (?1 - 1) || ' days')
+    ORDER BY date(j.data) DESC, p.horario_dep DESC, p.id
+  `).bind(dias).all()
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({ etapas: resultado.results || [] })
+})
+
 // Consulta exclusiva para planejamento: não cria pernas nem recalcula/atualiza jornadas.
 jornadasRoutes.get('/api/interno/agendamento/:id/pernas-plano', async c => {
   if (!(await requireFlightOperationAccess(c, c.req.param('id')))) return c.json({ error: 'flight_operation_forbidden' }, 403)

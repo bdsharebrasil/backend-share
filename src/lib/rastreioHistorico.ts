@@ -7,7 +7,9 @@ export type HistoricoRastreio = { trilha: PontoTrilha[]; eventos: EventoRastreio
 
 export function instantePosicao(posicao: PosicaoAeronave | null, agora: number): string | null {
   const idade = posicao?.visto_ha_s
-  return idade != null && idade >= 0 && idade <= LIMITE_SINAL_S ? new Date(agora - idade * 1000).toISOString() : null
+  if (idade == null || idade < 0 || idade > LIMITE_SINAL_S) return null
+  const observado = posicao?.observado_em_ms ?? (agora - idade * 1000)
+  return observado <= agora && agora - observado <= LIMITE_SINAL_S * 1000 ? new Date(observado).toISOString() : null
 }
 
 /** D1 batch mantém evento e estado na mesma transação; condições SQL evitam eventos duplicados entre cron e tela. */
@@ -26,7 +28,7 @@ export async function registrarSinal(db: D1Database, solicitacaoId: string, tril
         .bind(solicitacaoId, observadoEm),
       db.prepare(`INSERT INTO rastreio_eventos (solicitacao_id, tipo, ocorrido_em, detectado_em, lat, lon)
         SELECT ?1, 'SINAL_RECEBIDO', ?2, ?3, ?4, ?5
-        WHERE NOT EXISTS (SELECT 1 FROM rastreio_sinais WHERE solicitacao_id = ?1 AND sinal_ativo = 1)`)
+        WHERE NOT EXISTS (SELECT 1 FROM rastreio_sinais WHERE solicitacao_id = ?1 AND (sinal_ativo = 1 OR ultimo_sinal_em >= ?2))`)
         .bind(solicitacaoId, observadoEm, consultaEm, posicao.lat, posicao.lon),
       db.prepare(`INSERT INTO rastreio_eventos (solicitacao_id, tipo, ocorrido_em, detectado_em, lat, lon)
         SELECT ?1, 'EM_SOLO_ADSB', ?2, ?3, ?4, ?5 FROM rastreio_sinais
@@ -56,12 +58,17 @@ export async function registrarSinal(db: D1Database, solicitacaoId: string, tril
   }
 }
 
-export async function lerHistorico(db: D1Database, solicitacaoId: string): Promise<HistoricoRastreio> {
+export async function lerHistorico(db: D1Database, solicitacaoId: string, trilhaId?: string): Promise<HistoricoRastreio> {
   try {
     // Mantém o voo inteiro, inclusive pontos anteriores à criação de uma perna na jornada.
     const [pontos, eventos] = await db.batch([
-      db.prepare(`SELECT lat, lon, alt_ft, registrado_em, trilha_id FROM rastreio_posicoes WHERE solicitacao_id = ? ORDER BY julianday(registrado_em), id`).bind(solicitacaoId),
-      db.prepare(`SELECT id, tipo, ocorrido_em, detectado_em, lat, lon FROM rastreio_eventos WHERE solicitacao_id = ? ORDER BY id`).bind(solicitacaoId),
+      db.prepare(`SELECT lat, lon, alt_ft, registrado_em, trilha_id FROM rastreio_posicoes
+        WHERE solicitacao_id = ?1 AND (?2 IS NULL OR trilha_id = ?2) ORDER BY julianday(registrado_em), id`).bind(solicitacaoId, trilhaId ?? null),
+      db.prepare(`SELECT id, tipo, ocorrido_em, detectado_em, lat, lon FROM rastreio_eventos e
+        WHERE solicitacao_id = ?1 AND (?2 IS NULL OR EXISTS (
+          SELECT 1 FROM rastreio_posicoes p WHERE p.solicitacao_id = ?1 AND p.trilha_id = ?2
+            AND p.registrado_em = e.ocorrido_em
+        )) ORDER BY id`).bind(solicitacaoId, trilhaId ?? null),
     ])
     return { trilha: (pontos.results || []) as PontoTrilha[], eventos: (eventos.results || []) as EventoRastreio[], disponivel: true }
   } catch (erro) {

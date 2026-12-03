@@ -4,7 +4,7 @@ import { timingSafeEqual } from 'node:crypto'
 import { DatabaseSync } from 'node:sqlite'
 import { readFile } from 'node:fs/promises'
 import { instantePosicao, registrarSinal, lerHistorico } from '../src/lib/rastreioHistorico.ts'
-import { carregarVoosRastreio, selecionarAgendamentosParaRastreio, vooFinalizadoPorCorte, rastreioRoutes } from '../src/routes/rastreioRoutes.ts'
+import { carregarVoosRastreio, coletarRastreioAgendado, selecionarAgendamentosParaRastreio, vooFinalizadoPorCorte, rastreioRoutes } from '../src/routes/rastreioRoutes.ts'
 
 const migration = await readFile(new URL('../migrations/20261111_rastreio_historico.sql', import.meta.url), 'utf8')
 function banco() {
@@ -93,6 +93,41 @@ test('aeronave compartilhada não duplica o mesmo sinal entre dois agendamentos'
     { id: 'outra', aeronave_id: 'b', data_agendada: '2026-11-11', horario_previsto_agendamento: null },
   ]
   assert.deepEqual(selecionarAgendamentosParaRastreio(itens, t0).map(i => i.id), ['atual', 'outra'])
+})
+
+test('o cron grava o trecho de hoje no voo original sem consultar os aeródromos do mapa', async () => {
+  const { db, sqlite } = banco()
+  sqlite.exec(`
+    CREATE TABLE solicitacoes_reserva_voo (id TEXT, numero_voo TEXT, status TEXT, excluida_em TEXT, aeronave_id TEXT,
+      origem TEXT, destino TEXT, data_agendada TEXT, horario_previsto_agendamento TEXT, dias_duracao INTEGER,
+      socio_id TEXT, cliente_id TEXT, piloto_id TEXT, copiloto_id TEXT, criado_em TEXT, solicitacao_origem_id TEXT);
+    CREATE TABLE aeronave (id TEXT, matricula_registro TEXT, modelo TEXT);
+    CREATE TABLE hold_socios (id TEXT, nome TEXT);
+    CREATE TABLE cliente (id TEXT, razao_social TEXT);
+    CREATE TABLE tripulacao (id TEXT, nome_completo TEXT);
+    CREATE TABLE tripulacao_freelancer (id TEXT, nome_completo TEXT);
+    INSERT INTO aeronave VALUES ('a', 'PT-ZZA', 'Cheyenne II');
+    INSERT INTO solicitacoes_reserva_voo (id, status, aeronave_id, origem, destino, data_agendada, dias_duracao, solicitacao_origem_id)
+    VALUES ('operacao', 'aprovada', 'a', 'SBBH', 'SBSP', date('now', '-3 hours', '-2 days'), 1, NULL),
+      ('novo-trecho', 'aprovada', 'a', 'SBSP', 'SBBH', date('now', '-3 hours'), 1, 'operacao');
+  `)
+  const fetchAnterior = globalThis.fetch
+  globalThis.fetch = async () => Response.json({ ac: [{ hex: 'ABC921', r: 'PT-ZZA', lat: -15, lon: -56, alt_baro: 8000, seen_pos: 5 }] })
+  try {
+    await coletarRastreioAgendado({ SHARE_DB: db })
+    await coletarRastreioAgendado({ SHARE_DB: db })
+    const posicoes = sqlite.prepare('SELECT solicitacao_id, trilha_id FROM rastreio_posicoes').all()
+    assert.deepEqual(posicoes.map(p => [p.solicitacao_id, p.trilha_id]), [['operacao', 'novo-trecho']])
+  } finally { globalThis.fetch = fetchAnterior; sqlite.close() }
+})
+
+test('operação com horários registrados tem prioridade mesmo com outra reserva mais próxima', () => {
+  const base = { aeronave_id: 'a', data_agendada: '2026-11-11' }
+  const ativos = [
+    { ...base, id: 'programado', horario_previsto_agendamento: '2026-11-11T12:00:00Z', status_bruto: 'aprovada' },
+    { ...base, id: 'em-voo', horario_previsto_agendamento: '2026-11-11T08:00:00Z', status_bruto: 'decolado' },
+  ]
+  assert.deepEqual(selecionarAgendamentosParaRastreio(ativos, t0).map(i => i.id), ['em-voo'])
 })
 
 test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e mantém histórico depois de encerrado', async () => {
