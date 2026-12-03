@@ -36,7 +36,7 @@ import { rastreioRoutes, coletarRastreioAgendado } from './routes/rastreioRoutes
 import { criarV1Routes } from './routes/v1Routes'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, usuarioTemPapel, ESCOPO_LEITURA_RELATORIO_SQL } from './financeiro/financeiroAuth'
 import { FinanceError, processFinanceQueue } from './financeiro/FinanceiroKernel'
-import { CATEGORIA_CLIENTE_RELATORIO_ID, CATEGORIA_SHARE_DESPESA_RELATORIO, CATEGORIA_SHARE_ENTRADA_RELATORIO_ID, calcularVencimentoReembolsoTripulante, findLancamentoClientId, registrarDespesaDiretaRelatorioViagem, sincronizarRelatorioViagemFinanceiro } from './relatorioFinanceiro'
+import { CATEGORIA_CLIENTE_RELATORIO_ID, CATEGORIA_SHARE_DESPESA_RELATORIO, CATEGORIA_SHARE_ENTRADA_RELATORIO_ID, calcularVencimentoReembolsoTripulante, findLancamentoClientId, registrarDespesaDiretaRelatorioViagem, selectCotistas, sincronizarRelatorioViagemFinanceiro } from './relatorioFinanceiro'
 import { ensureRelatorioContaAReceber, repairRelatorioContaReceberLinkStatements } from './financeiro/relatorioContaReceber'
 import { lotesIcaoRelatorio, nomearRotaRelatorio, sequenciaRotaRelatorio, type PernaRotaRelatorio } from './relatorioViagemRota'
 import { calcularTotaisDespesasTripulante, dataFimProvisoriaVoo, normalizarDespesasTripulante, type PosicaoTripulante } from './relatorioDespesaViagemTripulante'
@@ -3979,11 +3979,18 @@ async function gerarNumeroRelatorioViagem(
   dataInicio: string,
 ): Promise<string> {
   const codigoRow = socioId
-    ? await db.prepare(`SELECT ca.codigo_cliente AS codigo_cliente FROM hold_socios hs LEFT JOIN cotista_aeronave ca ON ca.id = hs.cotista_id WHERE hs.id = ?1 LIMIT 1`).bind(socioId).first<{ codigo_cliente: string | null }>()
+    ? await db.prepare(`SELECT COALESCE(NULLIF(ca.codigo_cliente, ''), NULLIF(ca_legado.codigo_cliente, ''), h.nome) AS codigo_cliente
+        FROM hold_socios hs
+        LEFT JOIN cotista_aeronave ca ON ca.socio_id = hs.id AND ca.aeronave_id = ?2
+        LEFT JOIN cotista_aeronave ca_legado ON ca_legado.id = hs.cotista_id
+        LEFT JOIN holdings h ON h.id = hs.holding_id
+        WHERE hs.id = ?1 ORDER BY ca.id LIMIT 1`).bind(socioId, aeronaveId).first<{ codigo_cliente: string | null }>()
     : await db.prepare(`SELECT COALESCE(NULLIF(c.codigo_cliente, ''), NULLIF(ca.codigo_cliente, '')) AS codigo_cliente
-        FROM cliente c LEFT JOIN holdings h ON h.id = ?1
-        LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = ?2 AND (ca.cliente_id = ?1 OR ca.cliente_id = c.id OR ca.id = ?1)
-        WHERE c.id = ?1 OR h.id = ?1 LIMIT 1`).bind(clienteId, aeronaveId).first<{ codigo_cliente: string | null }>()
+        FROM cliente c LEFT JOIN cotista_aeronave ca ON ca.cliente_id = c.id AND ca.aeronave_id = ?2
+        WHERE c.id = ?1
+        UNION ALL
+        SELECT h.nome AS codigo_cliente FROM holdings h WHERE h.id = ?1
+        LIMIT 1`).bind(clienteId, aeronaveId).first<{ codigo_cliente: string | null }>()
   const aeronave = await db.prepare('SELECT matricula_registro FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ matricula_registro: string | null }>()
   const codigo = normalizarCodigoRelatorio(codigoRow?.codigo_cliente)
   const matricula = normalizarMatriculaRelatorio(aeronave?.matricula_registro)
@@ -5169,10 +5176,8 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
       }
       return c.json({ success: true, status: 'enviado_cliente', relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: 'Despesa enviada diretamente ao cliente.' })
     }
-    const cotista = await db.prepare(`SELECT id FROM cotista_aeronave WHERE aeronave_id = ?1
-      AND ((?2 IS NOT NULL AND socio_id = ?2) OR (?3 IS NOT NULL AND cliente_id = ?3))
-      ORDER BY CASE WHEN ?2 IS NOT NULL AND socio_id = ?2 THEN 0 ELSE 1 END LIMIT 1`)
-      .bind(report.aeronave_id, report.socio_id || null, report.cliente_id || null).first<{ id: string }>()
+    const destino = await selectCotistas(db, report)
+    const cotista = destino.rows.find((row) => row.socio_id && row.socio_id === report.socio_id) || destino.rows[0]
     if (!cotista?.id) return c.json({ error: 'cotista_aeronave_nao_encontrado_para_o_relatorio' }, 409)
     const clienteIdLancamentoFk = await findLancamentoClientId(db, report.cliente_id)
     const categoriaDespesaShare = await db.prepare(`SELECT id, categoria_cliente_id FROM categoria_movimentacao_share
@@ -5197,24 +5202,15 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
     const descricao = `Relatório Despesa de Viagem - ${report.numero_relatorio}`
     const shareLancamentoId = crypto.randomUUID(); const clienteLancamentoId = crypto.randomUUID(); const contaId = crypto.randomUUID()
     const idempotencyBase = `RELATORIO_DESPESA_VIAGEM:${id}:REEMBOLSO_CLIENTE`
-    if (report.socio_id) {
-      const socio = await db.prepare('SELECT holding_id FROM hold_socios WHERE id = ?1 LIMIT 1').bind(report.socio_id).first<{ holding_id: string | null }>()
-      if (!socio?.holding_id) return c.json({ error: 'holding_do_socio_nao_encontrada' }, 409)
-
-      const movimentoExistente = await db.prepare(`SELECT fv.destino_id AS id
+    if (destino.kind === 'HOLDING') {
+      await sincronizarRelatorioViagemFinanceiro(db, report, user.id)
+      const movimento = await db.prepare(`SELECT fv.destino_id AS id
         FROM financeiro_vinculos fv INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
         WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
           AND fv.destino_tipo = 'MOVIMENTO_HOLDING' LIMIT 1`).bind(id).first<{ id: string }>()
-      const movimentoId = movimentoExistente?.id || crypto.randomUUID()
+      if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 409)
+      const movimentoId = movimento.id
       const statements: D1PreparedStatement[] = []
-      if (!movimentoExistente) {
-        statements.push(db.prepare(`INSERT INTO movimentos_holding
-          (id, holding_id, socio_id, aeronave_id, periodicidade, tipo_rateio, tipo_caixa, data_emissao, data_vencimento, descricao, categoria_id, categoria_nome, grupo_categoria, fluxo, valor_centavos, status, pago_diretamente, url_doc, observacoes, criado_por)
-          VALUES (?, ?, ?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, 'DESPESAS DE VIAGEM', 'SAIDA', ?, 'EM_ABERTO', 0, ?, ?, ?)`)
-          .bind(movimentoId, socio.holding_id, report.socio_id, report.aeronave_id, periodicidade, tipoRateio, hoje, body.data_vencimento, descricao, categoriaClienteId, categoriaCliente.nome, valorCentavos, report.pdf_path || null, `Origem: relatório ${report.numero_relatorio}`, user.id))
-        statements.push(db.prepare(`INSERT OR IGNORE INTO financeiro_vinculos (id, origem_tipo, origem_id, destino_tipo, destino_id, tipo_vinculo)
-          VALUES (?, 'RELATORIO_DESPESA_VIAGEM', ?, 'MOVIMENTO_HOLDING', ?, 'RELATORIO_MOVIMENTO_HOLDING')`).bind(crypto.randomUUID(), id, movimentoId))
-      }
       if (body.email_enviado_id) {
         statements.push(db.prepare(`UPDATE movimentos_holding
           SET email_enviado_id = ?, email_enviado_em = COALESCE(email_enviado_em, CURRENT_TIMESTAMP)

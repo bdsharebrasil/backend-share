@@ -1,5 +1,5 @@
 import { Hono } from "hono"
-import { allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, validateFinanceSchema } from "./FinanceiroKernel"
+import { allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
 import { errorResponse } from "./errorResponse"
 import { listar } from "./repositories/d1"
 import { usuarioPodeAcessarRecibo, usuarioPodeGerenciarFinanceiro } from "./financeiroAuth"
@@ -58,12 +58,14 @@ recibosRoutes.post('/recibos/gerar-demonstrativo', async (c) => {
     const recibos: Record<string, unknown>[] = []
     for (const grupo of grupos) {
       const valorCentavos = Number(grupo.valor_centavos ?? 0)
-      if (!String(grupo.cotista_id ?? '').trim() || !Number.isInteger(valorCentavos) || valorCentavos <= 0) return c.json({ error: 'grupo_de_recibo_invalido' }, 400)
+      const holdingId = String(grupo.holding_id ?? '').trim()
+      if (!(holdingId || String(grupo.cotista_id ?? '').trim()) || !Number.isInteger(valorCentavos) || valorCentavos <= 0) return c.json({ error: 'grupo_de_recibo_invalido' }, 400)
       const resultado = await emitirReciboReembolso(c.env.SHARE_DB, {
         tipo_recibo: 'recibo_reembolso',
         aeronave_id: grupo.aeronave_id,
-        pagador_tipo: 'cotista_aeronave',
-        pagador_id: grupo.cotista_id,
+        pagador_tipo: holdingId ? 'cliente' : 'cotista_aeronave',
+        pagador_id: holdingId || grupo.cotista_id,
+        holding_id: holdingId || null,
         nome_pagador: grupo.nome_pagador,
         documento_pagador: grupo.documento_pagador,
         endereco_pagador: grupo.endereco_pagador,
@@ -74,6 +76,7 @@ recibosRoutes.post('/recibos/gerar-demonstrativo', async (c) => {
         descricao: grupo.descricao,
         data_emissao: grupo.data_emissao,
         data_vencimento: grupo.data_vencimento,
+        numero_voo: grupo.numero_voo,
         categoria_movimentacao_id: grupo.categoria_movimentacao_id,
         categoria_nome: grupo.categoria_nome,
         grupo_categoria: grupo.grupo_categoria || 'DESPESAS REEMBOLSÁVEIS',
@@ -167,6 +170,22 @@ recibosRoutes.get('/recibos', async (c) => {
   const rateios = reciboIds.length
     ? await listar(db, `SELECT rr.id, rr.recibo_id, rr.rateio_id, rr.percentual, rr.valor, rr.cotista_id, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente) AS cotista_nome FROM recibo_rateio rr LEFT JOIN cotista_aeronave ca ON ca.id = rr.cotista_id LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE rr.recibo_id IN (${reciboIds.map(() => '?').join(', ')}) ORDER BY rr.rowid`, ...reciboIds)
     : []
+  const idsHolding = recibos.filter((recibo) => recibo.holding_id).map((recibo) => String(recibo.id))
+  const enviosHolding = idsHolding.length
+    ? await listar(db, `SELECT DISTINCT COALESCE(a.recibo_id, e.referencia_id) AS recibo_id
+        FROM emails_enviados e LEFT JOIN recibo_anexos a ON a.id = e.referencia_id
+       WHERE e.status = 'enviado' AND e.referencia_tipo = 'recibo'
+         AND COALESCE(a.recibo_id, e.referencia_id) IN (${idsHolding.map(() => '?').join(', ')})`, ...idsHolding).catch(() => [])
+    : []
+  const holdingComEmailEnviado = new Set(enviosHolding.map((row) => String(row.recibo_id)))
+
+  if (idsHolding.length) {
+    const rateiosHolding = await listar(db, `SELECT rh.id, rh.id AS rateio_id, rh.origem_id AS recibo_id,
+      rh.percentual_uso AS percentual, rh.valor_rateado_centavos AS valor, hs.nome AS cotista_nome
+      FROM rateio_hold rh JOIN hold_socios hs ON hs.id = rh.socio_id
+      WHERE rh.origem_tipo = 'RECIBO' AND rh.origem_id IN (${idsHolding.map(() => '?').join(', ')}) ORDER BY hs.nome, rh.id`, ...idsHolding)
+    rateios.push(...rateiosHolding)
+  }
   const rateiosPorRecibo = new Map<string, Record<string, unknown>[]>()
   for (const rateio of rateios) {
     const lista = rateiosPorRecibo.get(String(rateio.recibo_id)) ?? []
@@ -180,7 +199,7 @@ recibosRoutes.get('/recibos', async (c) => {
       const cotista = cotistaPorId.get(String(recibo.pagador_id ?? ''))
       return {
         ...recibo,
-        tipo_caixa: normalizarTipoCaixaRecibo(recibo.tipo_caixa, recibo.pagador_tipo),
+        tipo_caixa: recibo.holding_id ? 'HOLDING' : normalizarTipoCaixaRecibo(recibo.tipo_caixa, recibo.pagador_tipo),
         pdf_anexo_id: pdfAnexoPorRecibo.get(String(recibo.id))?.id ?? null,
         pdf_url: recibo.url_recibo ?? null,
         nome_pagador: recibo.pagador_tipo === 'cotista_aeronave' ? cotista?.nome ?? recibo.nome_pagador ?? null : recibo.pagador_tipo === 'cliente' ? clientePorId.get(String(recibo.pagador_id))?.nome ?? recibo.nome_pagador ?? null : 'Share Brasil',
@@ -190,6 +209,7 @@ recibosRoutes.get('/recibos', async (c) => {
         uf_pagador: recibo.pagador_tipo === 'cotista_aeronave' ? cotista?.uf ?? recibo.uf_pagador ?? null : recibo.pagador_tipo === 'cliente' ? clientePorId.get(String(recibo.pagador_id))?.uf ?? recibo.uf_pagador ?? null : recibo.uf_pagador ?? null,
         rateio_linhas: rateiosPorRecibo.get(String(recibo.id)) ?? [],
         conta_pagar_id: contaProgramadaPorRecibo.get(String(recibo.id)) ?? null,
+        envio_email_registrado: holdingComEmailEnviado.has(String(recibo.id)),
         despesa_programada: contaProgramadaPorRecibo.has(String(recibo.id)) || rateioCriadoPorRecibo.has(String(recibo.id)),
       }
     })
@@ -199,8 +219,12 @@ recibosRoutes.get('/recibos', async (c) => {
 recibosRoutes.get('/recibos/opcoes', async (c) => {
   const db = c.env.SHARE_DB
   const read = async (sql: string) => (await db.prepare(sql).all().catch((error) => { console.warn('[financeiro/lancamentos] consulta opcional indisponível', error); return { results: [] } })).results ?? []
-  const [clientes, colaboradores, freelancers, aeronaves, cotistas, categorias, categoriasCliente, fornecedoresFavoritos, fornecedoresCombustivel, contatosFornecedores, abastecimentos] = await Promise.all([
+  const [clientes, holdings, colaboradores, freelancers, aeronaves, cotistas, categorias, categoriasCliente, fornecedoresFavoritos, fornecedoresCombustivel, contatosFornecedores, abastecimentos] = await Promise.all([
     read('SELECT id, razao_social, cnpj, endereco, cidade, uf, holding, status, codigo_cliente FROM cliente ORDER BY razao_social'),
+    read(`SELECT h.id, h.nome, ca.aeronave_id, COUNT(DISTINCT hs.id) AS socios
+      FROM holdings h JOIN hold_socios hs ON hs.holding_id = h.id
+      JOIN cotista_aeronave ca ON ca.socio_id = hs.id
+     WHERE h.ativo = 1 GROUP BY h.id, h.nome, ca.aeronave_id ORDER BY h.nome, ca.aeronave_id`),
     read("SELECT id, nome_completo, nome_exibicao, cpf, 'user_profiles' AS origem FROM user_profiles ORDER BY nome_completo"),
     read("SELECT id, nome_completo, cpf, 'tripulacao_freelancer' AS origem FROM tripulacao_freelancer WHERE lower(COALESCE(status, 'ativo')) = 'ativo' ORDER BY nome_completo"),
     read('SELECT id, matricula_registro, fabricante, modelo FROM aeronave ORDER BY matricula_registro'),
@@ -256,7 +280,7 @@ recibosRoutes.get('/recibos/opcoes', async (c) => {
     fornecedoresVistos.add(chave)
     return true
   }).map((item: any) => ({ ...item, nome: String(item.nome).trim().replace(/\s+/g, ' ') }))
-  return c.json({ clientes, colaboradores, freelancers, aeronaves, cotistas, categorias, categorias_cliente: categoriasCliente, abastecimentos, fornecedores, recebedores })
+  return c.json({ clientes, holdings, colaboradores, freelancers, aeronaves, cotistas, categorias, categorias_cliente: categoriasCliente, abastecimentos, fornecedores, recebedores })
 })
 
 recibosRoutes.patch('/recibos/:id/status', async (c) => {
@@ -266,7 +290,13 @@ recibosRoutes.patch('/recibos/:id/status', async (c) => {
     const permitidos = new Set(['ANEXO_PENDENTE', 'PDF_PENDENTE', 'EMAIL_ENVIADO', 'ERRO_ANEXO', 'ERRO_PDF'])
     if (!permitidos.has(status)) return c.json({ error: 'status_recibo_invalido' }, 400)
     if (!await requisitantePodeAcessarRecibo(c, c.req.param('id'))) return c.notFound()
-    const result = await c.env.SHARE_DB.prepare('UPDATE recibos SET status = ? WHERE id = ?').bind(status, c.req.param('id')).run()
+    const db = c.env.SHARE_DB
+    const recibo = await db.prepare('SELECT * FROM recibos WHERE id = ?').bind(c.req.param('id')).first<Record<string, unknown>>()
+    if (recibo?.holding_id && status === 'EMAIL_ENVIADO') {
+      await programarReciboHolding(db, recibo, c.get('userId') || null, true)
+      return c.json({ ok: true, status, despesa_programada: true })
+    }
+    const result = await db.prepare('UPDATE recibos SET status = ? WHERE id = ?').bind(status, c.req.param('id')).run()
     if (!result.meta.changes) return c.json({ error: 'recibo_nao_encontrado' }, 404)
     return c.json({ ok: true, status })
   } catch (error) { return errorResponse(c, error) }
@@ -284,9 +314,13 @@ recibosRoutes.post('/recibos/:id/programar-contas-apagar', async (c) => {
   try {
     const reciboId = c.req.param('id')
     const body = await c.req.json<Record<string, unknown>>()
-    const receiptInicial = await c.env.SHARE_DB.prepare('SELECT id, tipo_recibo, status, categoria_movimentacao_id, categoria_nome FROM recibos WHERE id = ?').bind(reciboId).first<Record<string, unknown>>()
+    const receiptInicial = await c.env.SHARE_DB.prepare('SELECT * FROM recibos WHERE id = ?').bind(reciboId).first<Record<string, unknown>>()
     if (!receiptInicial) return c.json({ error: 'recibo_nao_encontrado' }, 404)
     if (String(receiptInicial.status).toUpperCase() !== 'EMAIL_ENVIADO') return c.json({ error: 'recibo_precisa_ser_enviado_por_email' }, 409)
+    if (receiptInicial.holding_id) {
+      const result = await programarReciboHolding(c.env.SHARE_DB, receiptInicial, c.get('userId') || null)
+      return c.json({ ok: true, ...result }, result.idempotent ? 200 : 201)
+    }
     const fornecedorIdSolicitado = String(body.fornecedor_id ?? body.fornecedores_favoritos_id ?? '').trim()
     const fornecedorSolicitado = fornecedorIdSolicitado
       ? await c.env.SHARE_DB.prepare(`SELECT id, COALESCE(NULLIF(TRIM(apelido), ''), nome_completo) AS nome FROM fornecedores_favoritos WHERE id = ?1
@@ -482,7 +516,8 @@ recibosRoutes.post('/recibos/:id/cancelar', async (c) => {
         SELECT id FROM lancamentos WHERE id = ?1 OR origem_id = ?2 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)
       )`).bind(recibo.lancamento_id ?? null, reciboId).all<{ id: string; status: string | null }>(),
       db.prepare(`SELECT id, status FROM contas_areceber WHERE lancamentos_id IN (SELECT id FROM lancamentos WHERE id = ?2 OR origem_id = ?1 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?2))
-        OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2)`)
+        OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2)
+        OR id IN (SELECT destino_id FROM financeiro_vinculos WHERE origem_tipo = 'RECIBO' AND origem_id = ?1 AND destino_tipo = 'CONTA_A_RECEBER')`)
         .bind(reciboId, recibo.lancamento_id ?? null).all<{ id: string; status: string | null }>(),
       db.prepare('SELECT id, status FROM reembolsos WHERE lancamento_origem_id = ?').bind(recibo.lancamento_id ?? null).all<{ id: string; status: string | null }>(),
     ])
@@ -518,7 +553,8 @@ recibosRoutes.post('/recibos/:id/cancelar', async (c) => {
         SELECT id FROM lancamentos WHERE id = ?1 OR origem_id = ?2 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)
       )`).bind(recibo.lancamento_id ?? null, reciboId),
       db.prepare(`UPDATE contas_areceber SET status_anterior = status, status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE lancamentos_id IN (SELECT id FROM lancamentos WHERE id = ?2 OR origem_id = ?1 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?2))
-        OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2)`).bind(reciboId, recibo.lancamento_id ?? null),
+        OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2)
+        OR id IN (SELECT destino_id FROM financeiro_vinculos WHERE origem_tipo = 'RECIBO' AND origem_id = ?1 AND destino_tipo = 'CONTA_A_RECEBER')`).bind(reciboId, recibo.lancamento_id ?? null),
       db.prepare(`UPDATE reembolsos SET status_anterior = status, status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE lancamento_origem_id = ?`).bind(recibo.lancamento_id ?? null),
     ])
     return c.json({ ok: true, status: 'CANCELADO', reembolsos_afetados: reembolsoIds.length })
@@ -554,7 +590,8 @@ recibosRoutes.post('/recibos/:id/reativar', async (c) => {
       db.prepare(`UPDATE rateio_despesas SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND lancamento_id IN (SELECT id FROM lancamentos WHERE id = ?2 OR origem_id = ?1 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?2))`).bind(reciboId, recibo.lancamento_id ?? null),
       db.prepare(`UPDATE rateio_hold SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND (origem_id = ?1 OR movimento_id IN (SELECT cr.movimentos_id FROM contas_areceber cr INNER JOIN reembolsos r ON r.conta_receber_id = cr.id WHERE r.lancamento_origem_id = ?2))`).bind(reciboId, recibo.lancamento_id ?? null),
       db.prepare(`UPDATE contas_apagar SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND lancamentos_id IN (SELECT id FROM lancamentos WHERE id = ?1 OR origem_id = ?2 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1))`).bind(recibo.lancamento_id ?? null, reciboId),
-      db.prepare(`UPDATE contas_areceber SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND (lancamentos_id IN (SELECT id FROM lancamentos WHERE id = ?2 OR origem_id = ?1 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?2)) OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2))`).bind(reciboId, recibo.lancamento_id ?? null),
+      db.prepare(`UPDATE contas_areceber SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND (lancamentos_id IN (SELECT id FROM lancamentos WHERE id = ?2 OR origem_id = ?1 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?2)) OR id IN (SELECT conta_receber_id FROM reembolsos WHERE lancamento_origem_id = ?2)
+        OR id IN (SELECT destino_id FROM financeiro_vinculos WHERE origem_tipo = 'RECIBO' AND origem_id = ?1 AND destino_tipo = 'CONTA_A_RECEBER'))`).bind(reciboId, recibo.lancamento_id ?? null),
       db.prepare(`UPDATE reembolsos SET status = COALESCE(status_anterior, 'AGUARDANDO_REEMBOLSO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND lancamento_origem_id = ?`).bind(recibo.lancamento_id ?? null),
       db.prepare(`INSERT INTO recibo_reativacoes (id, recibo_id, justificativa, status_restaurado, reativado_por) VALUES (?, ?, ?, ?, ?)`).bind(auditId, reciboId, justificativa, restaurar, userId),
     ])

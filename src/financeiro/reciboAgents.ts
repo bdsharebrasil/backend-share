@@ -21,6 +21,8 @@ type ReceiptInput = {
   aeronave_id?: string | null
   abastecimentos_id?: string | null
   cliente_id?: string | null
+  holding_id?: string | null
+  categoria_despesa_subcategoria?: string | null
   colaborador_id?: string | null
   recebedor_nome?: string | null
   observacoes?: string | null
@@ -70,6 +72,8 @@ export function validateReceiptCommand(body: Row): ReceiptInput {
     aeronave_id: body.aeronave_id ? String(body.aeronave_id) : null,
     abastecimentos_id: body.abastecimentos_id ? String(body.abastecimentos_id) : null,
     cliente_id: body.cliente_id ? String(body.cliente_id) : null,
+    holding_id: String(body.holding_id ?? '').trim() || null,
+    categoria_despesa_subcategoria: String(body.categoria_despesa_subcategoria ?? '').trim() || null,
     colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null,
     recebedor_nome: body.recebedor_nome ? String(body.recebedor_nome) : null,
     recebedor_cpf: body.recebedor_cpf ? String(body.recebedor_cpf) : null,
@@ -111,8 +115,8 @@ export async function createReceiptRecord(db: D1Database, input: ReceiptInput, i
       pagador_tipo, pagador_id, nome_pagador, documento_pagador, endereco_pagador, cidade_pagador, uf_pagador,
       valor, descricao, data_emissao, data_vencimento, forma_pagamento, tipo_caixa,
       categoria_movimentacao_id, grupo_categoria, status, recebedor_nome, recebedor_cpf, recebedor_endereco, recebedor_cidade, recebedor_uf,
-      numero_documento_anexo, observacoes, criado_por, categoria_nome, numero_voo
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CRIADO', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      numero_documento_anexo, observacoes, criado_por, categoria_nome, numero_voo${input.holding_id ? ', holding_id, categoria_despesa_subcategoria' : ''}
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CRIADO', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.holding_id ? ', ?, ?' : ''})
   `).bind(
     id, number, input.tipo_recibo, input.colaborador_id, input.aeronave_id,
     input.rateado ? 1 : 0, input.pagador_tipo, input.pagador_id,
@@ -123,6 +127,7 @@ export async function createReceiptRecord(db: D1Database, input: ReceiptInput, i
     input.categoria_movimentacao_id, input.grupo_categoria, recebedorNome,
     input.recebedor_cpf, input.recebedor_endereco, input.recebedor_cidade, input.recebedor_uf,
     input.numero_documento_anexo, input.observacoes, userId, input.categoria_nome, input.numero_voo,
+    ...(input.holding_id ? [input.holding_id, input.categoria_despesa_subcategoria ?? null] : []),
   ).run()
 }
 

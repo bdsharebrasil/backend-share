@@ -25,6 +25,7 @@ function fakeDb(kind = "CLIENTE", existingData = null) {
           return this;
         },
         async first() {
+          if (sql.includes("SELECT id AS holding_id FROM holdings")) return kind === "HOLDING" && this.values[0] === "holding-1" ? { holding_id: "holding-1" } : null;
           if (sql.includes("SELECT holding_id FROM hold_socios")) return { holding_id: "holding-1" };
           if (sql.includes("SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4")) return { id: "b4016b98-7b4c-4f18-9f8d-d7b03cd4d300", nome: "DESPESAS DE VIAGEM", subcategoria_1: null, subcategoria_2: "RELATORIO DE VIAGEM", subcategoria_3: null, subcategoria_4: null };
           if (sql.includes("SELECT id FROM cliente WHERE")) return { id: "cliente-1" };
@@ -283,3 +284,12 @@ for (const kind of ["CLIENTE", "HOLDING"]) {
     }
   });
 }
+
+test("o relatório da holding selecionada sem sócio também divide a despesa em partes iguais", async () => {
+  const db = fakeDb("HOLDING");
+  await sincronizarRelatorioViagemFinanceiro(db, report({ cliente_id: "holding-1", despesas: [{ valor: 10.01, pago_por: "sharebrasil" }] }), "usuario-1");
+  const [movimento] = insertedRows(db, "movimentos_holding");
+  const rateios = insertedRows(db, "rateio_hold");
+  assert.deepEqual(rateios.map((rateio) => rateio.valor_rateado_centavos), [501, 500]);
+  assert.ok(rateios.every((rateio) => rateio.movimento_id === movimento.id));
+});
