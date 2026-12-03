@@ -1,10 +1,11 @@
 import { Hono } from 'hono'
-import { createExpense, resolveReceivableAllocations } from './FinanceiroKernel'
+import { createExpense, loadSchema, resolveReceivableAllocations } from './FinanceiroKernel'
 import { mapConta } from './contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './documentosRelatorio'
 import { errorResponse } from './errorResponse'
 import { enriquecerFornecedores } from './repositories/contas'
 import { listar } from './repositories/d1'
+import { selecionarColunaOpcional } from './schemaSql'
 
 type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
@@ -21,6 +22,18 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const filtros: string[] = []
   const params: unknown[] = []
   const alias = table === 'contas_apagar' ? 'cp' : 'cr'
+  const schema = await loadSchema(c.env.SHARE_DB)
+  // O espelho guarda a obrigação; os detalhes pertencem ao lançamento de origem.
+  const detalhesLancamento = [
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['boleto_url', 'url_boleto'], 'lancamento_boleto_url'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['nf_url', 'url_nf'], 'lancamento_nf_url'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['documento', 'numero_doc'], 'lancamento_documento'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_documento'], 'lancamento_tipo_documento'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['email_enviado_em'], 'lancamento_email_enviado_em'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['conta_bancaria_id'], 'lancamento_conta_bancaria_id'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedores_favoritos_id', 'fornecedor_id'], 'lancamento_fornecedor_id'),
+  ].join(', ')
+  const holdingLancamento = schema.get('lancamentos')?.has('holding_id') ? 'l.holding_id' : 'NULL'
   const origem = table === 'contas_apagar' ? ' LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id' : ' LEFT JOIN lancamentos l ON l.id = cr.lancamentos_id'
   const joinRelatorio = table === 'contas_areceber'
     ? " LEFT JOIN relatorio_despesa_viagem rv ON rv.id = cr.origem_id AND UPPER(COALESCE(cr.origem_tipo, '')) = 'RELATORIO_DESPESA_VIAGEM'"
@@ -33,8 +46,9 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     : 'NULL AS cotista_nome'
   const joinsAeronave = table === 'contas_areceber' ? ' LEFT JOIN aeronave a ON a.id = COALESCE(cr.aeronave_id, l.aeronave_id)' : ''
   const matriculaAeronave = table === 'contas_areceber' ? 'a.matricula_registro AS aeronave_matricula' : 'NULL AS aeronave_matricula'
-  const joinsHolding = table === 'contas_areceber' ? ' LEFT JOIN movimentos_holding mh ON mh.id = cr.movimentos_id LEFT JOIN holdings hl ON hl.id = mh.holding_id' : ''
-  const nomeHolding = table === 'contas_areceber' ? 'mh.holding_id AS holding_id, hl.nome AS holding_nome' : 'NULL AS holding_id, NULL AS holding_nome'
+  const holdingRecebivel = `COALESCE(${holdingLancamento}, mh.holding_id, hs.holding_id)`
+  const joinsHolding = table === 'contas_areceber' ? ` LEFT JOIN movimentos_holding mh ON mh.id = cr.movimentos_id LEFT JOIN holdings hl ON hl.id = ${holdingRecebivel}` : ''
+  const nomeHolding = table === 'contas_areceber' ? `${holdingRecebivel} AS holding_id, hl.nome AS holding_nome` : 'NULL AS holding_id, NULL AS holding_nome'
   const joinsColaborador = table === 'contas_apagar' ? ' LEFT JOIN user_profiles up_colaborador ON up_colaborador.id = cp.colaborador_id' : ''
   const nomeColaborador = table === 'contas_apagar'
     ? "COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome"
@@ -64,7 +78,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
   const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
-  const rows = await listar(c.env.SHARE_DB, `SELECT ${alias}.*, l.periodicidade AS lancamento_periodicidade, l.data_emissao AS lancamento_data_emissao, l.numero_nf, l.numero_recibo, l.numero_doc, l.numero_demonstrativo, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto, l.url_doc, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC LIMIT 500`, ...params)
+  const rows = await listar(c.env.SHARE_DB, `SELECT ${alias}.*, ${detalhesLancamento}, l.periodicidade AS lancamento_periodicidade, l.data_emissao AS lancamento_data_emissao, l.numero_nf, l.numero_recibo, l.numero_doc, l.numero_demonstrativo, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto, l.url_doc, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC LIMIT 500`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 

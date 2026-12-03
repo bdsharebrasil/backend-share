@@ -1,5 +1,5 @@
 export function mapConta(row: Record<string, unknown>): Record<string, unknown> {
-  const documento = row.numero_doc ?? row.numero_demonstrativo ?? row.numero_nf ?? row.numero_recibo ?? null
+  const documento = row.lancamento_documento ?? row.documento ?? row.numero_doc ?? row.numero_demonstrativo ?? row.numero_nf ?? row.numero_recibo ?? null
   const documentoUrl = row.relatorio_pdf_url ?? row.url_demonstrativo ?? row.url_nf ?? row.url_recibo ?? row.url_boleto ?? row.url_doc ?? row.lancamento_boleto_url ?? row.lancamento_nf_url ?? row.boleto_url ?? row.nf_url ?? null
   return {
     id: row.id,
@@ -13,7 +13,7 @@ export function mapConta(row: Record<string, unknown>): Record<string, unknown> 
     criadoPor: row.criado_por ?? null,
     aeronaveId: row.aeronave_id ?? null,
     aeronaveMatricula: row.aeronave_matricula ?? null,
-    fornecedorId: row.fornecedor_id ?? row.fornecedores_favoritos_id ?? null,
+    fornecedorId: row.lancamento_fornecedor_id ?? row.fornecedor_id ?? row.fornecedores_favoritos_id ?? null,
     fornecedor: row.fornecedor_nome ?? row.fornecedor ?? null,
     numeroVoo: row.numero_voo ?? null,
     cotistaId: row.cotista_id ?? null,
@@ -24,13 +24,20 @@ export function mapConta(row: Record<string, unknown>): Record<string, unknown> 
     tipoCaixa: row.tipo_caixa ?? (row.movimentos_id ? 'HOLDING' : 'SHARE'),
     holdingId: row.holding_id ?? null,
     movimentoHoldingId: row.movimentos_id ?? null,
-    boletoUrl: row.boleto_url ?? null,
-    nfUrl: row.nf_url ?? null,
+    boletoUrl: row.lancamento_boleto_url ?? row.url_boleto ?? row.boleto_url ?? null,
+    nfUrl: row.lancamento_nf_url ?? row.url_nf ?? row.nf_url ?? null,
     nfSaidaId: row.nf_saida_id ?? null,
     dataPagamento: row.data_pagamento ?? row.data_recebimento ?? null,
     bancoPagamento: row.banco_pagamento ?? row.banco_recebimento ?? null,
     comprovantePagamentoUrl: row.comprovante_pagamento_url ?? row.comprovante_recebimento_url ?? null,
     documento,
+    tipoDocumento: row.lancamento_tipo_documento ?? row.tipo_documento ?? null,
+    numeroDoc: row.numero_doc ?? null,
+    numeroNf: row.numero_nf ?? null,
+    numeroRecibo: row.numero_recibo ?? null,
+    numeroDemonstrativo: row.numero_demonstrativo ?? null,
+    contaBancariaId: row.lancamento_conta_bancaria_id ?? row.conta_bancaria_id ?? null,
+    email_enviado_em: row.lancamento_email_enviado_em ?? row.email_enviado_em ?? null,
     documentoUrl,
     anexos_json: row.anexos_json ?? null,
     url_demonstrativo: row.url_demonstrativo ?? null,
