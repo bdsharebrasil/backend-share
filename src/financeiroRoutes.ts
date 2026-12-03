@@ -621,12 +621,15 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     const atualizacoesBaixa: D1PreparedStatement[] = [...correcaoFluxo]
     if (origem === 'lancamentos') {
       const baixaEditada = ['data_pagamento', 'conta_bancaria_id', 'comprovante_url'].some((campo) => Object.prototype.hasOwnProperty.call(body, campo))
-      if (baixaEditada) {
+      const vencimentoEditado = Object.prototype.hasOwnProperty.call(body, 'data_vencimento')
+      if (baixaEditada || vencimentoEditado) {
         const data = Object.prototype.hasOwnProperty.call(body, 'data_pagamento') ? body.data_pagamento ?? null : undefined
         const conta = Object.prototype.hasOwnProperty.call(body, 'conta_bancaria_id') ? body.conta_bancaria_id ?? null : undefined
         const comprovante = Object.prototype.hasOwnProperty.call(body, 'comprovante_url') ? body.comprovante_url ?? null : undefined
+        const vencimento = vencimentoEditado ? body.data_vencimento ?? null : undefined
         const camposPagar: Array<[string, unknown]> = []
         const camposReceber: Array<[string, unknown]> = []
+        if (vencimento !== undefined) { camposPagar.push(['data_vencimento', vencimento]); camposReceber.push(['data_vencimento', vencimento]) }
         if (data !== undefined) { camposPagar.push(['data_pagamento', data]); camposReceber.push(['data_recebimento', data], ['data_pagamento', data]) }
         if (conta !== undefined) { camposPagar.push(['banco_pagamento', conta]); camposReceber.push(['banco_recebimento', conta]) }
         if (comprovante !== undefined) { camposPagar.push(['comprovante_pagamento_url', comprovante]); camposReceber.push(['comprovante_recebimento_url', comprovante]) }

@@ -117,6 +117,20 @@ test('edita data e demais dados da baixa de um lançamento Share já pago', asyn
   assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_areceber SET') && sql.includes('comprovante_recebimento_url = ?') && values.includes('https://docs.test/comprovante.pdf')))
 })
 
+test('edição de vencimento do lançamento Share sincroniza as contas vinculadas', async () => {
+  const db = new FakeD1({ parentId: 'share-vencimento-1', directLaunch: true })
+  const response = await financeiroRoutes.request('/lancamentos/share-vencimento-1', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data_vencimento: '2026-12-19' }),
+  }, { SHARE_DB: db })
+
+  assert.equal(response.status, 200, await response.clone().text())
+  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE lancamentos SET') && sql.includes('data_vencimento = ?') && values.includes('2026-12-19')))
+  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_apagar SET') && sql.includes('data_vencimento = ?') && values.includes('2026-12-19')))
+  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_areceber SET') && sql.includes('data_vencimento = ?') && values.includes('2026-12-19')))
+})
+
 test('edição de saída persiste fornecedor_id na coluna fornecedores_favoritos_id do D1', async () => {
   const db = new FakeD1({ parentId: 'share-saida-1', directLaunch: true })
   const response = await financeiroRoutes.request('/lancamentos/share-saida-1', {
