@@ -257,7 +257,7 @@ async function resolveLancamentoMetadata(db: Database, command: Row): Promise<Ro
     fornecedor_id: fornecedor?.id ?? (fornecedorId || null),
     fornecedor_nome: fornecedor?.nome_completo
       ? nullableText(fornecedor.nome_completo)
-      : (fornecedorId ? null : nullableText(command.fornecedor_nome ?? command.fornecedor)),
+      : nullableText(command.fornecedor_nome ?? command.fornecedor),
     categoria_nome: nullableText(categoria?.nome ?? command.categoria_nome ?? command.categoria),
   }
 }
@@ -1313,6 +1313,18 @@ export async function createExpense(
     }
     const movimentoId = text(command.id) || id()
     const idempotency = nullableText(command.idempotency_key)
+    // O envio pode guardar IDs da agenda ou do cadastro de combustível.
+    // A FK de movimentos_holding.fornecedor_id aceita somente favoritos;
+    // preserve o fornecedor por nome e mantenha o ID original no envio.
+    const fornecedorHolding = command.fornecedor_id
+      ? await db.prepare('SELECT id FROM fornecedores_favoritos WHERE id = ? LIMIT 1')
+        .bind(command.fornecedor_id).first<{ id: string }>()
+      : null
+    const categoriaHoldingId = nullableText(command.categoria_cliente_id ?? command.categoria_id)
+    if (categoriaHoldingId && !await db.prepare('SELECT id FROM categoria_movimentacao_cliente WHERE id = ? LIMIT 1')
+      .bind(categoriaHoldingId).first()) {
+      throw new FinanceError('A categoria do envio não existe no Caixa Cliente. Revise a categoria no histórico antes de reenviar.', 'categoria_holding_invalida')
+    }
     const statements = [
       insertStatement(
         db,
@@ -1332,9 +1344,9 @@ export async function createExpense(
           descricao: command.descricao,
           abastecimentos_id: nullableText(command.abastecimentos_id),
           fornecedor_nome: nullableText(command.fornecedor_nome ?? command.fornecedor),
-          fornecedor_id: nullableText(command.fornecedor_id),
+          fornecedor_id: fornecedorHolding?.id ?? null,
           // movimentos_holding.categoria_id referencia categoria_movimentacao_cliente.
-          categoria_id: nullableText(command.categoria_cliente_id ?? command.categoria_id),
+          categoria_id: categoriaHoldingId,
           categoria_nome: nullableText(
             command.categoria_nome ?? command.categoria,
           ),
