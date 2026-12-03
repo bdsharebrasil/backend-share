@@ -123,3 +123,43 @@ test('edição de direção mantém documentos e obrigações de cotistas proteg
   await assert.rejects(prepararCorrecaoFluxoShare(db, 's', { fluxo: 'ENTRADA' }), /cotistas/);
   assert.equal(sqlite.prepare("SELECT status FROM contas_apagar WHERE id = 'wrong-pay'").get().status, 'PAGO');
 });
+
+test('edição aberta atualiza tipo, percentuais e valores por sócio preservando soma exata', async () => {
+  const { db, sqlite } = banco();
+  sqlite.exec(`ALTER TABLE rateio_hold ADD COLUMN socio_id TEXT;
+    ALTER TABLE rateio_hold ADD COLUMN tipo_rateio TEXT;
+    ALTER TABLE rateio_hold ADD COLUMN percentual_sociedade REAL;
+    ALTER TABLE rateio_hold ADD COLUMN percentual_uso REAL;
+    UPDATE movimentos_holding SET status = 'EM_ABERTO', data_pagamento = NULL WHERE id = 'm';
+    UPDATE rateio_hold SET status = 'EM_ABERTO', valor_pago_real_centavos = 0, socio_id = CASE id WHEN 'r1' THEN 's1' ELSE 's2' END,
+      percentual_sociedade = 50, percentual_uso = 50 WHERE movimento_id = 'm';`);
+  await editarMovimentoHolding(db, 'm', {
+    valor_centavos: 10000,
+    tipo_rateio: 'VARIAVEL_POR_VOO',
+    rateios: [
+      { socio_id: 's1', percentual_uso: 60, valor_rateado_centavos: 6000 },
+      { socio_id: 's2', percentual_uso: 40, valor_rateado_centavos: 4000 },
+    ],
+  });
+  const linhas = sqlite.prepare('SELECT tipo_rateio, percentual_uso, valor_rateado_centavos FROM rateio_hold ORDER BY id').all();
+  assert.deepEqual(linhas.map((r) => [r.tipo_rateio, r.percentual_uso, r.valor_rateado_centavos]), [
+    ['VARIAVEL_POR_VOO', 60, 6000], ['VARIAVEL_POR_VOO', 40, 4000],
+  ]);
+});
+
+test('edição de rateio rejeita distribuição que não fecha com total e percentuais', async () => {
+  const { db, sqlite } = banco();
+  sqlite.exec(`ALTER TABLE rateio_hold ADD COLUMN socio_id TEXT;
+    ALTER TABLE rateio_hold ADD COLUMN percentual_sociedade REAL;
+    ALTER TABLE rateio_hold ADD COLUMN percentual_uso REAL;
+    UPDATE movimentos_holding SET status = 'EM_ABERTO', data_pagamento = NULL WHERE id = 'm';
+    UPDATE rateio_hold SET status = 'EM_ABERTO', valor_pago_real_centavos = 0, socio_id = CASE id WHEN 'r1' THEN 's1' ELSE 's2' END,
+      percentual_sociedade = 50, percentual_uso = 50 WHERE movimento_id = 'm';`);
+  await assert.rejects(editarMovimentoHolding(db, 'm', {
+    rateios: [
+      { socio_id: 's1', percentual_uso: 50, valor_rateado_centavos: 4000 },
+      { socio_id: 's2', percentual_uso: 50, valor_rateado_centavos: 4000 },
+    ],
+  }), /somar o total exato/);
+  assert.equal(sqlite.prepare("SELECT valor_rateado_centavos FROM rateio_hold WHERE id = 'r1'").get().valor_rateado_centavos, 5000);
+});
