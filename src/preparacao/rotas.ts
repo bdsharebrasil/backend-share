@@ -17,7 +17,13 @@ async function acesso(c:any){if(!await requireFlightOperationAccess(c,idVoo(c)))
 async function usuario(c:any){const u=await authenticatedColaborador(c);if(!u)throw Error('nao_autorizado');return {id:u.id,nome:u.nome_exibicao||u.nome_completo||'Colaborador'};}
 async function estado(c:any){const s=await consultar(c.env.SHARE_DB,idVoo(c));if(!s)throw Error('voo_nao_encontrado');return s;}
 async function extras(db:any,id:string){const [rs,an,ab]=await Promise.all([
- db.prepare('SELECT id,escala_id,servico_id,reserva_id,status,enviado_em,criado_em FROM preparacao_voo_reservas WHERE solicitacao_id=? ORDER BY criado_em DESC').bind(id).all(),
+ db.prepare(`SELECT pr.id, pr.escala_id, pr.servico_id, pr.reserva_id, pr.status, pr.enviado_em, pr.criado_em,
+   r.status AS status_reserva, r.data_checkin, r.data_checkout, r.tipo_quarto, r.quantidade_hospedes,
+   r.hospede_nome, h.nome AS hotel_nome
+   FROM preparacao_voo_reservas pr
+   LEFT JOIN reservas_hoteis r ON r.id = pr.reserva_id
+   LEFT JOIN hoteis h ON h.id = r.hotel_id
+   WHERE pr.solicitacao_id = ? ORDER BY pr.criado_em DESC`).bind(id).all(),
  db.prepare('SELECT id,servico_id,nome,mime,tamanho,criado_em FROM preparacao_voo_anexos WHERE solicitacao_id=? ORDER BY criado_em DESC').bind(id).all(),
  abastecimentosDoVoo(db,id),
 ]);return{reservas:rs.results||[],anexos:an.results||[],abastecimentos:ab};}

@@ -1,3 +1,4 @@
+import { consolidarHorasTripulantesAgenda, type CadastroHorasTripulante, type HorasPorComposicao } from '../lib/horasTripulantesAgenda'
 import { prever } from '../lib/ctmCoordenacao'
 import { Context, Hono } from 'hono'
 import { cachedFetch } from '../lib/cache'
@@ -367,31 +368,25 @@ diarioBordoRoutes.get('/api/interno/diario-bordo/horas-voadas', async c => {
 /** Apuração pelo tempo de voo lançado no Diário, com PIC/SIC no mesmo trecho deduplicados. */
 diarioBordoRoutes.get('/api/interno/diario-bordo/horas-tripulantes', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
-  const resultado = await c.env.SHARE_DB.prepare(`
-    WITH referencia AS (SELECT date('now', '-3 hours') AS hoje),
-    diario AS (
-      SELECT id, date(data_registro) AS data, CAST(round(tempo_voo * 60) AS INTEGER) AS minutos,
-        pic_canac, pic_nome, sic_canac, sic_nome
+  const db = c.env.SHARE_DB
+  const [resultado, cadastro] = await Promise.all([
+    db.prepare(`
+      WITH referencia AS (SELECT date('now', '-3 hours') AS hoje)
+      SELECT pic_canac, pic_nome, sic_canac, sic_nome,
+        SUM(CASE WHEN date(data_registro) >= date(hoje, '-6 days') THEN CAST(round(tempo_voo * 60) AS INTEGER) ELSE 0 END) AS minutos_7d,
+        SUM(CASE WHEN date(data_registro) >= date(hoje, '-27 days') THEN CAST(round(tempo_voo * 60) AS INTEGER) ELSE 0 END) AS minutos_28d,
+        SUM(CASE WHEN date(data_registro) >= date(hoje, 'start of year') THEN CAST(round(tempo_voo * 60) AS INTEGER) ELSE 0 END) AS minutos_ano
       FROM lancamentos_diario_bordo, referencia
       WHERE tempo_voo > 0 AND date(data_registro) BETWEEN min(date(hoje, 'start of year'), date(hoje, '-27 days')) AND hoje
-    ), atribuicao AS (
-      SELECT id, data, minutos, upper(trim(pic_canac)) AS canac, trim(pic_nome) AS nome FROM diario
-      UNION ALL
-      SELECT id, data, minutos, upper(trim(sic_canac)), trim(sic_nome) FROM diario
-    ), etapas AS (
-      SELECT id, COALESCE(NULLIF(canac, ''), 'nome:' || upper(nome)) AS chave,
-        MAX(NULLIF(nome, '')) AS nome, data, minutos
-      FROM atribuicao WHERE coalesce(NULLIF(canac, ''), NULLIF(nome, '')) IS NOT NULL
-      GROUP BY id, chave, data, minutos
-    )
-    SELECT chave AS id, COALESCE(MAX(nome), chave) AS nome,
-      SUM(CASE WHEN data >= date(hoje, '-6 days') THEN minutos ELSE 0 END) AS minutos_7d,
-      SUM(CASE WHEN data >= date(hoje, '-27 days') THEN minutos ELSE 0 END) AS minutos_28d,
-      SUM(CASE WHEN data >= date(hoje, 'start of year') THEN minutos ELSE 0 END) AS minutos_ano
-    FROM etapas, referencia GROUP BY chave ORDER BY nome COLLATE NOCASE
-  `).all()
+      GROUP BY pic_canac, pic_nome, sic_canac, sic_nome
+    `).all<HorasPorComposicao>(),
+    db.prepare(`
+      SELECT id, canac, nome_completo AS nome FROM tripulacao
+      UNION ALL SELECT id, canac, nome_completo AS nome FROM tripulacao_freelancer
+    `).all<CadastroHorasTripulante>(),
+  ])
   c.header('Cache-Control', 'private, no-store')
-  return c.json({ tripulantes: resultado.results || [] })
+  return c.json({ tripulantes: consolidarHorasTripulantesAgenda(resultado.results, cadastro.results) })
 })
 
 diarioBordoRoutes.get('/api/interno/diario-bordo/inspecoes-100h', async c => {

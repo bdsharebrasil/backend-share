@@ -241,8 +241,9 @@ export function agruparJornadasVoo(registros: any[]) {
 
 jornadasRoutes.get('/api/interno/agendamento/historico-operacional', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const mesAtual = c.req.query('periodo') === 'mes-atual'
   const dias = Number(c.req.query('dias') || 30)
-  if (![30, 90, 365].includes(dias)) return c.json({ error: 'periodo_invalido' }, 400)
+  if (!mesAtual && ![30, 90, 365].includes(dias)) return c.json({ error: 'periodo_invalido' }, 400)
   const resultado = await c.env.SHARE_DB.prepare(`
     SELECT p.id, s.id AS operacao_id, s.numero_voo, a.matricula_registro, j.id AS jornada_id,
       j.data, p.origem, p.destino, v.id AS trecho_agendado_id,
@@ -257,9 +258,9 @@ jornadasRoutes.get('/api/interno/agendamento/historico-operacional', async c => 
     LEFT JOIN aeronave a ON a.id = j.aeronave_id
     WHERE j.jornada_principal_id IS NULL AND s.excluida_em IS NULL
       AND (p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
-      AND date(j.data) >= date('now', '-3 hours', '-' || (?1 - 1) || ' days')
+      AND date(j.data) BETWEEN date('now', '-3 hours', ?1) AND date('now', '-3 hours')
     ORDER BY date(j.data) DESC, p.horario_dep DESC, p.id
-  `).bind(dias).all()
+  `).bind(mesAtual ? 'start of month' : `-${dias - 1} days`).all()
   c.header('Cache-Control', 'private, no-store')
   return c.json({ etapas: resultado.results || [] })
 })
