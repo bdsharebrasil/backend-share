@@ -21,7 +21,7 @@ export function mapConta(row: Record<string, unknown>): Record<string, unknown> 
     colaboradorId: row.colaborador_id ?? null,
     colaboradorNome: row.colaborador_nome ?? null,
     holdingNome: row.holding_nome ?? null,
-    tipoCaixa: row.tipo_caixa ?? (row.movimentos_id ? 'HOLDING' : 'SHARE'),
+    tipoCaixa: row.lancamento_tipo_caixa ?? row.tipo_caixa ?? (row.movimentos_id ? 'HOLDING' : row.cotista_id ? 'CLIENTE' : 'SHARE'),
     holdingId: row.holding_id ?? null,
     movimentoHoldingId: row.movimentos_id ?? null,
     boletoUrl: row.lancamento_boleto_url ?? row.url_boleto ?? row.boleto_url ?? null,

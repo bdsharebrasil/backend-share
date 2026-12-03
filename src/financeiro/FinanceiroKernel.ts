@@ -2370,9 +2370,30 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
     : null
   if (!shareBank) throw new FinanceError('Selecione uma conta bancária ativa da Share', 'conta_bancaria_share_invalida')
 
-  const contas = await db.prepare('SELECT id FROM contas_areceber WHERE lancamentos_id = ? AND UPPER(COALESCE(status, \'\')) <> \'CANCELADO\'').bind(lancamentoId).all<Row>()
-  if ((contas.results ?? []).length !== 1) throw new FinanceError('A entrada precisa ter uma única conta a receber vinculada', 'conta_receber_vinculo_invalido', 409)
-  const contaId = String(contas.results![0].id)
+  const contas = await db.prepare('SELECT id, lancamentos_id, valor_centavos FROM contas_areceber WHERE lancamentos_id = ? AND UPPER(COALESCE(status, \'\')) <> \'CANCELADO\'').bind(lancamentoId).all<Row>()
+  const contasVinculadas = contas.results ?? []
+  let contaId: string
+  let corrigirVinculoLegado = false
+  if (contasVinculadas.length === 1) {
+    contaId = String(contasVinculadas[0].id)
+  } else if (contasVinculadas.length === 0
+    && upper(row.origem_tipo) === 'RELATORIO_DESPESA_VIAGEM'
+    && text(row.idempotency_key) === `RELATORIO_DESPESA_VIAGEM:${text(row.origem_id)}:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE`) {
+    const cotistaId = nullableText(row.cotista_aeronave_id)
+    const contaRelatorio = await db.prepare(`SELECT id, lancamentos_id, valor_centavos FROM contas_areceber
+      WHERE UPPER(COALESCE(origem_tipo, '')) = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?
+        AND idempotency_key = 'RELATORIO_DESPESA_VIAGEM:' || origem_id || ':CONTA_RECEBER'
+        AND (? IS NULL OR cotista_id = ?) AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
+      LIMIT 2`).bind(row.origem_id, cotistaId, cotistaId).all<Row>()
+    const candidatas = contaRelatorio.results ?? []
+    if (candidatas.length !== 1 || asPositiveCents(candidatas[0].valor_centavos) !== asPositiveCents(row.valor_centavos)) {
+      throw new FinanceError('A entrada precisa ter uma única conta a receber vinculada', 'conta_receber_vinculo_invalido', 409)
+    }
+    contaId = String(candidatas[0].id)
+    corrigirVinculoLegado = Boolean(schema.get('contas_areceber')?.has('lancamentos_id') && String(candidatas[0].lancamentos_id ?? '') !== lancamentoId)
+  } else {
+    throw new FinanceError('A entrada precisa ter uma única conta a receber vinculada', 'conta_receber_vinculo_invalido', 409)
+  }
   const comprovante = nullableText(body.comprovante_url ?? body.comprovante_pagamento_url ?? body.comprovantePagamentoUrl)
     ?? nullableText(row.comprovante_url)
   const forma = nullableText(body.forma_pagamento ?? body.formaPagamento)
@@ -2387,6 +2408,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
     status: 'RECEBIDO', data_recebimento: paymentDate, data_pagamento: paymentDate,
     banco_recebimento: bank, comprovante_recebimento_url: comprovante, atualizado_em: now,
   }
+  if (corrigirVinculoLegado) valoresConta.lancamentos_id = lancamentoId
   const camposConta = Object.fromEntries(Object.entries(valoresConta).filter(([campo]) => schema.get('contas_areceber')?.has(campo)))
   await db.batch([
     updateStatement(db, schema, 'lancamentos', detalhesLancamento, 'id = ?', [lancamentoId]),
@@ -4513,4 +4535,3 @@ function receiptReplayMatches(p: RealPayment, saved: Row[]): boolean {
   if (matches.some(r => r.tipo_pagador !== p.tipo_pagador || nullableText(r.pagador_cotista_id) !== nullableText(p.pagador_cotista_id) || nullableText(r.pagador_holding_id) !== nullableText(p.pagador_holding_id) || r.data_pagamento !== p.data_pagamento || nullableText(r.conta_bancaria_id) !== nullableText(p.conta_bancaria_id))) return false
   return !p.rateios?.length || (matches.length === p.rateios.length && p.rateios.every(a => matches.some(r => r.rateio_id === a.rateio_id && Number(r.valor_centavos) === Number(a.valor_centavos))))
 }
-

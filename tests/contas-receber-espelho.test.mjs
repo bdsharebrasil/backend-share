@@ -15,7 +15,8 @@ function fixture(holdingNoLancamento) {
       ${holdingNoLancamento ? ', holding_id TEXT, documento TEXT, tipo_documento TEXT' : ''});
     CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, data_vencimento TEXT,
       criado_em TEXT, valor_centavos INTEGER, status TEXT, origem_tipo TEXT, origem_id TEXT,
-      cotista_id TEXT, aeronave_id TEXT, movimentos_id TEXT, recibos_saida_id TEXT, nf_saida_id TEXT);
+      cotista_id TEXT, aeronave_id TEXT, movimentos_id TEXT, recibos_saida_id TEXT, nf_saida_id TEXT,
+      idempotency_key TEXT);
     CREATE TABLE relatorio_despesa_viagem (id TEXT, pdf_url TEXT, pdf_path TEXT);
     CREATE TABLE cotista_aeronave (id TEXT, cliente_id TEXT, socio_id TEXT, codigo_cliente TEXT);
     CREATE TABLE cliente (id TEXT, razao_social TEXT);
@@ -75,6 +76,31 @@ for (const holdingNoLancamento of [false, true]) {
     } finally { sql.close(); }
   });
 }
+
+test('recebível de relatório ligado a saída Cliente aparece pela entrada Share pareada', async () => {
+  const { sql, db } = fixture(false);
+  sql.exec(`
+    INSERT INTO lancamentos (id, data_emissao, fluxo, tipo_caixa, status, origem_tipo, origem_id, cotista_aeronave_id, idempotency_key)
+      VALUES ('cliente-saida', '2026-10-13', 'SAIDA', 'CLIENTE', 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE');
+    INSERT INTO lancamentos (id, data_emissao, fluxo, tipo_caixa, status, origem_tipo, origem_id, cotista_aeronave_id, idempotency_key)
+      VALUES ('share-entrada', '2026-10-13', 'ENTRADA', 'SHARE', 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE');
+    INSERT INTO relatorio_despesa_viagem (id) VALUES ('relatorio-1');
+    INSERT INTO contas_areceber (id, lancamentos_id, data_vencimento, valor_centavos, status, origem_tipo, origem_id, cotista_id, idempotency_key)
+      VALUES ('recebivel-relatorio', 'cliente-saida', '2026-10-19', 240566, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:CONTA_RECEBER');
+  `);
+  try {
+    const response = await contasRoutes.request('/contas-areceber', {}, { SHARE_DB: db });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const conta = body.find(item => item.id === 'recebivel-relatorio');
+    assert.ok(conta, 'recebível deveria aparecer na lista de entradas');
+    assert.equal(conta.lancamentoId, 'share-entrada');
+    assert.equal(conta.tipoCaixa, 'SHARE');
+    assert.equal(conta.fonteLancamento, true);
+    assert.equal(conta.conciliacaoErro, null);
+    assert.deepEqual(conta.rateios, []);
+  } finally { sql.close(); }
+});
 
 test('listagem de 150 recebíveis respeita limite de 100 parâmetros do D1', async () => {
   const { sql, db } = fixture(false);

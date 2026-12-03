@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { settleShareExpense } from '../src/financeiro/FinanceiroKernel.ts';
+import { settleShareExpense, settleShareRevenue } from '../src/financeiro/FinanceiroKernel.ts';
 import { documentosRelatorio, colunaAnexosLancamento } from '../src/financeiro/documentosRelatorio.ts';
 
 function fixture() {
@@ -9,10 +9,13 @@ function fixture() {
   sql.exec(`
     CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, valor_centavos INTEGER,
       reembolsavel INTEGER DEFAULT 1, reembolso_quitado INTEGER DEFAULT 0, pago_diretamente INTEGER DEFAULT 0,
-      data_pagamento TEXT, conta_bancaria_id TEXT, comprovante_url TEXT, forma_pagamento TEXT, atualizado_em TEXT);
+      data_pagamento TEXT, conta_bancaria_id TEXT, comprovante_url TEXT, forma_pagamento TEXT, atualizado_em TEXT,
+      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, cotista_aeronave_id TEXT);
     CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, status TEXT, valor_centavos INTEGER,
       data_pagamento TEXT, banco_pagamento TEXT, comprovante_pagamento_url TEXT, atualizado_em TEXT);
-    CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, status TEXT);
+    CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, valor_centavos INTEGER, status TEXT,
+      origem_tipo TEXT, origem_id TEXT, cotista_id TEXT, idempotency_key TEXT, data_recebimento TEXT, data_pagamento TEXT,
+      banco_recebimento TEXT, comprovante_recebimento_url TEXT, atualizado_em TEXT);
     CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, status TEXT);
     CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, banco TEXT, numero_conta TEXT, tipo_caixa TEXT, ativo INTEGER);
     CREATE TABLE envio_despesas (id TEXT, descricao TEXT, criado_por TEXT, solicitacao_compra_id TEXT, lancamento_id TEXT, tipo TEXT, status TEXT);
@@ -21,7 +24,7 @@ function fixture() {
     CREATE TABLE relatorio_despesa_viagem (id TEXT PRIMARY KEY, pdf_path TEXT);
     INSERT INTO contas_bancarias VALUES ('share', 'SICRED', '', 'SHARE', 1), ('hold', 'BRADESCO', '', 'HOLDING', 1);
     INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos) VALUES ('despesa', 'SHARE', 'SAIDA', 'EM_ABERTO', 50000);
-    INSERT INTO contas_areceber VALUES ('recebimento-cliente', 'EM_ABERTO');
+    INSERT INTO contas_areceber (id, status) VALUES ('recebimento-cliente', 'EM_ABERTO');
     INSERT INTO rateio_despesas VALUES ('rateio-cliente', 'EM_ABERTO');
     INSERT INTO relatorio_despesa_viagem VALUES ('rel-1', 'share/relatorio_despesa_viagem/antigo.pdf');
   `);
@@ -75,6 +78,29 @@ test('não escolhe arbitrariamente entre contas duplicadas ou canceladas', async
   await assert.rejects(settleShareExpense(db, 'despesa', body, null), { code: 'vinculo_ambiguo' });
   sql.exec("UPDATE contas_apagar SET status = 'CANCELADO'");
   await assert.rejects(settleShareExpense(db, 'despesa', body, null), { code: 'conta_cancelada' });
+});
+
+test('baixa de relatório corrige o vínculo legado da conta para a entrada Share pareada', async () => {
+  const { sql, db } = fixture();
+  sql.exec(`
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id)
+      VALUES ('cliente-saida', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE', 'cotista-1');
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id)
+      VALUES ('share-entrada', 'SHARE', 'ENTRADA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE', 'cotista-1');
+    INSERT INTO contas_areceber (id, lancamentos_id, valor_centavos, status, origem_tipo, origem_id, cotista_id, idempotency_key)
+      VALUES ('conta-relatorio', 'cliente-saida', 240566, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:CONTA_RECEBER');
+  `);
+  try {
+    await settleShareRevenue(db, 'share-entrada', body, 'gestor');
+    const recebimento = sql.prepare("SELECT * FROM lancamentos WHERE id = 'share-entrada'").get();
+    const conta = sql.prepare("SELECT * FROM contas_areceber WHERE id = 'conta-relatorio'").get();
+    assert.equal(recebimento.status, 'RECEBIDO');
+    assert.equal(recebimento.conta_bancaria_id, 'share');
+    assert.equal(conta.status, 'RECEBIDO');
+    assert.equal(conta.lancamentos_id, 'share-entrada');
+    assert.equal(conta.banco_recebimento, 'share');
+    assert.equal(sql.prepare('SELECT count(*) AS total FROM auditoria_financeira').get().total, 1);
+  } finally { sql.close(); }
 });
 
 test('relatórios legados por origem e chave R2 recebem URL autenticada; demais anexos são preservados', async () => {
