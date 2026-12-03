@@ -6,7 +6,7 @@ import { errorResponse } from "./errorResponse"
 import { listar, listarTodos } from "./repositories/d1"
 import { editarMovimentoHolding } from "./editarMovimentoHolding"
 import { parcelasDoRateio } from "./baixasRateio"
-import { loadSchema, chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from "./FinanceiroKernel"
+import { insertStatement, loadSchema, chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from "./FinanceiroKernel"
 
 type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
@@ -243,13 +243,15 @@ movimentosHoldingRoutes.post('/movimentos-holding/:id/baixa', async (c) => {
     if (!['SHARE', 'HOLDING'].includes(caixaOrigem)) return c.json({ error: 'caixa_origem_invalido' }, 400)
     if (caixaOrigem === 'SHARE' && marcouPagamentoDireto) return c.json({ error: 'pagamento_direto_so_disponivel_no_caixa_holding' }, 400)
     if (!isoDate(dataPagamento) || (!bancoId && !pagamentoDireto)) return c.json({ error: 'data_e_conta_bancaria_obrigatorias' }, 400)
+    const schema = await loadSchema(db)
     const registradoPor = pagamentoDireto ? await responsavelBaixaDireta(db, c.get('userId')) : null
     const chaveRevisao = chaveBaixaDiretaHolding(movimentoId)
-    const revisao = await readSettlementRevision(db, chaveRevisao)
+    const usaRevisao = Boolean(schema.get('financeiro_baixa_revisoes')?.has('chave'))
+    const revisao = usaRevisao ? await readSettlementRevision(db, chaveRevisao) : 0
     const movimento = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ? AND tipo_caixa = \'HOLD\'').bind(movimentoId).first<Row>()
     if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
     const receitaShare = await db.prepare("SELECT id FROM contas_areceber WHERE movimentos_id = ? AND UPPER(status) <> 'CANCELADO' LIMIT 1").bind(movimentoId).first<{ id: string }>()
-    if (receitaShare) return c.json({ error: 'Este pagamento está vinculado a uma receita da Share. Registre o recebimento vinculado para conciliar os dois caixas.', conta_receber_id: receitaShare.id }, 409)
+    if (receitaShare && caixaOrigem !== 'SHARE') return c.json({ error: 'Este pagamento está vinculado a uma receita da Share. Registre o recebimento vinculado para conciliar os dois caixas.', conta_receber_id: receitaShare.id }, 409)
     const entrada = movimentoEhEntrada(movimento.fluxo)
     if (pagamentoDireto && entrada) return c.json({ error: 'pagamento_direto_apenas_para_saida' }, 400)
     const statusFinal = entrada ? 'RECEBIDO' : 'PAGO'
@@ -265,17 +267,55 @@ movimentosHoldingRoutes.post('/movimentos-holding/:id/baixa', async (c) => {
     if (!pagamentoDireto && !contaValida) return c.json({ error: caixaOrigem === 'SHARE' ? 'conta_bancaria_share_invalida' : 'conta_bancaria_holding_invalida' }, 400)
     const envio = await db.prepare(`SELECT id, criado_por, descricao FROM envio_despesas
       WHERE movimentos_holding_id = ? OR movimentacao_id = ? LIMIT 1`).bind(movimentoId, movimentoId).first<Record<string, unknown>>()
+    const reembolsoShare = !entrada && caixaOrigem === 'SHARE'
+      ? { lancamentoId: crypto.randomUUID(), contaReceberId: crypto.randomUUID() }
+      : null
     const statements = [
-      settlementRevisionStatement(db, chaveRevisao, revisao),
+      ...(usaRevisao ? [settlementRevisionStatement(db, chaveRevisao, revisao)] : []),
       db.prepare('UPDATE movimentos_holding SET status = ?, data_pagamento = ?, conta_bancaria_id = ?, pago_diretamente = ?, forma_pagamento = ?, comprovante_url = COALESCE(?, comprovante_url), atualizado_em = CURRENT_TIMESTAMP WHERE id = ?')
         .bind(statusFinal, dataPagamento, pagamentoDireto ? null : bancoId, pagamentoDireto ? 1 : 0, body.forma_pagamento ?? null, body.comprovante_url ?? null, movimentoId),
       db.prepare('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?, registrado_por = COALESCE(?, registrado_por), atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> \'CANCELADO\'')
-        .bind(statusFinal, dataPagamento, pagamentoDireto ? 1 : 0, registradoPor, movimentoId),
+        .bind(entrada || caixaOrigem !== 'SHARE' ? statusFinal : 'PAGO', dataPagamento, pagamentoDireto ? 1 : 0, registradoPor, movimentoId),
       ...(!entrada ? [db.prepare("UPDATE contas_apagar SET status = 'PAGO', data_pagamento = ?, banco_pagamento = ?, comprovante_pagamento_url = COALESCE(?, comprovante_pagamento_url), atualizado_em = CURRENT_TIMESTAMP WHERE movimentos_id = ? AND UPPER(status) NOT IN ('PAGO', 'CANCELADO')")
         .bind(dataPagamento, pagamentoDireto ? null : bancoId, body.comprovante_url ?? null, movimentoId)] : []),
       ...(envio ? [
         db.prepare("UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO')").bind(envio.id),
         ...mensagemFinanceiraStatements(db, String(envio.criado_por ?? '') || null, c.get('userId') || null, entrada ? 'Recebimento Holding registrado' : 'Solicitação Holding concluída', `${entrada ? 'O recebimento' : 'O pagamento'} do movimento “${String(envio.descricao ?? 'Movimento Holding')}” foi registrado em ${dataPagamento}.`),
+      ] : []),
+      ...(reembolsoShare && schema ? [
+        insertStatement(db, schema, 'lancamentos', {
+          id: reembolsoShare.lancamentoId,
+          escopo_financeiro: 'FINANCEIRO',
+          aeronave_id: movimento.aeronave_id ?? null,
+          descricao: `Reembolso à Share — ${String(movimento.descricao ?? 'Despesa da holding')}`,
+          categoria_nome: 'REEMBOLSOS ENTRADAS',
+          grupo_categoria: 'REEMBOLSOS ENTRADAS',
+          fluxo: 'ENTRADA',
+          tipo_caixa: 'SHARE',
+          valor_centavos: Number(movimento.valor_centavos),
+          status: 'EM_ABERTO',
+          data_emissao: dataPagamento,
+          data_vencimento: dataPagamento,
+          origem_tipo: 'REEMBOLSO_HOLDING',
+          origem_id: movimentoId,
+          idempotency_key: `BAIXA-HOLDING-SHARE:${movimentoId}`,
+          criado_por: c.get('userId') || null,
+        }, ['id', 'descricao', 'fluxo', 'tipo_caixa', 'valor_centavos']),
+        insertStatement(db, schema, 'contas_areceber', {
+          id: reembolsoShare.contaReceberId,
+          data_vencimento: dataPagamento,
+          valor_centavos: Number(movimento.valor_centavos),
+          descricao: `Reembolso à Share — ${String(movimento.descricao ?? 'Despesa da holding')}`,
+          categoria_nome: 'REEMBOLSOS ENTRADAS',
+          aeronave_id: movimento.aeronave_id ?? null,
+          lancamentos_id: reembolsoShare.lancamentoId,
+          movimentos_id: movimentoId,
+          origem_tipo: 'REEMBOLSO_HOLDING',
+          origem_id: movimentoId,
+          idempotency_key: `BAIXA-HOLDING-SHARE:${movimentoId}`,
+          criado_por: c.get('userId') || null,
+          status: 'EM_ABERTO',
+        }, ['id', 'valor_centavos']),
       ] : []),
     ]
     await commitSettlement(db, statements)
