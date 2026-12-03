@@ -15,6 +15,7 @@ import {
   contextoBaixaCotista,
   contextoBaixaFechamento,
   pagamentosContextoBaixa,
+  reclassificarPagamentoDiretoShare,
   settleCotista,
   validateFinanceSchema,
 } from './financeiro/FinanceiroKernel'
@@ -217,7 +218,7 @@ financeiroRoutes.get('/lancamentos/opcoes', async (c) => {
     const opcional = async (sql: string) => (await db.prepare(sql).all().catch((error) => { console.warn('[financeiro/opcoes] consulta opcional indisponível', error); return { results: [] } })).results ?? []
     const [categorias, contas, cotistas, holdings] = await Promise.all([
       opcional('SELECT id, nome, grupo_categoria, tipo_despesa FROM categoria_movimentacao_share ORDER BY nome'),
-      opcional('SELECT id, banco, numero_conta, NULL AS tipo_conta, holding_id FROM contas_bancarias WHERE ativo = 1 ORDER BY banco'),
+      opcional('SELECT id, banco, numero_conta, NULL AS tipo_conta, holding_id, tipo_caixa FROM contas_bancarias WHERE ativo = 1 ORDER BY banco'),
       opcional("SELECT ca.id, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente) AS nome, ca.aeronave_id, ca.percentual_sociedade FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id ORDER BY nome"),
       opcional('SELECT id, nome, conta_bancaria FROM holdings ORDER BY nome'),
     ])
@@ -714,6 +715,16 @@ financeiroRoutes.post('/lancamentos/:id/baixa-conciliada', async (c) => {
     return c.json(await settleCotista(c.env.SHARE_DB, c.req.param('id'), await c.req.json<Record<string, unknown>>(), c.get('userId') || null))
   }
   catch (error) { return errorResponse(c, error) }
+})
+
+financeiroRoutes.post('/cotista/lancamentos/:id/baixa-share', async (c) => {
+  try {
+    const denied = await requireCaixaShareAccess(c)
+    if (denied) return denied
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Dados da baixa inválidos' }, 400)
+    return c.json(await reclassificarPagamentoDiretoShare(c.env.SHARE_DB, c.req.param('id'), body, c.get('userId')!))
+  } catch (error) { return errorResponse(c, error) }
 })
 
 // Pagamento da despesa Share, independente do recebimento do reembolso do cliente.

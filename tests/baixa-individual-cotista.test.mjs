@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import { financeiroRoutes } from '../src/financeiroRoutes.ts';
-import { contextoBaixaCotista, pagamentosContextoBaixa, settleCotista } from '../src/financeiro/FinanceiroKernel.ts';
+import { contextoBaixaCotista, pagamentosContextoBaixa, reclassificarPagamentoDiretoShare, settleCotista } from '../src/financeiro/FinanceiroKernel.ts';
 import { consolidarRateiosLancamentos } from '../src/financeiro/cotistaDashboard.ts';
 
 function banco(comLancamento = true) {
@@ -39,6 +39,149 @@ function banco(comLancamento = true) {
   return { sqlite, prepare, async batch(stmts) { sqlite.exec('BEGIN'); try { const result=[];for(const s of stmts)result.push(await s.run());sqlite.exec('COMMIT');return result; }catch(e){sqlite.exec('ROLLBACK');throw e;} } };
 }
 const baixa = (cotista, valor=500000, extra={}) => ({pagamentos:[{idempotency_key:`pagamento-${cotista}-${valor}`,tipo_pagador:'COTISTA',pagador_cotista_id:cotista,valor_centavos:valor,data_pagamento:cotista==='a'?'2026-11-01':'2026-11-08',forma_pagamento:'PIX',comprovante_url:`https://documentos.test/${cotista}.pdf`,rateios:[{rateio_id:`r${cotista}`,valor_centavos:valor}],...extra}]});
+
+function bancoReembolso(comLancamento = true) {
+  const db = banco(comLancamento);
+  db.sqlite.exec(`
+    ALTER TABLE cotista_aeronave ADD COLUMN cliente_id TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN socio_id TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN status TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN codigo_cliente TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN percentual_sociedade REAL DEFAULT 50;
+    CREATE TABLE cliente (id TEXT PRIMARY KEY, razao_social TEXT);
+    CREATE TABLE hold_socios (id TEXT PRIMARY KEY, holding_id TEXT, nome TEXT);
+    CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, ativo INTEGER, tipo_caixa TEXT, banco TEXT, numero_conta TEXT);
+    INSERT INTO contas_bancarias VALUES ('share', 1, 'SHARE', 'Sicredi', ''), ('holding', 1, 'HOLDING', 'Bradesco', '');
+    CREATE TABLE categoria_movimentacao_cliente (id TEXT PRIMARY KEY);
+    INSERT INTO categoria_movimentacao_cliente VALUES ('cat-cliente');
+    CREATE TABLE categoria_movimentacao_share (id TEXT PRIMARY KEY, nome TEXT, grupo_categoria TEXT, categoria_cliente_id TEXT);
+    INSERT INTO categoria_movimentacao_share VALUES ('cat-share', 'Manutenção', 'DESPESAS REEMBOLSÁVEIS', 'cat-cliente');
+    CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT REFERENCES lancamentos(id),
+      data_vencimento TEXT, valor_centavos INTEGER, data_pagamento TEXT, status TEXT, banco_pagamento TEXT, comprovante_pagamento_url TEXT);
+    ALTER TABLE contas_areceber ADD COLUMN valor_centavos INTEGER;
+    ALTER TABLE contas_areceber ADD COLUMN data_recebimento TEXT;
+    ALTER TABLE contas_areceber ADD COLUMN data_pagamento TEXT;
+    ALTER TABLE contas_areceber ADD COLUMN banco_recebimento TEXT;
+    ALTER TABLE contas_areceber ADD COLUMN comprovante_recebimento_url TEXT;
+    CREATE TABLE financeiro_vinculos (id TEXT PRIMARY KEY, origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT);
+    ALTER TABLE reembolsos ADD COLUMN id TEXT;
+    ALTER TABLE reembolsos ADD COLUMN lancamento_origem_id TEXT REFERENCES lancamentos(id);
+    ALTER TABLE reembolsos ADD COLUMN valor_centavos INTEGER;
+    ALTER TABLE reembolsos ADD COLUMN status TEXT;
+    ALTER TABLE reembolsos ADD COLUMN recebido_em TEXT;
+    ALTER TABLE reembolsos ADD COLUMN idempotency_key TEXT;
+    CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT);
+    ALTER TABLE lancamentos ADD COLUMN descricao TEXT;
+    ALTER TABLE lancamentos ADD COLUMN valor_centavos INTEGER;
+    ALTER TABLE lancamentos ADD COLUMN data_emissao TEXT;
+    ALTER TABLE lancamentos ADD COLUMN escopo_financeiro TEXT;
+    ALTER TABLE lancamentos ADD COLUMN conta_bancaria_id TEXT;
+    ALTER TABLE lancamentos ADD COLUMN forma_pagamento TEXT;
+    ALTER TABLE lancamentos ADD COLUMN comprovante_url TEXT;
+    ALTER TABLE lancamentos ADD COLUMN reembolso_quitado INTEGER;
+    ALTER TABLE lancamentos ADD COLUMN idempotency_key TEXT;
+    UPDATE lancamentos SET descricao = 'Despesa original', valor_centavos = 1000000, data_emissao = '2026-11-01';
+    ALTER TABLE rateio_despesas ADD COLUMN valor_total_centavos INTEGER DEFAULT 1000000;
+    ALTER TABLE rateio_despesas ADD COLUMN descricao_despesa TEXT DEFAULT 'Despesa original';
+    ALTER TABLE rateio_despesas ADD COLUMN data_emissao TEXT DEFAULT '2026-11-01';
+    ALTER TABLE rateio_despesas ADD COLUMN categoria_id TEXT DEFAULT 'cat-cliente';
+    ALTER TABLE rateio_despesas ADD COLUMN categoria_nome TEXT DEFAULT 'Manutenção';
+    ALTER TABLE rateio_despesas ADD COLUMN origem_tipo TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN origem_id TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN percentual_uso REAL DEFAULT 50;
+  `);
+  const colunas = {
+    lancamentos: ['cotista_aeronave_id', 'categoria_share_id', 'categoria_cliente_id', 'categoria_nome', 'grupo_categoria',
+      'periodicidade', 'fornecedores_favoritos_id', 'fornecedor_nome', 'subcategoria_1', 'subcategoria_2', 'subcategoria_3',
+      'subcategoria_4', 'data_vencimento', 'colaborador_id', 'criado_por', 'pago_por', 'tipo_rateio', 'observacoes',
+      'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_doc', 'numero_demonstrativo',
+      'url_nf', 'url_recibo', 'url_boleto', 'url_doc', 'url_demonstrativo', 'anexos_json'],
+    contas_apagar: ['descricao', 'aeronave_id', 'categoria_id', 'categoria_nome', 'fornecedor_id', 'origem_tipo', 'criado_por'],
+    contas_areceber: ['data_vencimento', 'descricao', 'categoria_nome', 'aeronave_id', 'cotista_id', 'origem_tipo',
+      'idempotency_key', 'criado_por', 'atualizado_em', 'origem_id'],
+    reembolsos: ['cotista_id', 'colaborador_id', 'criado_por', 'atualizado_em'],
+    auditoria_financeira: ['valor_anterior_centavos', 'valor_novo_centavos', 'usuario_id', 'motivo', 'idempotency_key'],
+  };
+  for (const [tabela, campos] of Object.entries(colunas)) {
+    for (const campo of campos) db.sqlite.exec(`ALTER TABLE ${tabela} ADD COLUMN ${campo} TEXT`);
+  }
+  return db;
+}
+
+const baixaFornecedor = {
+  idempotency_key: 'correcao-1', rateio_id: 'rb', valor_centavos: 500000, data_pagamento: '2026-11-08',
+  conta_bancaria_id: 'share', forma_pagamento: 'PIX', comprovante_url: '/fornecedor.pdf', status_reembolso: 'PENDENTE',
+};
+
+test('reclassifica só o cotista pendente e cria os três movimentos com o reembolso aberto', async () => {
+  const db = bancoReembolso();
+  await settleCotista(db, 'l', baixa('a'), 'usuario');
+  const original = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE id = 'ra'").get();
+  const r = await reclassificarPagamentoDiretoShare(db, 'l', baixaFornecedor, 'usuario');
+  assert.deepEqual(db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE id = 'ra'").get(), original);
+  const rateio = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE id = 'rb'").get();
+  assert.equal(rateio.status, 'AGUARDANDO_REEMBOLSO');
+  assert.equal(rateio.valor_pago_real_centavos, 0);
+  assert.equal(rateio.pago_diretamente, 0);
+  assert.equal(rateio.lancamento_id, r.lancamentoClienteId);
+  assert.equal(rateio.registrado_por, 'Nome da Analista');
+  const lancamentos = db.sqlite.prepare('SELECT * FROM lancamentos').all();
+  const estados = new Map(lancamentos.map(l => [l.id, [l.tipo_caixa, l.fluxo, l.status, l.valor_centavos]]));
+  assert.deepEqual(estados.get('l'), ['CLIENTE', 'SAIDA', 'PAGO', 500000]);
+  assert.deepEqual(estados.get(r.lancamentoId), ['SHARE', 'ENTRADA', 'EM_ABERTO', 500000]);
+  assert.deepEqual(estados.get(r.lancamentoClienteId), ['CLIENTE', 'SAIDA', 'EM_ABERTO', 500000]);
+  assert.deepEqual(estados.get(r.lancamento_fornecedor_id), ['SHARE', 'SAIDA', 'PAGO', 500000]);
+  assert.equal(db.sqlite.prepare('SELECT status FROM contas_areceber').get().status, 'EM_ABERTO');
+  assert.equal(db.sqlite.prepare('SELECT banco_pagamento FROM contas_apagar').get().banco_pagamento, 'share');
+  assert.equal((await reclassificarPagamentoDiretoShare(db, 'l', baixaFornecedor, 'usuario')).idempotent, true);
+  await assert.rejects(reclassificarPagamentoDiretoShare(db, 'l', { ...baixaFornecedor, observacoes: 'Alterada' }, 'usuario'),
+    { code: 'idempotencia_conflitante' });
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM reembolsos').get().n, 1);
+  await settleCotista(db, r.lancamentoClienteId, baixa('b', 500000, {
+    idempotency_key: 'recebimento-posterior', conta_bancaria_id: 'share',
+  }), 'usuario');
+  assert.equal(db.sqlite.prepare('SELECT status FROM reembolsos').get().status, 'REEMBOLSADO');
+  assert.equal(db.sqlite.prepare('SELECT reembolso_quitado FROM lancamentos WHERE id = ?').get(r.lancamento_fornecedor_id).reembolso_quitado, 1);
+  assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id = 'rb'").get().status, 'REEMBOLSADO');
+});
+
+test('preserva parcela direta anterior e registra recebimento e comprovante próprios para o reembolso', async () => {
+  const db = bancoReembolso(false);
+  await settleCotista(db, 'l', baixa('b', 100000), 'usuario');
+  const r = await reclassificarPagamentoDiretoShare(db, 'l', {
+    ...baixaFornecedor, valor_centavos: 400000, status_reembolso: 'PAGO',
+    data_recebimento: '2026-11-10', conta_recebimento_id: 'share', forma_recebimento: 'TRANSFERENCIA',
+    comprovante_recebimento_url: '/recebimento.pdf',
+  }, 'usuario');
+  const origem = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE id = 'rb'").get();
+  const reembolso = db.sqlite.prepare('SELECT * FROM rateio_despesas WHERE id = ?').get(r.rateio_ids[0]);
+  assert.equal(origem.valor_rateado_centavos, 100000);
+  assert.equal(origem.status, 'PAGO_DIRETAMENTE');
+  assert.equal(JSON.parse(origem.baixas_json)[0].pagador_cotista_id, 'b');
+  assert.equal(reembolso.status, 'REEMBOLSADO');
+  assert.equal(JSON.parse(reembolso.baixas_json)[0].comprovante_url, '/recebimento.pdf');
+  assert.equal(db.sqlite.prepare('SELECT status FROM contas_areceber').get().status, 'RECEBIDO');
+  assert.equal(db.sqlite.prepare('SELECT comprovante_pagamento_url FROM contas_apagar').get().comprovante_pagamento_url, '/fornecedor.pdf');
+  assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id = 'ra'").get().status, 'EM_ABERTO');
+});
+
+test('mantém a despesa original quando a reclassificação falha ou o usuário não acessa o caixa Share', async () => {
+  const db = bancoReembolso();
+  const app = new Hono();
+  app.use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); });
+  app.route('/api/financeiro', financeiroRoutes);
+  const resposta = await app.request('/api/financeiro/cotista/lancamentos/l/baixa-share', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(baixaFornecedor),
+  }, { SHARE_DB: db });
+  assert.equal(resposta.status, 403);
+  await assert.rejects(reclassificarPagamentoDiretoShare(db, 'l', { ...baixaFornecedor, conta_bancaria_id: 'holding' }, 'usuario'),
+    { code: 'conta_bancaria_share_invalida' });
+  db.sqlite.exec("CREATE TRIGGER falhar_reembolso BEFORE INSERT ON reembolsos BEGIN SELECT RAISE(ABORT, 'falha de gravação'); END;");
+  await assert.rejects(reclassificarPagamentoDiretoShare(db, 'l', baixaFornecedor, 'usuario'), /falha de gravação/);
+  assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id = 'rb'").get().status, 'EM_ABERTO');
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n, 1);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM contas_apagar').get().n, 0);
+});
 
 test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pai em aberto', async () => {
   const db=banco();
