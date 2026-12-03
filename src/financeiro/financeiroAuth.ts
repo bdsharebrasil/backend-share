@@ -211,3 +211,12 @@ export async function autorizarRequisicaoFinanceira(
     ? { autorizado: true, userId }
     : { autorizado: false, status: 403 }
 }
+
+
+/** Papéis autorizados a corrigir lançamentos depois de uma baixa confirmada. */
+export async function usuarioPodeEditarLancamentoPago(db: FinanceiroAuthDb, userId: string): Promise<boolean> {
+  return usuarioTemPapel(db, userId, [
+    'admin', 'administrador', 'gestor_master', 'gestormaster',
+    'financeiro_master', 'financeiromaster',
+  ])
+}

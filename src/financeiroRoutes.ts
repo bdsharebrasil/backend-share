@@ -40,7 +40,7 @@ import { STATUS_LANCAMENTO } from './financeiro/statuses'
 import { requireCaixaShareAccess } from './financeiro/access'
 import { portalClienteRoutes } from './financeiro/portalClienteRoutes'
 import { portalBaixasRoutes } from './financeiro/portalBaixasRoutes'
-import { usuarioPodeDarBaixaDireta } from './financeiro/financeiroAuth'
+import { usuarioPodeDarBaixaDireta, usuarioPodeEditarLancamentoPago } from './financeiro/financeiroAuth'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -559,6 +559,17 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
+    // Fechamento financeiro: edição comum somente antes da baixa. Correções
+    // históricas ficam restritas aos papéis master/admin no dashboard gestor.
+    if (origem === 'lancamentos') {
+      const registro = await db.prepare('SELECT status FROM lancamentos WHERE id = ?').bind(id).first<{ status?: string | null }>()
+      const status = String(registro?.status ?? '').trim().toUpperCase()
+      const baixado = ['PAGO', 'RECEBIDO', 'PAGA', 'RECEBIDA'].includes(status)
+      const userId = c.get('userId') || ''
+      if (baixado && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) {
+        return c.json({ error: 'lancamento_baixado_edicao_restrita_gestor' }, 403)
+      }
+    }
     if (origem === 'movimentos_holding') {
       try { return c.json(await editarMovimentoHolding(db, id, body)) }
       catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Não foi possível editar o movimento da holding.' }, 400) }
