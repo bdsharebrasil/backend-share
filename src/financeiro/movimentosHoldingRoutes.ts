@@ -1,10 +1,12 @@
+import { enriquecerMovimentosHolding } from "./documentosHolding"
+import { selecionarColunaOpcional } from "./schemaSql"
 import { Hono } from "hono"
 import { mensagemFinanceiraStatements } from "./financeiroNotifications"
 import { errorResponse } from "./errorResponse"
 import { listar, listarTodos } from "./repositories/d1"
 import { editarMovimentoHolding } from "./editarMovimentoHolding"
 import { parcelasDoRateio } from "./baixasRateio"
-import { chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from "./FinanceiroKernel"
+import { loadSchema, chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from "./FinanceiroKernel"
 
 type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
@@ -49,6 +51,8 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const historico = c.req.query('historico') === 'true'
+    const schema = await loadSchema(db)
+    const origensDocumento = ['origem_tipo', 'origem_id', 'abastecimentos_id', 'recibo_id', 'envio_despesa_id'].map(c => selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', [c], c)).join(', ')
     const colunasRateio = historico ? await listar(db, "SELECT name FROM pragma_table_info('rateio_hold')") : []
     const temParcelas = colunasRateio.some(coluna => coluna.name === 'baixas_json')
     const parcelas = temParcelas ? `WITH pagamentos AS (
@@ -63,7 +67,7 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
         AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
       GROUP BY cr.movimentos_id
     )` : ''
-    const sql = `${parcelas} SELECT mh.id, mh.holding_id, h.nome AS holding_nome,
+    const sql = `${parcelas} SELECT ${origensDocumento}, mh.id, mh.holding_id, h.nome AS holding_nome,
         mh.socio_id, hs.nome AS socio_nome, mh.aeronave_id, a.matricula_registro AS aeronave,
         mh.data_emissao, mh.data_vencimento, mh.data_pagamento, mh.descricao, mh.categoria_nome,
         mh.valor_centavos, mh.fluxo, mh.status, COALESCE(NULLIF(TRIM(mh.fornecedor_nome), ''), NULLIF(TRIM(ff.apelido), ''), ff.nome_completo) AS fornecedor_nome, mh.fornecedor_id, mh.periodicidade,
@@ -84,7 +88,7 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
       WHERE mh.tipo_caixa = 'HOLD'
       ORDER BY date(mh.data_emissao) DESC, mh.criado_em DESC, mh.id DESC`
     const movimentos = historico ? await listarTodos(db, sql) : await listar(db, `${sql} LIMIT 1000`)
-    return c.json({ movimentos })
+    return c.json({ movimentos: await enriquecerMovimentosHolding(db, movimentos) })
   } catch (error) { return errorResponse(c, error) }
 })
 
