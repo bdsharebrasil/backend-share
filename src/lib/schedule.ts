@@ -21,3 +21,11 @@ export function calcularDiasPeriodoAgendamento(inicio: string, fim: string): num
   if (new Date(inicioMs).toISOString().slice(0, 10) !== inicio || new Date(fimMs).toISOString().slice(0, 10) !== fim) return null
   return Math.floor((fimMs - inicioMs) / 86_400_000) + 1
 }
+
+/** Preserva o horário e o deslocamento de dia UTC ao remarcar a data civil. */
+export function remarcarHorarioAgendamento(dataOriginal: string, novaData: string, valor: unknown): string | null {
+  const anterior = normalizarHorarioAgendamento(dataOriginal, valor)
+  if (!anterior || !calcularDiasPeriodoAgendamento(dataOriginal, dataOriginal) || !calcularDiasPeriodoAgendamento(novaData, novaData)) return null
+  const diferenca = Date.parse(`${novaData}T00:00:00Z`) - Date.parse(`${dataOriginal}T00:00:00Z`)
+  return new Date(Date.parse(anterior) + diferenca).toISOString()
+}

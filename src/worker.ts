@@ -44,7 +44,8 @@ import { semSegredos } from './relatorioDespesaViagemResposta'
 import { validateWorkerSchema } from './lib/schema'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from './lib/flightStatus'
 import { escapeHtml } from './lib/format'
-import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento } from './lib/schedule'
+import { buscarConflitoReserva, CONFLITO_RESERVA_SQL, parametrosReserva } from './lib/conflitosAgendamento'
+import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento, remarcarHorarioAgendamento } from './lib/schedule'
 import { AGENDAMENTO_SOBREPOE_PERIODO_SQL } from './lib/agendamentoPeriodoSql'
 import { checkRateLimit, clientIp } from './lib/cache'
 import { normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
@@ -1662,20 +1663,26 @@ app.get('/api/interno/agendamento', async c => {
   const db = c.env.SHARE_DB
   const statusOperacionalSql = statusAgendamentoComJornadaSql(await jornadaOperacionalDisponivel(db))
   const [agendamentos, aeronave, tripulacao, freelancers, disponibilidades] = await Promise.all([
-    db.prepare(`SELECT s.id, s.solicitacao_origem_id, s.cliente_id, s.socio_id, s.cliente_emprestimo_id, s.socio_emprestimo_id, s.aeronave_id, s.origem, s.destino, s.data_agendada, date(s.data_agendada, '+' || (COALESCE(s.dias_duracao, 1) - 1) || ' days') AS data_fim, s.horario_previsto_agendamento, s.dias_duracao, s.numero_passageiros, s.passageiros_json, s.voo_emprestado, ${statusOperacionalSql} AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
+    db.prepare(`SELECT s.id, s.solicitacao_origem_id, s.cliente_id, s.socio_id, s.cliente_emprestimo_id, s.socio_emprestimo_id, s.aeronave_id, s.origem, s.destino, s.data_agendada, date(s.data_agendada, '+' || (COALESCE(s.dias_duracao, 1) - 1) || ' days') AS data_fim, s.horario_previsto_agendamento, s.dias_duracao, s.numero_passageiros, s.passageiros_json, s.voo_emprestado, CASE WHEN perna_vinculada.id IS NOT NULL
+          AND lower(trim(s.status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')
+          THEN CASE WHEN perna_vinculada.horario_corte IS NOT NULL THEN 'concluida'
+            WHEN perna_vinculada.horario_pouso IS NOT NULL THEN 'em_solo'
+            WHEN perna_vinculada.horario_dep IS NOT NULL THEN 'decolado'
+            WHEN perna_vinculada.horario_ac IS NOT NULL THEN 'acionado'
+            ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status = 'encerrada') AS jornadas_encerradas,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status <> 'encerrada') AS jornadas_abertas,
         COALESCE(perna_vinculada.horario_corte, perna_agendada.horario_corte,
           (SELECT CASE WHEN COUNT(*) > 0 AND SUM(CASE WHEN j.status <> 'encerrada' THEN 1 ELSE 0 END) = 0 THEN MAX(j.horario_corte) END FROM jornadas_voo j WHERE j.solicitacao_id = s.id)
         ) AS horario_corte,
-        perna_agendada.id AS perna_atual_id, perna_agendada.numero AS perna_atual_numero,
-        perna_agendada.origem AS perna_atual_origem, perna_agendada.destino AS perna_atual_destino,
-        perna_agendada.horario_ac AS perna_atual_horario_ac, perna_agendada.horario_dep AS perna_atual_horario_dep,
+        COALESCE(perna_vinculada.id, perna_agendada.id) AS perna_atual_id, COALESCE(perna_vinculada.numero, perna_agendada.numero) AS perna_atual_numero,
+        COALESCE(perna_vinculada.origem, perna_agendada.origem) AS perna_atual_origem, COALESCE(perna_vinculada.destino, perna_agendada.destino) AS perna_atual_destino,
+        COALESCE(perna_vinculada.horario_ac, perna_agendada.horario_ac) AS perna_atual_horario_ac, COALESCE(perna_vinculada.horario_dep, perna_agendada.horario_dep) AS perna_atual_horario_dep,
         COALESCE(perna_vinculada.horario_pouso, perna_agendada.horario_pouso,
           (SELECT j.horario_pouso FROM jornadas_voo j WHERE j.id = COALESCE(perna_vinculada.jornada_id, perna_agendada.jornada_id) LIMIT 1),
           (SELECT j.horario_pouso FROM jornadas_voo j WHERE j.solicitacao_id = s.id ORDER BY j.numero_jornada DESC, j.criado_em DESC, j.id DESC LIMIT 1)
-        ) AS perna_atual_horario_pouso, perna_agendada.horario_corte AS perna_atual_horario_corte,
-        perna_agendada.status AS perna_atual_status,
+        ) AS perna_atual_horario_pouso, COALESCE(perna_vinculada.horario_corte, perna_agendada.horario_corte) AS perna_atual_horario_corte,
+        COALESCE(perna_vinculada.status, perna_agendada.status) AS perna_atual_status,
         c.razao_social AS cliente_razao_social, so.nome AS socio_nome, ce.razao_social AS cliente_emprestimo_nome, se.nome AS socio_emprestimo_nome, COALESCE(ce.codigo_cliente, (SELECT cae.codigo_cliente FROM cotista_aeronave cae WHERE (cae.cliente_id = s.cliente_emprestimo_id OR cae.socio_id = s.socio_emprestimo_id) AND cae.aeronave_id = s.aeronave_id ORDER BY cae.codigo_cliente LIMIT 1), (SELECT ca.codigo_cliente FROM cotista_aeronave ca WHERE (ca.cliente_id = s.cliente_id OR ca.socio_id = s.socio_id) AND ca.aeronave_id = s.aeronave_id ORDER BY ca.codigo_cliente LIMIT 1), c.codigo_cliente) AS codigo_cliente, a.matricula_registro, a.modelo, a.status AS status_aeronave,
         (SELECT cp.status FROM checklists_pre_voo cp WHERE cp.solicitacao_id = s.id ORDER BY cp.criado_em DESC LIMIT 1) AS checklist_status,
         (SELECT cp.respostas FROM checklists_pre_voo cp WHERE cp.solicitacao_id = s.id ORDER BY cp.criado_em DESC LIMIT 1) AS checklist_respostas
@@ -1701,7 +1708,7 @@ app.get('/api/interno/agendamento', async c => {
         LIMIT 1
       )
       WHERE s.excluida_em IS NULL AND ${AGENDAMENTO_SOBREPOE_PERIODO_SQL}
-      ORDER BY date(s.data_agendada), s.horario_previsto_agendamento, s.criado_em`).bind(inicio, fim).all().catch(error => { log.error('[agendamento] lançamentos indisponíveis', error); return { results: [] } }),
+      ORDER BY date(s.data_agendada), s.horario_previsto_agendamento, s.criado_em`).bind(inicio, fim).all(),
     db.prepare(`SELECT a.*, p.categoria AS performance_categoria, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.teto_servico_ft AS performance_teto_servico_ft, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm
       FROM aeronave a
       LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id, (SELECT p2.id FROM performance_aeronave p2 WHERE lower(p2.modelo) = lower(a.modelo) ORDER BY p2.atualizado_em DESC LIMIT 1))
@@ -1834,7 +1841,7 @@ app.patch('/api/interno/agendamento/:id', async c => {
   if (!id) return c.json({ error: 'agendamento_id_obrigatorio' }, 400)
   const db = c.env.SHARE_DB
   const atual = await db.prepare('SELECT * FROM solicitacoes_reserva_voo WHERE id = ?1').bind(id).first<any>()
-  if (!atual) return c.notFound()
+  if (!atual || atual.excluida_em) return c.notFound()
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const keys = Object.keys(body || {})
   if (!keys.length) return c.json({ success: true, id })
@@ -1847,13 +1854,14 @@ app.patch('/api/interno/agendamento/:id', async c => {
   const destino = has('destino') ? String(body.destino || '').trim().toUpperCase() : String(atual.destino || '').trim().toUpperCase()
   const dataAgendada = has('data_agendada') ? String(body.data_agendada || '').trim() : String(atual.data_agendada || '').slice(0, 10)
   const dataFoiAlterada = has('data_agendada') || has('data_fim')
-  const dataFimAtual = new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (Math.max(1, Number(atual.dias_duracao) || 1) - 1) * 86_400_000).toISOString().slice(0, 10)
+  if ((dataFoiAlterada || has('horario_previsto_agendamento')) && !calcularDiasPeriodoAgendamento(dataAgendada, dataAgendada)) return c.json({ error: 'periodo_invalido' }, 400)
+  const dataFimAtual = calcularDiasPeriodoAgendamento(dataAgendada, dataAgendada) ? new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (Math.max(1, Number(atual.dias_duracao) || 1) - 1) * 86_400_000).toISOString().slice(0, 10) : ''
   const dataFim = has('data_fim') ? String(body.data_fim || '').trim() : dataFimAtual
   if ((has('origem') || has('destino') || dataFoiAlterada) && (!origem || !destino || !/^\d{4}-\d{2}-\d{2}$/.test(dataAgendada) || !/^\d{4}-\d{2}-\d{2}$/.test(dataFim) || dataFim < dataAgendada)) {
     return c.json({ error: 'rota_e_periodo_invalidos' }, 400)
   }
+  const aeronaveId = has('aeronave_id') ? String(body.aeronave_id || '').trim() : atual.aeronave_id
   if (has('aeronave_id')) {
-    const aeronaveId = String(body.aeronave_id || '').trim()
     const aeronave = aeronaveId ? await db.prepare('SELECT id FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ id: string }>() : null
     if (!aeronave) return c.json({ error: 'aeronave_nao_disponivel' }, 409)
     set('aeronave_id', aeronaveId)
@@ -1866,10 +1874,15 @@ app.patch('/api/interno/agendamento/:id', async c => {
     if (!diasDuracao) return c.json({ error: 'periodo_invalido' }, 400)
     set('dias_duracao', diasDuracao)
   }
+  let horarioPrevisto = atual.horario_previsto_agendamento
   if (has('horario_previsto_agendamento')) {
     const horarioEnviado = body.horario_previsto_agendamento
-    const horarioPrevisto = horarioEnviado ? normalizarHorarioAgendamento(dataAgendada, horarioEnviado) : null
+    horarioPrevisto = horarioEnviado ? normalizarHorarioAgendamento(dataAgendada, horarioEnviado) : null
     if (horarioEnviado && !horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
+    set('horario_previsto_agendamento', horarioPrevisto)
+  } else if (has('data_agendada') && horarioPrevisto) {
+    horarioPrevisto = remarcarHorarioAgendamento(String(atual.data_agendada).slice(0, 10), dataAgendada, horarioPrevisto)
+    if (!horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
     set('horario_previsto_agendamento', horarioPrevisto)
   }
   if (has('numero_passageiros')) {
@@ -1887,9 +1900,30 @@ app.patch('/api/interno/agendamento/:id', async c => {
   }
   const pilotoId = has('piloto_id') ? String(body.piloto_id || '').trim() || null : atual.piloto_id
   const copilotoId = has('copiloto_id') ? String(body.copiloto_id || '').trim() || null : atual.copiloto_id
-  for (const [key, assigned] of [['piloto_id', pilotoId], ['copiloto_id', copilotoId]] as const) {
-    if (has(key) && assigned && !(await buscarTripulante(c, assigned))) {
-      return c.json({ error: 'tripulante_nao_encontrado', tripulante_id: assigned }, 400)
+  const statusAtual = String(atual.status || '').trim().toLowerCase()
+  if (['encerrada', 'concluida', 'cancelada', 'reprovada', 'excluida'].includes(statusAtual)) {
+    return c.json({ error: 'agendamento_fora_da_operacao', detail: 'Este agendamento está disponível apenas para consulta.' }, 409)
+  }
+  const mudancaAeronave = aeronaveId !== atual.aeronave_id
+  const mudancaEquipe = pilotoId !== atual.piloto_id || copilotoId !== atual.copiloto_id
+  const alterouEscala = mudancaAeronave || mudancaEquipe || dataFoiAlterada || has('horario_previsto_agendamento')
+  if (alterouEscala && statusAtual !== 'pendente' && statusAtual !== 'aprovada') {
+    return c.json({ error: 'escala_em_operacao', detail: 'Para corrigir horários de um voo iniciado, edite a perna na jornada.' }, 409)
+  }
+  if (mudancaAeronave && statusAtual === 'aprovada') {
+    const vinculo = await db.prepare(`SELECT 1 FROM cotista_aeronave
+      WHERE aeronave_id = ?1 AND (cliente_id = ?2 OR socio_id = ?3) LIMIT 1`)
+      .bind(aeronaveId, atual.cliente_emprestimo_id ?? atual.cliente_id ?? null, atual.socio_emprestimo_id ?? atual.socio_id ?? null).first()
+    if (!vinculo) return c.json({ error: 'aeronave_sem_vinculo_cotista' }, 409)
+    const vinculados = await db.prepare('SELECT 1 FROM solicitacoes_reserva_voo WHERE solicitacao_origem_id = ? AND excluida_em IS NULL LIMIT 1').bind(id).first()
+    if (atual.solicitacao_origem_id || vinculados) return c.json({ error: 'operacao_com_agendamentos_vinculados', detail: 'A aeronave pertence à operação toda. Confira os agendamentos vinculados antes da troca.' }, 409)
+  }
+  if (mudancaEquipe || mudancaAeronave) {
+    if (pilotoId && pilotoId === copilotoId) return c.json({ error: 'tripulantes_iguais' }, 400)
+    if (statusAtual === 'aprovada' && !pilotoId) return c.json({ error: 'piloto_obrigatorio' }, 400)
+    for (const assigned of [pilotoId, copilotoId].filter(Boolean)) {
+      const erro = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
+      if (erro) return c.json({ error: erro, tripulante_id: assigned }, 409)
     }
   }
   if (has('piloto_id')) set('piloto_id', pilotoId)
@@ -1897,7 +1931,21 @@ app.patch('/api/interno/agendamento/:id', async c => {
   if (has('observacoes')) set('observacoes', String(body.observacoes || '').trim() || null)
   if (!updates.length) return c.json({ success: true, id })
   updates.push('atualizado_em = CURRENT_TIMESTAMP')
-  await db.prepare(`UPDATE solicitacoes_reserva_voo SET ${updates.join(', ')} WHERE id = ?`).bind(...values, id).run()
+  const reserva = {
+    operacaoId: atual.solicitacao_origem_id || id, aeronaveId, pilotoId, copilotoId,
+    data: dataAgendada, dias: calcularDiasPeriodoAgendamento(dataAgendada, dataFim) || Number(atual.dias_duracao) || 1,
+    horario: horarioPrevisto,
+  }
+  const validarConflito = alterouEscala && statusAtual === 'aprovada'
+  const gravacao = await db.prepare(`UPDATE solicitacoes_reserva_voo SET ${updates.join(', ')}
+    WHERE id = ? AND excluida_em IS NULL AND status IS ? AND atualizado_em IS ?
+    ${validarConflito ? `AND NOT EXISTS (${CONFLITO_RESERVA_SQL})` : ''}`)
+    .bind(...values, id, atual.status, atual.atualizado_em ?? null, ...(validarConflito ? parametrosReserva(reserva) : [])).run()
+  if (!gravacao.meta.changes) {
+    const conflito = validarConflito ? await buscarConflitoReserva(db, reserva) : null
+    if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
+    return c.json({ error: 'agendamento_alterado', detail: 'O agendamento foi alterado. Atualize a página e tente novamente.' }, 409)
+  }
   return c.json({ success: true, id })
 })
 app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
@@ -1938,6 +1986,7 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   const body = await c.req.json<CorpoConfirmacao>().catch(() => ({} as CorpoConfirmacao))
   const aeronaveId = body.aeronave_id?.trim() || reservation.aeronave_id
   const dataAgendada = body.data_agendada?.trim() || reservation.data_agendada.slice(0, 10)
+  if (!calcularDiasPeriodoAgendamento(dataAgendada, dataAgendada)) return c.json({ error: 'periodo_invalido' }, 400)
   const dataFimAtual = new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (Math.max(1, Number(reservation.dias_duracao) || 1) - 1) * 86_400_000).toISOString().slice(0, 10)
   const dataFim = body.data_fim?.trim() || dataFimAtual
   const diasDuracao = calcularDiasPeriodoAgendamento(dataAgendada, dataFim)
@@ -1945,7 +1994,10 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   const numeroPassageiros = body.numero_passageiros === undefined ? Number(reservation.numero_passageiros || 1) : Number(body.numero_passageiros)
   if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1) return c.json({ error: 'numero_passageiros_invalido' }, 400)
   const horarioEnviado = body.horario_previsto_agendamento !== undefined ? body.horario_previsto_agendamento : reservation.horario_previsto_agendamento
-  const horarioPrevisto = horarioEnviado ? normalizarHorarioAgendamento(dataAgendada, horarioEnviado) : null
+  const horarioPrevisto = !horarioEnviado ? null :
+    body.horario_previsto_agendamento === undefined
+      ? remarcarHorarioAgendamento(reservation.data_agendada.slice(0, 10), dataAgendada, horarioEnviado)
+      : normalizarHorarioAgendamento(dataAgendada, horarioEnviado)
   if (horarioEnviado && !horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
   const aeronave = await c.env.SHARE_DB.prepare('SELECT id, matricula_registro FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ id: string; matricula_registro: string | null }>()
   if (!aeronave) return c.json({ error: 'aeronave_nao_disponivel' }, 409)
@@ -2005,12 +2057,20 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
     }, 409)
   }
 
+  const reservaEscala = { operacaoId: id, aeronaveId, pilotoId: piloto.id, copilotoId: copiloto?.id || null,
+    data: dataAgendada, dias: diasDuracao, horario: horarioPrevisto }
+  const conflito = await buscarConflitoReserva(c.env.SHARE_DB, reservaEscala)
+  if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
+
   const numeroVoo = vooEmprestado
     ? await portalLoanFlightSequence(c, cotista.codigo_cliente, aeronave.matricula_registro)
     : await portalFlightSequence(c, cotista.codigo_cliente)
   const aprovadoPor = extractSupabaseUserId(c)
-  const result = await c.env.SHARE_DB.prepare("UPDATE solicitacoes_reserva_voo SET status = 'aprovada', numero_voo = ?, piloto_id = ?, copiloto_id = ?, aeronave_id = ?, cliente_emprestimo_id = ?, socio_emprestimo_id = ?, voo_emprestado = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, aprovado_por = ?, aprovado_em = CURRENT_TIMESTAMP, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pendente'")
-    .bind(numeroVoo, piloto.id, copiloto?.id || null, aeronaveId, clienteEmprestimoId, socioEmprestimoId, vooEmprestado ? 'sim' : 'nao', dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, aprovadoPor, id).run()
+  const result = await c.env.SHARE_DB.prepare(`UPDATE solicitacoes_reserva_voo SET status = 'aprovada', numero_voo = ?, piloto_id = ?, copiloto_id = ?, aeronave_id = ?, cliente_emprestimo_id = ?, socio_emprestimo_id = ?, voo_emprestado = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, aprovado_por = ?, aprovado_em = CURRENT_TIMESTAMP, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pendente' AND excluida_em IS NULL AND NOT EXISTS (${CONFLITO_RESERVA_SQL})`)
+    .bind(numeroVoo, piloto.id, copiloto?.id || null, aeronaveId, clienteEmprestimoId, socioEmprestimoId, vooEmprestado ? 'sim' : 'nao', dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, aprovadoPor, id, ...parametrosReserva(reservaEscala)).run()
+  if (!result.meta.changes && await buscarConflitoReserva(c.env.SHARE_DB, reservaEscala)) {
+    return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.' }, 409)
+  }
   if (!result.meta.changes) return c.json({ error: 'solicitacao_nao_pendente' }, 409)
   return c.json({ success: true, status: 'aprovada', solicitacao_id: id, numero_voo: numeroVoo, aeronave_id: aeronaveId, data_agendada: dataAgendada, horario_previsto_agendamento: horarioPrevisto, dias_duracao: diasDuracao, numero_passageiros: numeroPassageiros, voo_emprestado: vooEmprestado ? 'sim' : 'nao', piloto, copiloto, notification_sent: false })
 })

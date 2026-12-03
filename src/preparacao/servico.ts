@@ -43,7 +43,7 @@ export async function gravar(db:any, id:string, body:any, usuario:{id:string;nom
   // Compatibilidade com a lista de voos e o início de jornada existentes. Não cria gastos.
   const respostas:any={};
   for(const [key,r] of Object.entries(dados.itens)) {
-    respostas[key]={status:['CONCLUIDO','NAO_APLICAVEL'].includes(r.estado)?'feito':r.estado==='EM_ANDAMENTO'?'alerta':'nao_feito',observacao:r.observacao};
+    respostas[key]={status:['CONCLUIDO','NAO_APLICAVEL'].includes(r.estado)?'feito':r.estado==='EM_ANDAMENTO'?'alerta':'nao_feito',observacao:r.observacao, ...('valor_acordado_tipo' in r ? { valor_acordado_tipo: r.valor_acordado_tipo } : {})};
   }
   respostas._preparacao={pendencias:sum.pendencias,versao,finalizado:Boolean(finalizado)};
   const status=finalizado?'concluido':'rascunho', respostaJson=JSON.stringify(respostas);
