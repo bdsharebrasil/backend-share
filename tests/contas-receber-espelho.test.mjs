@@ -26,7 +26,8 @@ function fixture(holdingNoLancamento) {
     CREATE TABLE holdings (id TEXT, nome TEXT);
     CREATE TABLE fornecedores_favoritos (id TEXT, nome_completo TEXT);
     CREATE TABLE reembolsos (id TEXT, conta_receber_id TEXT, lancamento_cliente_id TEXT);
-    CREATE TABLE rateio_despesas (id TEXT, cotista_id TEXT, status TEXT, lancamento_id TEXT);
+    CREATE TABLE rateio_despesas (id TEXT, cotista_id TEXT, status TEXT, lancamento_id TEXT,
+      valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, pago_por TEXT, pago_diretamente INTEGER);
     CREATE TABLE financeiro_vinculos (origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT);
     INSERT INTO holdings VALUES ('holding-1', 'Holding Exemplo');
     INSERT INTO hold_socios VALUES ('socio-1', 'Sócio Exemplo', 'holding-1');
@@ -77,16 +78,20 @@ for (const holdingNoLancamento of [false, true]) {
   });
 }
 
-test('recebível de relatório ligado a saída Cliente aparece pela entrada Share pareada', async () => {
+test('recebível de relatório ligado à entrada Share ignora rateio de custo pago diretamente pelo cliente', async () => {
   const { sql, db } = fixture(false);
   sql.exec(`
+    INSERT INTO lancamentos (id, data_emissao, fluxo, tipo_caixa, status, origem_tipo, origem_id, cotista_aeronave_id, idempotency_key)
+      VALUES ('custo-cliente', '2026-10-13', 'SAIDA', 'CLIENTE', 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:CUSTO_INTEGRAL');
     INSERT INTO lancamentos (id, data_emissao, fluxo, tipo_caixa, status, origem_tipo, origem_id, cotista_aeronave_id, idempotency_key)
       VALUES ('cliente-saida', '2026-10-13', 'SAIDA', 'CLIENTE', 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE');
     INSERT INTO lancamentos (id, data_emissao, fluxo, tipo_caixa, status, origem_tipo, origem_id, cotista_aeronave_id, idempotency_key)
       VALUES ('share-entrada', '2026-10-13', 'ENTRADA', 'SHARE', 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE');
+    INSERT INTO rateio_despesas (id, cotista_id, status, lancamento_id, valor_rateado_centavos, valor_pago_real_centavos, pago_por, pago_diretamente)
+      VALUES ('rateio-custo', 'cotista-1', 'EM_ABERTO', 'custo-cliente', 234668, 26600, 'cotista-1', 0);
     INSERT INTO relatorio_despesa_viagem (id) VALUES ('relatorio-1');
     INSERT INTO contas_areceber (id, lancamentos_id, data_vencimento, valor_centavos, status, origem_tipo, origem_id, cotista_id, idempotency_key)
-      VALUES ('recebivel-relatorio', 'cliente-saida', '2026-10-19', 240566, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:CONTA_RECEBER');
+      VALUES ('recebivel-relatorio', 'cliente-saida', '2026-10-19', 208068, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'relatorio-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:relatorio-1:CONTA_RECEBER');
   `);
   try {
     const response = await contasRoutes.request('/contas-areceber', {}, { SHARE_DB: db });
@@ -98,7 +103,10 @@ test('recebível de relatório ligado a saída Cliente aparece pela entrada Shar
     assert.equal(conta.tipoCaixa, 'SHARE');
     assert.equal(conta.fonteLancamento, true);
     assert.equal(conta.conciliacaoErro, null);
+    assert.equal(conta.valor, 2080.68);
     assert.deepEqual(conta.rateios, []);
+    assert.equal(sql.prepare("SELECT valor_pago_real_centavos FROM rateio_despesas WHERE id = 'rateio-custo'").get().valor_pago_real_centavos, 26600,
+      'o valor pago diretamente permanece no custo, não no recebimento da Share');
   } finally { sql.close(); }
 });
 

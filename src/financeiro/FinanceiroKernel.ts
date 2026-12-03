@@ -4028,6 +4028,9 @@ export async function resolveReceivableAllocations(db: Database, contas: Row[]):
       LEFT JOIN lancamentos share ON share.idempotency_key = 'RELATORIO_DESPESA_VIAGEM:' || cr.origem_id || ':REEMBOLSO_CLIENTE:LANCAMENTO_SHARE'
       LEFT JOIN rateio_despesas rd ON rd.cotista_id = cr.cotista_id
         AND COALESCE(rd.status, '') <> 'CANCELADO'
+        -- Rateio do custo Cliente não representa distribuição do recebimento Share.
+        -- Quando existe a entrada Share pareada, a baixa é direta, sem rateio.
+        AND share.id IS NULL
         AND (rd.lancamento_id = (SELECT id FROM lancamentos
               WHERE idempotency_key = 'RELATORIO_DESPESA_VIAGEM:' || cr.origem_id || ':CUSTO_INTEGRAL' LIMIT 1)
           OR rd.id IN (SELECT destino_id FROM financeiro_vinculos
