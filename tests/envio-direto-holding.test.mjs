@@ -34,7 +34,7 @@ function ambiente(t) {
     CREATE TABLE movimentos_holding (
       id TEXT PRIMARY KEY, holding_id TEXT NOT NULL, socio_id TEXT, aeronave_id TEXT, tipo_caixa TEXT,
       escopo_financeiro TEXT, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, descricao TEXT,
-      abastecimentos_id TEXT, fornecedor_nome TEXT, fornecedor_id TEXT, periodicidade TEXT,
+      abastecimentos_id TEXT, fornecedor_nome TEXT, fornecedor_id TEXT REFERENCES fornecedores_favoritos(id), periodicidade TEXT,
       categoria_id TEXT REFERENCES categoria_movimentacao_cliente(id), categoria_nome TEXT, grupo_categoria TEXT,
       colaborador_id TEXT, fluxo TEXT, valor_centavos INTEGER, pago_diretamente INTEGER, status TEXT,
       numero_doc TEXT, numero_recibo TEXT, url_recibo TEXT, numero_nf TEXT, url_nf TEXT, numero_boleto TEXT,
@@ -106,6 +106,7 @@ test('envio direto Holding grava somente obrigação Holding e rateios em aberto
   assert.equal(movimento.holding_id, 'holding');
   assert.equal(movimento.categoria_id, 'cat-cliente');
   assert.equal(movimento.categoria_nome, 'MANUTENÇÃO');
+  assert.equal(movimento.fornecedor_id, 'fornecedor');
   assert.equal(movimento.subcategoria_2, 'PEÇAS');
   assert.equal(movimento.numero_voo, '0123');
   assert.equal(movimento.origem_id, envio.id);
@@ -134,6 +135,64 @@ test('opções carregam categorias Share sem subcategorias inexistentes e preser
   const result = await response.json();
   assert.equal(result.categorias[0].id, 'cat-share');
   assert.equal(result.categorias_cliente[0].subcategoria_2, 'PEÇAS');
+});
+
+for (const origem of ['agenda', 'combustivel', 'legado']) {
+  test(`reenvio do histórico com fornecedor ${origem} preserva a despesa sem violar a FK dos favoritos`, async (t) => {
+    const { sql, db } = ambiente(t);
+    if (origem === 'agenda') sql.exec("INSERT INTO agenda_contatos_fornecedores VALUES ('fornecedor-externo','Oficina da agenda',NULL,NULL)");
+    if (origem === 'combustivel') sql.exec("INSERT INTO fornecedores_combustivel VALUES ('fornecedor-externo','São Paulo','Posto de combustível')");
+    const envio = await createPaymentRequest(db, validatePaymentRequest({
+      ...payload, fornecedor_id: 'fornecedor-externo', fornecedor: 'Nome salvo no histórico',
+    }), 'funcionaria');
+    const handlers = { createExpense, createDirectExternalExpense };
+    await convertPaymentRequest(db, envio, handlers, 'funcionaria');
+    const movimento = sql.prepare('SELECT * FROM movimentos_holding').get();
+    assert.equal(movimento.fornecedor_id, null);
+    assert.equal(movimento.fornecedor_nome, origem === 'agenda' ? 'Oficina da agenda' : origem === 'combustivel' ? 'Posto de combustível' : 'Nome salvo no histórico');
+    assert.equal(movimento.status, 'EM_ABERTO');
+    assert.equal(movimento.numero_nf, '123');
+    assert.equal(movimento.valor_centavos, payload.valor_centavos);
+    assert.equal(sql.prepare('SELECT fornecedor_id FROM envio_despesas').get().fornecedor_id, 'fornecedor-externo');
+    assert.equal((await convertPaymentRequest(db, envio, handlers, 'funcionaria')).idempotent, true);
+    assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 1);
+    assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n, 0);
+    assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(), []);
+  });
+}
+
+test('reenvio após falha de finalização recupera o movimento criado e não duplica rateios', async (t) => {
+  const { sql, db } = ambiente(t);
+  sql.exec("INSERT INTO agenda_contatos_fornecedores VALUES ('fornecedor-externo','Oficina da agenda',NULL,NULL)");
+  const envio = await createPaymentRequest(db, validatePaymentRequest({ ...payload, fornecedor_id: 'fornecedor-externo' }), null);
+  const batch = db.batch.bind(db);
+  let chamadas = 0;
+  db.batch = async (statements) => {
+    if (++chamadas === 2) throw new Error('Falha temporária ao vincular a conversão ao envio');
+    return batch(statements);
+  };
+  const handlers = { createExpense, createDirectExternalExpense };
+  await assert.rejects(convertPaymentRequest(db, envio, handlers, null), /Falha temporária/);
+  assert.equal(sql.prepare('SELECT status FROM envio_despesas').get().status, 'PENDENTE');
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 1);
+  await convertPaymentRequest(db, sql.prepare('SELECT * FROM envio_despesas').get(), handlers, null);
+  assert.equal(sql.prepare('SELECT status FROM envio_despesas').get().status, 'CONVERTIDO');
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 1);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM rateio_hold').get().n, 2);
+  assert.deepEqual(sql.prepare('PRAGMA foreign_key_check').all(), []);
+});
+
+test('categoria antiga inválida retorna orientação e mantém o envio disponível para correção', async (t) => {
+  const { sql, db } = ambiente(t);
+  const envio = await createPaymentRequest(db, validatePaymentRequest({ ...payload, categoria_id: 'cat-share' }), null);
+  await assert.rejects(convertPaymentRequest(db, envio, { createExpense, createDirectExternalExpense }, null), (erro) => {
+    assert.equal(erro.code, 'categoria_holding_invalida');
+    assert.equal(erro.status, 400);
+    return true;
+  });
+  assert.equal(sql.prepare('SELECT status FROM envio_despesas').get().status, 'PENDENTE');
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 0);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM rateio_hold').get().n, 0);
 });
 
 test('envio Holding legado recupera a categoria cliente mesmo com categoria_cliente_id vazio', async (t) => {
