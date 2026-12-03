@@ -78,15 +78,16 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
   const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
-  const rows = await listar(c.env.SHARE_DB, `SELECT ${alias}.*, ${detalhesLancamento}, l.periodicidade AS lancamento_periodicidade, l.data_emissao AS lancamento_data_emissao, l.numero_nf, l.numero_recibo, l.numero_doc, l.numero_demonstrativo, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto, l.url_doc, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC LIMIT 500`, ...params)
+  const rows = await listar(c.env.SHARE_DB, `SELECT ${alias}.*, ${detalhesLancamento}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['periodicidade'], 'lancamento_periodicidade')}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_emissao', 'data'], 'lancamento_data_emissao')}, ${['numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], campo)).join(', ')}, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC LIMIT 500`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 
   const resolved = await resolveReceivableAllocations(c.env.SHARE_DB, rows)
   const rateioIds = [...new Set([...resolved.values()].flatMap((allocation) => allocation.rateios.map((rateio) => String(rateio.cotista_id ?? '')).filter(Boolean)))]
   const rateioNomes = new Map<string, string>()
-  if (rateioIds.length) {
-    const nomes = await listar(c.env.SHARE_DB, `SELECT ca.id, COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS nome FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${rateioIds.map(() => '?').join(',')})`, ...rateioIds)
+  for (let i = 0; i < rateioIds.length; i += 80) {
+    const parte = rateioIds.slice(i, i + 80)
+    const nomes = await listar(c.env.SHARE_DB, `SELECT ca.id, COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS nome FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${parte.map(() => '?').join(',')})`, ...parte)
     for (const row of nomes) if (row.id && row.nome) rateioNomes.set(String(row.id), String(row.nome))
   }
   const origensPorId = new Map(rows.map(row => [String(row.id), String(row.origem_tipo ?? '').toUpperCase()]))

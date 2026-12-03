@@ -1,5 +1,6 @@
 import { Hono } from "hono"
-import { allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
+import { loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
+import { selecionarColunaOpcional } from "./schemaSql"
 import { errorResponse } from "./errorResponse"
 import { listar } from "./repositories/d1"
 import { usuarioPodeAcessarRecibo, usuarioPodeGerenciarFinanceiro } from "./financeiroAuth"
@@ -218,10 +219,12 @@ recibosRoutes.get('/recibos', async (c) => {
 
 recibosRoutes.get('/recibos/opcoes', async (c) => {
   const db = c.env.SHARE_DB
+  const schema = await loadSchema(db)
+  const dadosHolding = ['cnpj', 'endereco', 'cidade', 'uf'].map(campo => selecionarColunaOpcional(schema, 'holdings', 'h', campo === 'cnpj' ? ['cnpj', 'documento'] : [campo], campo)).join(', ')
   const read = async (sql: string) => (await db.prepare(sql).all().catch((error) => { console.warn('[financeiro/lancamentos] consulta opcional indisponível', error); return { results: [] } })).results ?? []
   const [clientes, holdings, colaboradores, freelancers, aeronaves, cotistas, categorias, categoriasCliente, fornecedoresFavoritos, fornecedoresCombustivel, contatosFornecedores, abastecimentos] = await Promise.all([
     read('SELECT id, razao_social, cnpj, endereco, cidade, uf, holding, status, codigo_cliente FROM cliente ORDER BY razao_social'),
-    read(`SELECT h.id, h.nome, ca.aeronave_id, COUNT(DISTINCT hs.id) AS socios
+    read(`SELECT h.id, h.nome, ${dadosHolding}, ca.aeronave_id, COUNT(DISTINCT hs.id) AS socios
       FROM holdings h JOIN hold_socios hs ON hs.holding_id = h.id
       JOIN cotista_aeronave ca ON ca.socio_id = hs.id
      WHERE h.ativo = 1 GROUP BY h.id, h.nome, ca.aeronave_id ORDER BY h.nome, ca.aeronave_id`),

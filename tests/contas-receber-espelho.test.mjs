@@ -75,3 +75,34 @@ for (const holdingNoLancamento of [false, true]) {
     } finally { sql.close(); }
   });
 }
+
+test('listagem de 150 recebíveis respeita limite de 100 parâmetros do D1', async () => {
+  const { sql, db } = fixture(false);
+  for (let i = 2; i <= 150; i++) {
+    sql.exec(`INSERT INTO lancamentos (id, fluxo, tipo_caixa) VALUES ('l-${i}', 'ENTRADA', 'SHARE');
+      INSERT INTO contas_areceber (id, lancamentos_id, valor_centavos, status) VALUES ('c-${i}', 'l-${i}', 100, 'EM_ABERTO');`);
+  }
+  const prepare = db.prepare;
+  db.prepare = query => {
+    const statement = prepare(query);
+    return { ...statement, bind(...values) {
+      assert.ok(values.length <= 100, `D1: ${values.length} parâmetros excedem o limite`);
+      return statement.bind(...values);
+    }};
+  };
+  try {
+    const response = await contasRoutes.request('/contas-areceber', {}, { SHARE_DB: db });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    assert.equal(body.length, 150);
+  } finally { sql.close(); }
+});
+
+test('campos documentais opcionais ausentes no lançamento não quebram o espelho', async () => {
+  const { sql, db } = fixture(false);
+  sql.exec('ALTER TABLE lancamentos DROP COLUMN numero_demonstrativo; ALTER TABLE lancamentos DROP COLUMN url_demonstrativo;');
+  try {
+    const response = await contasRoutes.request('/contas-areceber', {}, { SHARE_DB: db });
+    assert.equal(response.status, 200, JSON.stringify(await response.json()));
+  } finally { sql.close(); }
+});

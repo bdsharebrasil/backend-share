@@ -10,15 +10,17 @@ export async function enriquecerFornecedores(
   const porFornecedor = new Map<string, string>()
   const fornecedorPorLancamento = new Map<string, string>()
 
-  if (fornecedorIds.length) {
-    const placeholders = fornecedorIds.map(() => '?').join(', ')
-    const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (${placeholders})`, ...fornecedorIds)
+  for (let i = 0; i < fornecedorIds.length; i += 80) {
+    const parte = fornecedorIds.slice(i, i + 80)
+    const placeholders = parte.map(() => '?').join(', ')
+    const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (${placeholders})`, ...parte)
     fornecedores.forEach(row => { if (row.id && row.nome_completo) porFornecedor.set(String(row.id), String(row.nome_completo)) })
   }
 
-  if (lancamentoIds.length) {
-    const placeholders = lancamentoIds.map(() => '?').join(', ')
-    const lancamentos = await listar(db, `SELECT id, fornecedor_nome FROM lancamentos WHERE id IN (${placeholders})`, ...lancamentoIds)
+  for (let i = 0; i < lancamentoIds.length; i += 80) {
+    const parte = lancamentoIds.slice(i, i + 80)
+    const placeholders = parte.map(() => '?').join(', ')
+    const lancamentos = await listar(db, `SELECT id, fornecedor_nome FROM lancamentos WHERE id IN (${placeholders})`, ...parte)
     lancamentos.forEach(row => { if (row.id && row.fornecedor_nome) fornecedorPorLancamento.set(String(row.id), String(row.fornecedor_nome)) })
   }
 
