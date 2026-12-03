@@ -532,7 +532,7 @@ export function holdingMovementColumn(schema: SchemaCache): 'movimento_id' | 'mo
   return 'movimento_holding_id'
 }
 
-function insertStatement(
+export function insertStatement(
   db: Database,
   schema: SchemaCache,
   table: string,
