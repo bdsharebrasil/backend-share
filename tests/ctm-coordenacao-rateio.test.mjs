@@ -97,8 +97,10 @@ test('dashboard preserva as seções quando não existe tabela de carregamentos 
   const { sqlite, env } = ambiente(t)
   sqlite.exec("ALTER TABLE aeronave ADD COLUMN status TEXT DEFAULT 'ativa'")
   for (const modulo of ['programa', 'diretrizes', 'componentes', 'oas', 'orcamentos', 'ras']) {
-    sqlite.exec('CREATE TABLE ' + modulos[modulo].tabela + '(id TEXT PRIMARY KEY, aeronave_id TEXT)')
+    if (modulo === 'oas') sqlite.exec('CREATE TABLE ' + modulos[modulo].tabela + '(id TEXT PRIMARY KEY, aeronave_id TEXT, numero TEXT, data_entrada TEXT)')
+    else sqlite.exec('CREATE TABLE ' + modulos[modulo].tabela + '(id TEXT PRIMARY KEY, aeronave_id TEXT)')
   }
+  sqlite.exec(readFileSync(new URL('../migrations/20261203_ctm_importacao_planilha.sql', import.meta.url), 'utf8'))
   const resposta = await ctmRoutes.request('/api/ctm/dashboard?aeronave_id=a', {
     headers: { Authorization: 'Bearer teste' },
   }, env)
