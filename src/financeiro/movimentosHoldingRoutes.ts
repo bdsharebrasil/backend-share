@@ -205,7 +205,8 @@ movimentosHoldingRoutes.get('/movimentos-holding/opcoes', async (c) => {
 
 movimentosHoldingRoutes.get('/movimentos-holding/:id/rateios', async (c) => {
   try {
-    const rateios = await listar(c.env.SHARE_DB, `SELECT r.id, hs.nome AS socio_nome,
+    const rateios = await listar(c.env.SHARE_DB, `SELECT r.id, r.socio_id, hs.nome AS socio_nome,
+        r.tipo_rateio, r.percentual_sociedade, r.percentual_uso,
         r.valor_rateado_centavos, r.valor_pago_real_centavos, r.pago_diretamente, r.status
       FROM rateio_hold r
       JOIN movimentos_holding mh ON mh.id = r.movimento_id AND mh.tipo_caixa = 'HOLD'
