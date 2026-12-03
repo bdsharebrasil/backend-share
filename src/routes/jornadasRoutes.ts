@@ -215,9 +215,10 @@ async function sincronizarStatusAgendamentoVoo(db: D1Database, solicitacaoId: st
   ])
   if (!agendamento) return
   const status = determinarStatusAgendamentoVoo(agendamento.status, ultimaFase?.fase)
-  await db.prepare('UPDATE solicitacoes_reserva_voo SET status = ?1, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?2')
-    .bind(status, solicitacaoId).run()
-  return status
+  const resultado = await db.prepare('UPDATE solicitacoes_reserva_voo SET status = ?1, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?2 AND status IS ?3 AND excluida_em IS NULL')
+    .bind(status, solicitacaoId, agendamento.status).run()
+  if (resultado.meta.changes) return status
+  return (await db.prepare('SELECT status FROM solicitacoes_reserva_voo WHERE id = ?').bind(solicitacaoId).first<{ status: string }>())?.status
 }
 
 export function agruparJornadasVoo(registros: any[]) {
@@ -386,7 +387,7 @@ jornadasRoutes.post('/api/interno/agendamento/:id/jornada', async c => {
   const destino = String(body.destino || body.aerodromo_chegada || '').trim().toUpperCase()
   const numeroPassageiros = normalizarNumeroPassageiros(body.numero_passageiros)
   if (numeroPassageiros === null) return c.json({ error: 'numero_passageiros_invalido' }, 400)
-  const horarioProgramado = planejada?.horario_previsto || null
+  const horarioProgramado = planejada ? normalizarHorarioJornada(planejada.data_prevista, planejada.horario_previsto) : null
   const apresentacaoInformada = normalizarHorarioJornada(data, body.horario_apresentacao || body.tripulacao_checkin_hora)
   const acionamentoInformado = normalizarHorarioJornada(data, body.horario_acionamento || body.tempo_ac, apresentacaoInformada)
   const apresentacao = apresentacaoInformada || (acionamentoInformado ? derivarHorarioApresentacao(acionamentoInformado) : null)
@@ -396,8 +397,9 @@ jornadasRoutes.post('/api/interno/agendamento/:id/jornada', async c => {
   if (new Date(acionamento).getTime() - new Date(apresentacao).getTime() !== 30 * 60_000) {
     return c.json({ error: 'apresentacao_deve_ser_30_minutos_antes_do_acionamento' }, 400)
   }
-  const corteInicio = normalizarHorarioJornada(data, body.horario_pouso, apresentacao)
   const horarioDep = normalizarHorarioJornada(data, body.horario_dep || body.tempo_dep, acionamento || apresentacao)
+  if ((body.horario_dep || body.tempo_dep) && !horarioDep) return c.json({ error: 'horario_dep_invalido' }, 400)
+  if (body.horario_pouso) return c.json({ error: 'registre_chegada_na_perna', detail: 'Registre o pouso na perna após iniciar a jornada.' }, 400)
   const numero = await db.prepare('SELECT COALESCE(MAX(numero_jornada), 0) + 1 AS proximo FROM jornadas_voo WHERE solicitacao_id = ?1').bind(idSolicitacao).first<{ proximo: number }>()
   const numeroJornada = Number(numero?.proximo || 1)
   const idsCriadas: string[] = []
@@ -408,19 +410,21 @@ jornadasRoutes.post('/api/interno/agendamento/:id/jornada', async c => {
     const jornadaId = uuid()
     // A primeira inserção decide se a jornada ainda pode ser aberta. As outras
     // só entram se a jornada principal deste lote tiver sido criada.
-    const condicaoPlanejada = principalId
+    const condicaoInicio = principalId
       ? 'WHERE EXISTS (SELECT 1 FROM jornadas_voo WHERE id = ?)'
-      : `WHERE EXISTS (SELECT 1 FROM solicitacoes_reserva_voo WHERE id = ? AND lower(status) = 'aprovada' AND excluida_em IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ? AND status <> 'encerrada')`
-    const parametrosPlanejados = principalId ? [principalId] : [planejada?.id || null, idSolicitacao]
+      : `WHERE EXISTS (SELECT 1 FROM solicitacoes_reserva_voo WHERE id = ? AND excluida_em IS NULL
+          AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_rota', 'em_voo', 'em_solo'))
+         AND NOT EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ? AND status <> 'encerrada')
+         ${planejada ? "AND EXISTS (SELECT 1 FROM solicitacoes_reserva_voo WHERE id = ? AND lower(status) = 'aprovada' AND excluida_em IS NULL)" : ''}`
+    const parametrosInicio = principalId ? [principalId] : [idSolicitacao, idSolicitacao, ...(planejada ? [planejada.id] : [])]
     comandos.push(db.prepare(`INSERT INTO jornadas_voo
         (id, solicitacao_id, aeronave_id, tripulante_id, funcao_tripulante, jornada_principal_id, numero_jornada, data,
          horario_apresentacao, horario_acionamento, horario_decolagem, horario_pouso, minutos_pos_corte, status, observacoes, criado_por)
        SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-       ${planejada ? condicaoPlanejada : ''}`)
+       ${condicaoInicio}`)
       .bind(jornadaId, idSolicitacao, voo.aeronave_id, item.tripulante_id, item.funcao, principalId, numeroJornada, data,
-         apresentacao, acionamento, horarioDep, corteInicio, posCorte, corteInicio ? 'em_solo' : horarioDep ? 'em_rota' : 'em_solo',
-        body.observacoes || null, extractSupabaseUserId(c), ...(planejada ? parametrosPlanejados : [])))
+         apresentacao, acionamento, horarioDep, null, posCorte, horarioDep ? 'em_rota' : 'em_solo',
+        body.observacoes || null, extractSupabaseUserId(c), ...parametrosInicio))
     if (!principalId) {
       principalId = jornadaId
       primeiraPernaId = planejada?.id || uuid()
@@ -438,15 +442,13 @@ jornadasRoutes.post('/api/interno/agendamento/:id/jornada', async c => {
   if (!resultados[0]?.meta?.changes) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a operação e tente novamente.' }, 409)
   const criadas = await Promise.all(idsCriadas.map(id => db.prepare('SELECT * FROM jornadas_voo WHERE id = ?1').bind(id).first<any>()))
   await db.prepare(`UPDATE solicitacoes_reserva_voo
-      SET horario_previsto_agendamento = ?1,
-          status = CASE
-            WHEN ?3 IS NOT NULL AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_rota', 'em rota', 'em_voo', 'em voo', 'em_solo', 'pousado') THEN 'em_solo'
+      SET status = CASE
             WHEN ?2 IS NOT NULL AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_rota', 'em rota', 'em_voo', 'em voo', 'em_solo', 'pousado') THEN 'decolado'
             WHEN ?1 IS NOT NULL AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_rota', 'em rota', 'em_voo', 'em voo', 'em_solo', 'pousado') THEN 'acionado'
             ELSE status
           END,
           atualizado_em = CURRENT_TIMESTAMP
-      WHERE id = ?4`).bind(acionamento, horarioDep, corteInicio, idSolicitacao).run()
+      WHERE id = ?3`).bind(acionamento, horarioDep, idSolicitacao).run()
   const pernas = await db.prepare('SELECT * FROM pernas_jornada_voo WHERE jornada_id = ?1 ORDER BY numero').bind(principalId).all<any>()
   const principal = criadas[0]
   const diarioBordo = primeiraPernaId && acionamento
@@ -486,11 +488,11 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
   if (status === 'encerrada') {
     if (!corteFinal) return c.json({ error: 'corte_final_obrigatorio' }, 400)
     const raizId = atual.jornada_principal_id || atual.id
-    const abertas = await db.prepare("SELECT COUNT(*) AS total FROM pernas_jornada_voo WHERE jornada_id = ?1 AND status = 'em_voo'").bind(raizId).first<any>()
-    if (Number(abertas?.total || 0)) return c.json({ error: 'perna_em_voo', detail: 'Registre o pouso de todas as pernas antes de encerrar a jornada.' }, 409)
+    const abertas = await db.prepare("SELECT COUNT(*) AS total FROM pernas_jornada_voo WHERE jornada_id = ?1 AND (horario_pouso IS NULL OR horario_corte IS NULL)").bind(raizId).first<any>()
+    if (Number(abertas?.total || 0)) return c.json({ error: 'perna_com_horarios_pendentes', detail: 'Registre pouso e corte de todas as pernas antes de encerrar a jornada.' }, 409)
     const irmas = await db.prepare(`SELECT * FROM jornadas_voo
-      WHERE (id = ?1 OR jornada_principal_id = ?1 OR jornada_principal_id = ?2)
-        AND status <> 'encerrada'`).bind(atual.id, atual.jornada_principal_id || atual.id).all<any>()
+      WHERE (id = ?1 OR jornada_principal_id = ?1)
+        AND status <> 'encerrada'`).bind(raizId).all<any>()
     const alvos = (irmas.results || []).length ? irmas.results : [atual]
     const avaliacoes = await Promise.all(alvos.map(async (item: any) => {
       const pernasItem = await db.prepare('SELECT horario_ac, horario_corte FROM pernas_jornada_voo WHERE jornada_id = ?1 ORDER BY numero').bind(item.jornada_principal_id || item.id).all<any>()
@@ -501,18 +503,16 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
       return c.json({ error: 'limite_jornada_excedido', tripulante_id: excedido.item.tripulante_id, limites: excedido.limites,
         detail: 'A jornada ultrapassa um dos limites configurados para este tripulante. Reenvie com confirmar_excedente para registrar a exceção.' }, 409)
     }
-    for (const { item, limites } of avaliacoes) {
-      await db.prepare(`UPDATE jornadas_voo SET horario_apresentacao = ?1, horario_acionamento = ?2, horario_pouso = ?3,
-          horario_corte = ?4, data = ?5, status = 'encerrada', observacoes = ?6, minutos_jornada = ?7, nivel_alerta = ?8
-         WHERE id = ?9`)
-        .bind(apresentacao, acionamento, corteInicio, corteFinal, data,
-          item.id === atual.id ? (body.observacoes ?? atual.observacoes) : item.observacoes,
-          limites.minutos_jornada, limites.nivel_alerta, item.id).run()
-    }
-    await db.prepare(`UPDATE solicitacoes_reserva_voo
-      SET horario_previsto_agendamento = ?1,
-          atualizado_em = CURRENT_TIMESTAMP
-      WHERE id = ?2`).bind(acionamento, atual.solicitacao_id).run()
+    const encerrar = avaliacoes.map(({ item, limites }) => db.prepare(`UPDATE jornadas_voo
+      SET horario_apresentacao = ?1, horario_acionamento = ?2, horario_pouso = ?3, horario_corte = ?4,
+        data = ?5, status = 'encerrada', observacoes = ?6, minutos_jornada = ?7, nivel_alerta = ?8
+      WHERE id = ?9 AND NOT EXISTS (SELECT 1 FROM pernas_jornada_voo
+        WHERE jornada_id = ?10 AND (horario_pouso IS NULL OR horario_corte IS NULL))`)
+      .bind(apresentacao, acionamento, corteInicio, corteFinal, data,
+        item.id === atual.id ? (body.observacoes ?? atual.observacoes) : item.observacoes,
+        limites.minutos_jornada, limites.nivel_alerta, item.id, raizId))
+    const encerradas = await db.batch(encerrar)
+    if (encerradas.some(resultado => !resultado.meta.changes)) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a jornada e confira os horários.' }, 409)
     const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, atual.solicitacao_id)
     // Encerrar uma jornada não finaliza o agendamento. A solicitação permanece
     // aprovada para permitir outra jornada no mesmo número de voo.
@@ -524,10 +524,6 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
       horario_corte = ?4, data = ?5, status = ?6, observacoes = ?7, minutos_jornada = ?8, nivel_alerta = ?9
      WHERE id = ?10`)
     .bind(apresentacao, acionamento, corteInicio, corteFinal, data, status, body.observacoes !== undefined ? body.observacoes : atual.observacoes, minutos, nivel, atual.id).run()
-  await db.prepare(`UPDATE solicitacoes_reserva_voo
-    SET horario_previsto_agendamento = ?1,
-        atualizado_em = CURRENT_TIMESTAMP
-    WHERE id = ?2`).bind(acionamento, atual.solicitacao_id).run()
   const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, atual.solicitacao_id)
   const jornada = await db.prepare('SELECT * FROM jornadas_voo WHERE id = ?1').bind(atual.id).first<any>()
   return c.json({ ...jornada, status_agendamento: statusAgendamento, limites: await avaliarLimitesJornada(c, jornada) })
@@ -565,13 +561,28 @@ jornadasRoutes.post('/api/interno/agendamento/:id/finalizar', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   await garantirTabelaJornadas(c)
   const id = c.req.param('id')
-  const agendamento = await c.env.SHARE_DB.prepare('SELECT id, status, numero_voo FROM solicitacoes_reserva_voo WHERE id = ?1').bind(id).first<any>()
+  const agendamento = await c.env.SHARE_DB.prepare(`SELECT id, status, numero_voo FROM solicitacoes_reserva_voo
+    WHERE id = ?1 AND excluida_em IS NULL AND solicitacao_origem_id IS NULL`).bind(id).first<any>()
   if (!agendamento) return c.notFound()
-  if (['encerrada', 'concluida'].includes(String(agendamento.status || '').trim().toLowerCase())) return c.json({ error: 'agendamento_ja_encerrado', detail: 'A operação já está encerrada e não pode ser concluída novamente.' }, 409)
-  const jornadas = await c.env.SHARE_DB.prepare('SELECT status FROM jornadas_voo WHERE solicitacao_id = ?1').bind(id).all<any>()
-  if (!jornadas.results?.length) return c.json({ error: 'jornada_obrigatoria', detail: 'Registre pelo menos uma jornada antes de finalizar o agendamento.' }, 409)
-  if (jornadas.results.some((j: any) => j.status !== 'encerrada')) return c.json({ error: 'jornadas_pendentes', detail: 'Encerre todas as jornadas antes de finalizar o agendamento.' }, 409)
-  await c.env.SHARE_DB.prepare("UPDATE solicitacoes_reserva_voo SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP WHERE id = ?1").bind(id).run()
+  if (!agendamentoPermiteIniciarJornada(agendamento.status)) return c.json({ error: 'agendamento_fora_da_operacao' }, 409)
+  const db = c.env.SHARE_DB
+  const resultado = await db.prepare(`UPDATE solicitacoes_reserva_voo
+    SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP
+    WHERE id = ?1 AND excluida_em IS NULL
+      AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_voo', 'em_rota', 'em_solo')
+      AND EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ?1)
+      AND NOT EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ?1 AND status <> 'encerrada')
+      AND NOT EXISTS (SELECT 1 FROM solicitacoes_reserva_voo
+        WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'aprovada')`).bind(id).run()
+  if (!resultado.meta.changes) {
+    const planejada = await db.prepare(`SELECT 1 FROM solicitacoes_reserva_voo
+      WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'aprovada' LIMIT 1`).bind(id).first()
+    if (planejada) return c.json({ error: 'agendamentos_pendentes', detail: 'Conclua ou cancele os próximos agendamentos antes de encerrar a operação.' }, 409)
+    const jornadas = await db.prepare('SELECT status FROM jornadas_voo WHERE solicitacao_id = ?1').bind(id).all<any>()
+    if (!jornadas.results?.length) return c.json({ error: 'jornada_obrigatoria', detail: 'Registre e encerre pelo menos uma jornada antes de finalizar a operação.' }, 409)
+    if (jornadas.results.some(j => j.status !== 'encerrada')) return c.json({ error: 'jornadas_pendentes', detail: 'Encerre todas as jornadas antes de finalizar a operação.' }, 409)
+    return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a operação e tente novamente.' }, 409)
+  }
   return c.json({ success: true, status: 'encerrada', id, numero_voo: agendamento.numero_voo })
 })
 
@@ -608,16 +619,23 @@ jornadasRoutes.post('/api/interno/jornadas/:id/pernas', async c => {
   const referencia = ultima?.ultimo || jornada.horario_apresentacao
   const origem = String(b.origem || '').trim().toUpperCase()
   const destino = String(b.destino || '').trim().toUpperCase()
-  const horarioProgramado = normalizarHorarioJornada(jornada.data, b.horario_programado ?? b.horario_previsto ?? b.horario_ac ?? b.tempo_ac, referencia)
+  const horarioProgramado = planejada
+    ? normalizarHorarioJornada(planejada.data_prevista, planejada.horario_previsto)
+    : normalizarHorarioJornada(jornada.data, b.horario_programado ?? b.horario_previsto ?? b.horario_ac ?? b.tempo_ac, referencia)
   const horarioAc = b.horario_ac !== undefined || b.tempo_ac !== undefined
     ? normalizarHorarioJornada(jornada.data, b.horario_ac ?? b.tempo_ac, referencia)
     : null
   if (planejada && !horarioAc) return c.json({ error: 'acionamento_obrigatorio', detail: 'A perna permanece planejada até registrar o acionamento.' }, 400)
-  if (!origem || !destino || !horarioProgramado) return c.json({ error: 'origem_destino_e_horario_programado_obrigatorios' }, 400)
+  if (!origem || !destino || (!horarioProgramado && !horarioAc)) return c.json({ error: 'origem_destino_e_horario_programado_obrigatorios' }, 400)
   if ((b.horario_ac !== undefined || b.tempo_ac !== undefined) && !horarioAc) return c.json({ error: 'horario_ac_invalido' }, 400)
   const horarioDep = normalizarHorarioJornada(jornada.data, b.horario_dep ?? b.tempo_dep, horarioAc || horarioProgramado)
   const horarioPouso = normalizarHorarioJornada(jornada.data, b.horario_pouso ?? b.tempo_pou, horarioDep || horarioAc || horarioProgramado)
   const horarioCorte = normalizarHorarioJornada(jornada.data, b.horario_corte ?? b.tempo_cor, horarioPouso || horarioDep || horarioAc || horarioProgramado)
+  if ((b.horario_dep ?? b.tempo_dep) && !horarioDep || (b.horario_pouso ?? b.tempo_pou) && !horarioPouso ||
+      (b.horario_corte ?? b.tempo_cor) && !horarioCorte || horarioDep && !horarioAc ||
+      horarioPouso && !horarioDep || horarioCorte && !horarioPouso) {
+    return c.json({ error: 'sequencia_horarios_incompleta', detail: 'Informe os horários válidos na ordem AC, DEP, POU e COR.' }, 400)
+  }
   const participantes = await db.prepare('SELECT * FROM jornadas_voo WHERE id = ?1 OR jornada_principal_id = ?1').bind(jornada.id).all<any>()
   const avaliacoes = await Promise.all((participantes.results?.length ? participantes.results : [jornada]).map(async (participante: any) => ({
     participante, limites: await avaliarLimitesJornada(c, participante, horarioCorte || horarioPouso || horarioDep || horarioAc || horarioProgramado),
@@ -650,12 +668,6 @@ jornadasRoutes.post('/api/interno/jornadas/:id/pernas', async c => {
   const pernas = await sincronizarResumoJornada(db, jornada.id)
   const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, jornada.solicitacao_id)
   const diarioBordo = await sincronizarRascunhoSemPerderHorarios(db, pernaId, await getAuthenticatedUserId(c))
-  if (horarioProgramado) {
-    await db.prepare(`UPDATE solicitacoes_reserva_voo
-      SET horario_previsto_agendamento = ?1, atualizado_em = CURRENT_TIMESTAMP
-      WHERE id = ?2 AND (horario_previsto_agendamento IS NULL OR datetime(?1) > datetime(horario_previsto_agendamento))`)
-      .bind(horarioProgramado, jornada.solicitacao_id).run()
-  }
   return c.json({ diario_bordo: diarioBordo, id: pernaId, jornada_id: jornada.id, numero, origem, destino, numero_passageiros: numeroPassageiros, horario_programado: horarioProgramado, horario_ac: horarioAc, horario_dep: horarioDep, horario_pouso: horarioPouso, horario_corte: horarioCorte, status, status_agendamento: statusAgendamento, limites: await avaliarLimitesJornada(c, { ...jornada, pernas }) }, 201)
 })
 
@@ -693,29 +705,37 @@ jornadasRoutes.patch('/api/interno/jornadas/:jornadaId/pernas/:pernaId', async c
   }
   const encadeamento = ['horario_ac', 'horario_dep', 'horario_pouso', 'horario_corte'] as const
   let referencia: string | null = jornada?.horario_apresentacao || null
+  let etapaAusente = false
   for (const campo of encadeamento) {
-    const atual = body[campo] !== undefined ? body[campo] : perna[campo]
+    const informado = Object.prototype.hasOwnProperty.call(body, campo)
+    const atual = informado ? body[campo] : perna[campo]
     const iso = normalizarHorarioJornada(String(jornada?.data || ''), atual, referencia)
-    if (body[campo] !== undefined) {
-      if (atual && !iso) return c.json({ error: 'horario_invalido', campo }, 400)
+    if (atual && !iso) return c.json({ error: 'horario_invalido', campo }, 400)
+    if (iso && etapaAusente) return c.json({ error: 'sequencia_horarios_incompleta', campo,
+      detail: 'Registre os horários anteriores antes desta etapa da perna.' }, 400)
+    if (!iso) etapaAusente = true
+    if (informado && iso !== normalizarHorarioJornada(String(jornada?.data || ''), perna[campo])) {
       valores[campo] = iso
-      valores[`${campo}_user_id`] = extractSupabaseUserId(c)
+      valores[`${campo}_user_id`] = iso ? extractSupabaseUserId(c) : null
     }
     referencia = iso || referencia
   }
-  valores.status = statusPerna({
-    horario_ac: valores.horario_ac !== undefined ? valores.horario_ac as string | null : perna.horario_ac,
-    horario_dep: valores.horario_dep !== undefined ? valores.horario_dep as string | null : perna.horario_dep,
-    horario_pouso: valores.horario_pouso !== undefined ? valores.horario_pouso as string | null : perna.horario_pouso,
-    horario_corte: valores.horario_corte !== undefined ? valores.horario_corte as string | null : perna.horario_corte,
-  })
+  const fase = statusPerna(Object.fromEntries(encadeamento.map(campo => [
+    campo, Object.prototype.hasOwnProperty.call(valores, campo) ? valores[campo] : perna[campo],
+  ])))
+  valores.status = fase
   const campos = Object.keys(valores)
-  await db.prepare(`UPDATE pernas_jornada_voo SET ${campos.map((campo, i) => `${campo} = ?${i + 1}`).join(', ')} WHERE id = ?${campos.length + 1}`)
-    .bind(...campos.map((campo) => valores[campo] ?? null), perna.id).run()
-  if (Number(perna.numero) === 1 && valores.horario_dep !== undefined) {
-    await db.prepare('UPDATE jornadas_voo SET horario_decolagem = ?1 WHERE COALESCE(jornada_principal_id, id) = ?2')
-      .bind(valores.horario_dep ?? null, jornada?.jornada_principal_id || jornada?.id).run()
-  }
+  const gravacao = await db.prepare(`UPDATE pernas_jornada_voo SET ${campos.map((campo, i) => `${campo} = ?${i + 1}`).join(', ')}
+    WHERE id = ?${campos.length + 1} AND horario_ac IS ?${campos.length + 2} AND horario_dep IS ?${campos.length + 3}
+      AND horario_pouso IS ?${campos.length + 4} AND horario_corte IS ?${campos.length + 5}`)
+    .bind(...campos.map(campo => valores[campo] ?? null), perna.id, ...encadeamento.map(campo => perna[campo] ?? null)).run()
+  if (!gravacao.meta.changes) return c.json({ error: 'horarios_alterados', detail: 'Os horários foram alterados por outra pessoa. Recarregue a jornada.' }, 409)
+  const faseVinculada = fase === 'cortado' ? 'concluida' : fase === 'em_voo' ? 'decolado' : fase === 'programada' ? 'aprovada' : fase
+  await db.prepare(`UPDATE solicitacoes_reserva_voo SET status = ?1, atualizado_em = CURRENT_TIMESTAMP
+    WHERE id = ?2 AND solicitacao_origem_id = ?3 AND excluida_em IS NULL
+      AND lower(trim(status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')
+      AND EXISTS (SELECT 1 FROM pernas_jornada_voo WHERE id = ?2 AND status = ?4)`)
+    .bind(faseVinculada, perna.id, jornadaAcesso.solicitacao_id, fase).run()
   const pernas = await sincronizarResumoJornada(db, perna.jornada_id)
   const atualizada = await db.prepare('SELECT * FROM pernas_jornada_voo WHERE id = ?1').bind(perna.id).first<any>()
   const statusAgendamento = jornada ? await sincronizarStatusAgendamentoVoo(db, jornada.solicitacao_id) : undefined

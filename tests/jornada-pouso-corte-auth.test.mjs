@@ -21,7 +21,7 @@ function fixture(funcao = 'Gestor Master', signed = false) {
     CREATE TABLE tripulacao (id TEXT, user_id TEXT, canac TEXT, nome_completo TEXT);
     CREATE TABLE tripulacao_freelancer (id TEXT, canac TEXT, nome_completo TEXT);
     CREATE TABLE aeronave (id TEXT, consumo_combustivel REAL);
-    CREATE TABLE solicitacoes_reserva_voo (id TEXT PRIMARY KEY, status TEXT, piloto_id TEXT, copiloto_id TEXT, atualizado_em TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, numero_voo TEXT);
+    CREATE TABLE solicitacoes_reserva_voo (id TEXT PRIMARY KEY, solicitacao_origem_id TEXT, excluida_em TEXT, status TEXT, piloto_id TEXT, copiloto_id TEXT, atualizado_em TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, numero_voo TEXT);
     CREATE TABLE jornadas_voo (id TEXT PRIMARY KEY, solicitacao_id TEXT, aeronave_id TEXT, data TEXT, horario_acionamento TEXT, horario_apresentacao TEXT, horario_decolagem TEXT, horario_pouso TEXT, horario_corte TEXT, tripulante_id TEXT, funcao_tripulante TEXT, jornada_principal_id TEXT, status TEXT, minutos_jornada INTEGER, minutos_pos_corte INTEGER, numero_jornada INTEGER, criado_em TEXT, atualizado_em TEXT);
     CREATE TABLE pernas_jornada_voo (id TEXT PRIMARY KEY, jornada_id TEXT, numero INTEGER, origem TEXT, destino TEXT, horario_programado TEXT, horario_ac TEXT, horario_dep TEXT, horario_pouso TEXT, horario_corte TEXT, horario_ac_user_id TEXT, horario_dep_user_id TEXT, horario_pouso_user_id TEXT, horario_corte_user_id TEXT, passageiros INTEGER, status TEXT, lancamento_diario_id TEXT);
     CREATE TABLE lancamentos_diario_bordo (id TEXT PRIMARY KEY, confirmado INTEGER, assinado_pic TEXT);
@@ -54,11 +54,11 @@ function fixture(funcao = 'Gestor Master', signed = false) {
     } },
   }
   const token = `test.${Buffer.from(JSON.stringify({ sub: 'gestor-teste' })).toString('base64url')}.signature`
-  const request = (authenticated = true) => jornadasRoutes.request(`/api/interno/jornadas/${jornadaId}/pernas/${pernaId}`, {
+  const request = (authenticated = true, dados = payload) => jornadasRoutes.request(`/api/interno/jornadas/${jornadaId}/pernas/${pernaId}`, {
     method: 'PATCH', headers: { ...(authenticated ? { Authorization: `Bearer ${token}` } : {}), 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
+    body: JSON.stringify(dados),
   }, env)
-  return { sqlite, request }
+  return { sqlite, request, env, token }
 }
 
 test('qualquer colaborador autenticado pode salvar pouso e corte sem vínculo com a tripulação', async t => {
@@ -101,4 +101,65 @@ test('administrador continua impedido de alterar horários de diário já assina
   assert.equal(response.status, 409)
   assert.equal((await response.json()).error, 'diario_ja_assinado')
   assert.equal(sqlite.prepare('SELECT horario_corte FROM pernas_jornada_voo').get().horario_corte, null)
+})
+
+test('pouso e corte atualizam o trecho vinculado e preservam os autores anteriores de AC e DEP', async t => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async () => Response.json({ id: 'gestor-teste' })
+  const { sqlite, request } = fixture()
+  t.after(() => sqlite.close())
+  sqlite.prepare("INSERT INTO solicitacoes_reserva_voo(id, status, solicitacao_origem_id) VALUES (?, 'acionado', 'solicitacao-teste')").run(pernaId)
+  sqlite.exec("UPDATE pernas_jornada_voo SET horario_ac_user_id = 'autor-ac', horario_dep_user_id = 'autor-dep'")
+  const pouso = await request(true, { horario_pouso: payload.horario_pouso })
+  assert.equal(pouso.status, 200)
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = ?").get(pernaId).status, 'em_solo')
+  const corte = await request(true, { ...payload, horario_ac: '2026-11-19T17:00:00Z', horario_dep: '2026-11-19T17:15:00Z' })
+  assert.equal(corte.status, 200)
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = ?").get(pernaId).status, 'concluida')
+  const perna = sqlite.prepare("SELECT * FROM pernas_jornada_voo").get()
+  assert.equal(perna.horario_ac_user_id, 'autor-ac')
+  assert.equal(perna.horario_dep_user_id, 'autor-dep')
+  assert.equal(perna.horario_corte_user_id, 'gestor-teste')
+})
+
+test('preserva POU e COR das jornadas PIC/SIC e rejeita saltar de AC para pouso', async t => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async () => Response.json({ id: 'gestor-teste' })
+  const { sqlite, request } = fixture()
+  t.after(() => sqlite.close())
+  sqlite.prepare(`INSERT INTO jornadas_voo
+    (id, solicitacao_id, jornada_principal_id, horario_apresentacao, horario_acionamento, data, status, minutos_pos_corte, numero_jornada)
+    VALUES ('sic', 'solicitacao-teste', ?, '2026-11-19T16:30:00Z', '2026-11-19T17:00:00Z', '2026-11-19', 'em_solo', 30, 1)`).run(jornadaId)
+  sqlite.exec("UPDATE pernas_jornada_voo SET horario_dep = NULL, status = 'acionado'")
+  assert.equal((await request()).status, 400)
+  assert.equal(sqlite.prepare("SELECT horario_pouso FROM pernas_jornada_voo").get().horario_pouso, null)
+  const dep = await request(true, { horario_dep: '2026-11-19T17:15:00Z' })
+  assert.equal(dep.status, 200)
+  assert.equal(sqlite.prepare("SELECT status FROM jornadas_voo WHERE id = 'sic'").get().status, 'em_rota')
+  assert.equal((await request()).status, 200)
+  for (const jornada of sqlite.prepare('SELECT * FROM jornadas_voo').all()) {
+    assert.equal(jornada.horario_decolagem, '2026-11-19T17:15:00.000Z')
+    assert.equal(jornada.horario_pouso, payload.horario_pouso)
+    assert.equal(jornada.horario_corte, payload.horario_corte)
+  }
+})
+
+test('a operação só encerra quando o próximo agendamento é concluído ou cancelado', async t => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async () => Response.json({ id: 'gestor-teste' })
+  const { sqlite, env, token } = fixture()
+  t.after(() => sqlite.close())
+  sqlite.exec(`INSERT INTO solicitacoes_reserva_voo(id,status,solicitacao_origem_id)
+    VALUES ('trecho-futuro','aprovada','solicitacao-teste'); UPDATE jornadas_voo SET status = 'encerrada'`)
+  const finalizar = () => jornadasRoutes.request('/api/interno/agendamento/solicitacao-teste/finalizar', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+  }, env)
+  const bloqueada = await finalizar()
+  assert.equal(bloqueada.status, 409)
+  assert.equal((await bloqueada.json()).error, 'agendamentos_pendentes')
+  sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'cancelada' WHERE id = 'trecho-futuro'")
+  assert.equal((await finalizar()).status, 200)
 })

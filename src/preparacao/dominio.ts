@@ -2,7 +2,8 @@ import { SECOES_CHECKLIST } from './estrutura';
 export const ESTADOS = ['PENDENTE', 'EM_ANDAMENTO', 'CONCLUIDO', 'NAO_REALIZADO', 'NAO_APLICAVEL'] as const;
 export type Estado = typeof ESTADOS[number];
 export type Resposta = { estado: Estado; observacao: string; atualizado_em?: string; responsavel?: string };
-export type ItemResposta = Resposta;
+type TipoValorAcordado = 'PESSOA' | 'TOTAL';
+export type ItemResposta = Resposta & { valor_acordado_tipo?: TipoValorAcordado };
 export type Servico = Resposta & { id: string; tipo: string; cadastro_id?: string; origem?: string; dados: Record<string, string> };
 export type Escala = { id: string; icao: string; cidade: string; servicos: Servico[] };
 export type Trecho = { id: string; origem: string; destino: string; data: string; horario: string; fuso: string; pernoite: boolean; origem_escala_id: string; destino_escala_id: string };
@@ -19,6 +20,7 @@ export const TIPOS_SERVICO = [
 export const SECOES = SECOES_CHECKLIST.map(s => ({ ...s, segmento: s.id === 'coordenacao' ? 'tripulacao' : 'aeronave', itens: s.itens.filter(i => i.id !== 'documentacao_aeronave') }));
 SECOES.find(s => s.id === 'seguranca')!.itens.unshift({ id: 'documentacao_aeronave', label: 'Documentação da aeronave atualizada', tipo: 'documentos' });
 export const ROTULOS: Record<string, string> = { PENDENTE:'Pendente', EM_ANDAMENTO:'Em andamento', CONCLUIDO:'Confirmado / realizado', NAO_REALIZADO:'Não realizado', NAO_APLICAVEL:'Não se aplica' };
+const tipoValorAcordado = (valor: unknown): TipoValorAcordado | undefined => valor === 'PESSOA' || valor === 'TOTAL' ? valor : undefined;
 const texto = (v: unknown, max = 2000) => String(v ?? '').trim().slice(0,max);
 export function novoServico(escala: string, tipo: string): Servico { return { id: `${escala}:${tipo}`, tipo, estado:'PENDENTE', observacao:'', dados:{} }; }
 export function novaEscala(id: string, icao: string): Escala { return { id, icao, cidade:'', servicos:TIPOS_SERVICO.map(t => novoServico(id,t.id)) }; }
@@ -28,7 +30,8 @@ export function inicial(voo: any, legado: any): Preparacao {
   const itens: Preparacao['itens'] = {};
   for(const secao of SECOES) for(const i of secao.itens) {
     const r = respostas[i.id];
-    itens[i.id] = { estado:r?.status === 'feito' ? 'CONCLUIDO' : r?.status === 'alerta' ? 'EM_ANDAMENTO' : r?.status === 'nao_feito' ? 'NAO_REALIZADO' : 'PENDENTE', observacao:r?.observacao || '' };
+    const tipo = i.id === 'comissaria' ? tipoValorAcordado(r?.valor_acordado_tipo) : undefined;
+    itens[i.id] = { ...(tipo ? { valor_acordado_tipo: tipo } : {}), estado:r?.status === 'feito' ? 'CONCLUIDO' : r?.status === 'alerta' ? 'EM_ANDAMENTO' : r?.status === 'nao_feito' ? 'NAO_REALIZADO' : 'PENDENTE', observacao:r?.observacao || '' };
   }
   const previsto=String(voo.horario_previsto_agendamento||'');
   const comFuso=/^\d{4}-\d{2}-\d{2}T.*(?:Z|[+-]\d{2}:\d{2})$/i.test(previsto)&&Number.isFinite(Date.parse(previsto));
@@ -49,7 +52,8 @@ export function validarDados(v: any): Preparacao {
   const itens: Preparacao['itens'] = {};
   for(const sec of SECOES) for(const item of sec.itens) {
     const r=v.itens?.[item.id],normalizada=resposta(r||{estado:'PENDENTE'});
-    itens[item.id]={...normalizada};
+    const tipo = item.id === 'comissaria' ? tipoValorAcordado(r?.valor_acordado_tipo) : undefined;
+    itens[item.id]={...normalizada,...(tipo ? { valor_acordado_tipo: tipo } : {})};
   }
   const trechos = v.trechos.map((t:any) => {
     const id=texto(t.id,80); if(!id || ids.has('t:'+id))throw new Error('trecho_invalido'); ids.add('t:'+id);
@@ -67,7 +71,7 @@ export function validarDados(v: any): Preparacao {
       const s=(e.servicos||[]).find((s:any)=>s.tipo===tipo.id)||novoServico(id,tipo.id);
       const dados: Record<string,string>={};
       for(const [k,value] of Object.entries(s.dados||{})) { if(/^[a-z0-9_]{1,60}$/.test(k))dados[k]=texto(value); }
-      if(tipo.id!=='HOTEL')delete dados.valor_acordado_tipo;
+      if(tipo.id!=='HOTEL'||!tipoValorAcordado(dados.valor_acordado_tipo))delete dados.valor_acordado_tipo;
       if(tipo.id==='COMBUSTIVEL'){for(const k of Object.keys(dados))if(!['codigo_icao','nome_fornecedor','pessoa_contato','telefone','preco_avgas','preco_jet'].includes(k))delete dados[k];}
       return {...resposta(s),id:`${id}:${tipo.id}`,tipo:tipo.id,cadastro_id:texto(s.cadastro_id,100),origem:texto(s.origem,50),dados};
     })};

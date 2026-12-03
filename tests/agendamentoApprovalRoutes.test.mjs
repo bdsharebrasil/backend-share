@@ -38,12 +38,12 @@ test('painel de agendamento apresenta última perna e corte mesmo sem encerrar a
   const fim = workerSource.indexOf("\napp.", inicio + 1);
   assert.ok(inicio >= 0, 'rota do painel existe');
   const painel = workerSource.slice(inicio, fim > inicio ? fim : undefined);
-  assert.match(painel, /perna_agendada\.horario_corte AS perna_atual_horario_corte/);
+  assert.match(painel, /COALESCE\(perna_vinculada\.horario_corte, perna_agendada\.horario_corte\) AS perna_atual_horario_corte/);
   assert.match(painel, /COALESCE\(perna_vinculada\.horario_pouso, perna_agendada\.horario_pouso,[\s\S]*?AS perna_atual_horario_pouso/);
   assert.match(painel, /j\.id = COALESCE\(perna_vinculada\.jornada_id, perna_agendada\.jornada_id\)/);
   assert.match(painel, /j\.solicitacao_id = s\.id ORDER BY j\.numero_jornada DESC, j\.criado_em DESC/);
-  assert.match(painel, /perna_agendada\.origem AS perna_atual_origem/);
-  assert.match(painel, /perna_agendada\.destino AS perna_atual_destino/);
+  assert.match(painel, /COALESCE\(perna_vinculada\.origem, perna_agendada\.origem\) AS perna_atual_origem/);
+  assert.match(painel, /COALESCE\(perna_vinculada\.destino, perna_agendada\.destino\) AS perna_atual_destino/);
   assert.match(painel, /LEFT JOIN pernas_jornada_voo perna_agendada ON perna_agendada\.id =/);
   assert.match(painel, /CASE WHEN p\.horario_corte IS NULL/);
   assert.match(painel, /j\.numero_jornada DESC, p\.numero DESC/);

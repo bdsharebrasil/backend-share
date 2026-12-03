@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { getAuthenticatedUserId, requireFlightOperationAccess } from '../lib/auth'
 import { buscarPernaPlanejada, colunasPlanejamento, idAgendamentoPlanejado, type PernaPlanejada } from '../lib/pernasPlanejadas'
 import { codigoAerodromoValido } from '../lib/aerodromo'
+import { buscarConflitoReserva, CONFLITO_RESERVA_SQL, parametrosReserva } from '../lib/conflitosAgendamento'
 import { instanteUtc } from '../lib/jornadaTempo'
 import { validateWorkerSchema } from '../lib/schema'
 import type { Env } from '../types/env'
@@ -51,6 +52,13 @@ pernasPlanejadasRoutes.post(root, async c => {
   const db = c.env.SHARE_DB
   const solicitacaoId = c.req.param('id')
   const id = await idAgendamentoPlanejado(solicitacaoId, chave)
+  const origemReserva = await db.prepare('SELECT aeronave_id, piloto_id, copiloto_id FROM solicitacoes_reserva_voo WHERE id = ?')
+    .bind(solicitacaoId).first<{ aeronave_id: string | null; piloto_id: string | null; copiloto_id: string | null }>()
+  if (!origemReserva) return c.notFound()
+  const reserva = {
+    operacaoId: solicitacaoId, aeronaveId: origemReserva.aeronave_id, pilotoId: origemReserva.piloto_id,
+    copilotoId: origemReserva.copiloto_id, data, dias: 1, horario,
+  }
   const result = await db.prepare(`INSERT INTO solicitacoes_reserva_voo
     (id, solicitacao_origem_id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id,
      voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao,
@@ -60,10 +68,16 @@ pernasPlanejadasRoutes.post(root, async c => {
     FROM solicitacoes_reserva_voo
     WHERE id = ?8 AND excluida_em IS NULL AND solicitacao_origem_id IS NULL AND trim(numero_voo) <> ''
       AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_voo', 'em_rota', 'em_solo', 'pousado')
+      AND aeronave_id IS ? AND piloto_id IS ? AND copiloto_id IS ?
+      AND NOT EXISTS (${CONFLITO_RESERVA_SQL})
     ON CONFLICT(id) DO NOTHING`)
-    .bind(id, origem, destino, data, horario, passageiros, await getAuthenticatedUserId(c), solicitacaoId).run()
+    .bind(id, origem, destino, data, horario, passageiros, await getAuthenticatedUserId(c), solicitacaoId, reserva.aeronaveId, reserva.pilotoId, reserva.copilotoId, ...parametrosReserva(reserva)).run()
   const perna = await buscarPernaPlanejada(db, id, solicitacaoId)
-  if (!perna) return c.json({ error: 'operacao_indisponivel' }, 409)
+  if (!perna) {
+    const conflito = await buscarConflitoReserva(db, reserva)
+    if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
+    return c.json({ error: 'operacao_indisponivel' }, 409)
+  }
   if (perna.data_prevista !== data || perna.origem !== origem || perna.destino !== destino || perna.numero_passageiros !== passageiros || perna.horario_previsto !== horario) return c.json({ error: 'planejamento_reenvio_divergente' }, 409)
   return c.json(perna, result.meta.changes ? 201 : 200)
 })
