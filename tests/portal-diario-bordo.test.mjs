@@ -1,75 +1,40 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { portalClienteExtrasRoutes } from '../src/routes/portalClienteExtrasRoutes.ts'
+import { bancoPortal, chamarPortal } from './fixtures/portal-cotista.mjs'
 
-const segredo = 'segredo-teste-diario'
-const b64url = (bytes) => Buffer.from(bytes).toString('base64url')
-async function tokenPortal() {
-  const payload = b64url(JSON.stringify({
-    id: 'usuario-1',
-    login: 'cotista.teste',
-    nome_exibicao: 'Cotista Teste',
-    url_avatar: null,
-    cliente_id: 'cliente-1',
-    socio_id: null,
-    exp: Math.floor(Date.now() / 1000) + 3600,
-  }))
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(segredo), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
-  const assinatura = b64url(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload)))
-  return `${payload}.${assinatura}`
-}
-
-class FakeD1 {
-  prepare(sql) {
-    const db = this
-    const statement = {
-      values: [],
-      bind(...values) { this.values = values; return this },
-      first: async () => {
-        if (sql.includes('FROM portal_sessoes_revogadas')) return null
-        if (sql.includes('FROM user_cliente u')) {
-          return { id: 'usuario-1', login: 'cotista.teste', cliente_id: 'cliente-1', socio_id: null }
-        }
-        return null
-      },
-      all: async () => {
-        db.lastSql = sql
-        db.lastValues = statement.values
-        if (sql.includes('pragma_table_info')) {
-          return { results: ['cotista_id', 'principal_id', 'permissoes'].map(name => ({ name })) }
-        }
-        return { results: [{
-          id: 'voo-1',
-          data_registro: '2026-10-18',
-          aerodromo_partida: 'SBSP',
-          aerodromo_chegada: 'SBBH',
-          tempo_voo: 1.5,
-          tempo_total: 1.6,
-          pousos_total: 1,
-          matricula_registro: 'PT-ABC',
-        }] }
-      },
-    }
-    return statement
+test('diário filtra os lançamentos por aeronave e período no banco e restringe acesso ao cotista autenticado', async (t) => {
+  const { sqlite, env } = bancoPortal(t)
+  sqlite.exec(`
+    CREATE TABLE lancamentos_diario_bordo (
+      id TEXT, aeronave_id TEXT, numero_voo TEXT, data_registro TEXT, aerodromo_partida TEXT, aerodromo_chegada TEXT,
+      trecho TEXT, pic_nome TEXT, sic_nome TEXT, tempo_dep TEXT, tempo_pou TEXT, tempo_voo REAL, tempo_total REAL,
+      pousos_total INTEGER, distancia_nm REAL, litros_combustivel_abastecido REAL, voo_emprestado INTEGER,
+      cliente_id TEXT, socio_id TEXT, cliente_tomador_emprestimo_id TEXT, socio_tomador_emprestimo_id TEXT
+    );
+    INSERT INTO lancamentos_diario_bordo (id, aeronave_id, data_registro, cliente_id, voo_emprestado, cliente_tomador_emprestimo_id)
+    VALUES
+      ('compartilhado', 'air-a', '2024-02-29 23:59:00', 'cliente-b', 0, NULL),
+      ('outra-data', 'air-a', '2024-03-01', 'cliente-a', 0, NULL),
+      ('outra-aeronave', 'air-b', '2024-02-10', 'cliente-a', 0, NULL),
+      ('emprestimo', 'air-b', '2024-02-11', 'cliente-b', 1, 'cliente-a'),
+      ('emprestimo-fora-do-mes', 'air-b', '2024-03-01', 'cliente-b', 1, 'cliente-a'),
+      ('sem-acesso', 'air-c', '2024-02-15', 'cliente-b', 0, NULL);
+  `)
+  const periodo = '/api/portal/diario-bordo?de=2024-02-01&ate=2024-02-29'
+  const consultar = async (aeronaveId) => {
+    const response = await chamarPortal(portalClienteExtrasRoutes, env, `${periodo}&aeronave_id=${aeronaveId}`)
+    assert.equal(response.status, 200)
+    return response.json()
   }
-}
+  const primeira = await consultar('air-a')
+  assert.equal(primeira.de, '2024-02-01')
+  assert.equal(primeira.ate, '2024-02-29')
+  assert.deepEqual(primeira.voos.map(({ id, aeronave_id }) => [id, aeronave_id]), [['compartilhado', 'air-a']])
+  assert.deepEqual(primeira.voos_emprestimo, [])
 
-test('diário lista lançamentos vinculados à aeronave do cotista e mantém o período solicitado', async () => {
-  const db = new FakeD1()
-  const token = await tokenPortal()
-  const response = await portalClienteExtrasRoutes.request(
-    '/api/portal/diario-bordo?de=2026-10-01&ate=2026-10-31',
-    { headers: { Authorization: `Bearer ${token}` } },
-    { SHARE_DB: db, CLIENT_SESSION_SECRET: segredo },
-  )
-
-  assert.equal(response.status, 200)
-  const body = await response.json()
-  assert.equal(body.de, '2026-10-01')
-  assert.equal(body.ate, '2026-10-31')
-  assert.equal(body.voos.length, 1)
-  assert.equal(body.voos[0].id, 'voo-1')
-  assert.match(db.lastSql, /EXISTS\s*\(\s*SELECT 1 FROM cotista_aeronave ca/i)
-  assert.match(db.lastSql, /ca\.aeronave_id = l\.aeronave_id\s+AND lower\(trim\(COALESCE\(ca\.status, ''\)\)\) = 'ativo'/)
-  assert.deepEqual(db.lastValues, ['cliente-1', null, '2026-10-01', '2026-10-31'])
+  const segunda = await consultar('air-b')
+  assert.deepEqual(segunda.voos.map(({ id }) => id), ['emprestimo', 'outra-aeronave'])
+  assert.deepEqual(segunda.voos_emprestimo.map(({ id }) => id), ['emprestimo'])
+  assert.deepEqual((await consultar('air-c')).voos, [])
 })
