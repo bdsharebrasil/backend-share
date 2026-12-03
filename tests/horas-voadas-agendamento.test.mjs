@@ -53,3 +53,54 @@ test('novembro não inclui horas de outubro, aeronave inativa ou lançamento em 
     db.close()
   }
 })
+
+test('horas por tripulante deduplicam a mesma atribuição PIC/SIC e respeitam as janelas', () => {
+  const consulta = fonte.split("diarioBordoRoutes.get('/api/interno/diario-bordo/horas-tripulantes'")[1]?.match(/prepare\(`([\s\S]*?)`\)/)?.[1]
+  assert.ok(consulta)
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec(`
+      CREATE TABLE lancamentos_diario_bordo
+        (id TEXT, data_registro TEXT, tempo_voo REAL, pic_canac TEXT, pic_nome TEXT, sic_canac TEXT, sic_nome TEXT);
+      INSERT INTO lancamentos_diario_bordo VALUES
+        ('hoje', '2026-12-03', 2, '123456', 'Tripulante A', '123456', 'Tripulante A'),
+        ('mes', '2026-11-10', 1, '123456', 'Tripulante A', '234567', 'Tripulante B'),
+        ('ano', '2026-01-02', 3, '123456', 'Tripulante A', NULL, NULL),
+        ('anterior', '2025-12-02', 8, '123456', 'Tripulante A', NULL, NULL),
+        ('futuro', '2026-12-04', 9, '123456', 'Tripulante A', NULL, NULL);
+    `)
+    const [a, b] = db.prepare(consulta.replace("date('now', '-3 hours')", "date('2026-12-03')")).all()
+    assert.deepEqual([a.minutos_7d, a.minutos_28d, a.minutos_ano], [120, 180, 360])
+    assert.deepEqual([b.minutos_7d, b.minutos_28d, b.minutos_ano], [0, 60, 60])
+  } finally {
+    db.close()
+  }
+})
+
+test('inspeções usam itens de 100h ativos do CTM e a última leitura aplicável da célula', () => {
+  const consulta = fonte.split("diarioBordoRoutes.get('/api/interno/diario-bordo/inspecoes-100h'")[1]?.match(/prepare\(`([\s\S]*?)`\)/)?.[1]
+  assert.ok(consulta)
+  const db = new DatabaseSync(':memory:')
+  try {
+    db.exec(`
+      CREATE TABLE aeronave (id TEXT, status TEXT);
+      CREATE TABLE ctm_programa_manutencao (id TEXT, aeronave_id TEXT, item TEXT, intervalo_horas REAL, ultima_execucao_horas REAL);
+      CREATE TABLE ctm_historico (modulo TEXT, registro_id TEXT, acao TEXT);
+      CREATE TABLE diario_mes (id TEXT, aeronave_id TEXT, ano INTEGER, mes INTEGER, modo_celula TEXT, celula_atual_tvoo REAL, celula_atual_ttotal REAL);
+      INSERT INTO aeronave VALUES ('a', 'ATIVA'), ('b', 'INATIVA');
+      INSERT INTO diario_mes VALUES
+        ('1', 'a', 2026, 11, 'tvoo', 567, 720),
+        ('2', 'a', 2027, 1, 'tvoo', 710, 850);
+      INSERT INTO ctm_programa_manutencao VALUES
+        ('1', 'a', 'Inspeção 100h', 100, 500),
+        ('2', 'a', 'Outra inspeção', 50, 505),
+        ('3', 'a', 'Inspeção arquivada', 100, 400),
+        ('4', 'b', 'Inspeção de avião inativo', 100, 500);
+      INSERT INTO ctm_historico VALUES ('programa', '3', 'ARQUIVAR');
+    `)
+    const linhas = db.prepare(consulta.replace("strftime('%Y-%m', 'now', '-3 hours')", "'2026-12'")).all()
+    assert.deepEqual(linhas.map(l => [l.item, l.leitura, l.ultima_execucao_horas + l.intervalo_horas - l.leitura]), [['Inspeção 100h', 567, 33]])
+  } finally {
+    db.close()
+  }
+})

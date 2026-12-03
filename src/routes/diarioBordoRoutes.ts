@@ -1,3 +1,4 @@
+import { prever } from '../lib/ctmCoordenacao'
 import { Context, Hono } from 'hono'
 import { cachedFetch } from '../lib/cache'
 import { requireShareInternal, checkInternalAuth, extractSupabaseUserId } from '../lib/auth'
@@ -361,6 +362,67 @@ diarioBordoRoutes.get('/api/interno/diario-bordo/horas-voadas', async c => {
       minutos: Number(item.minutos) || 0, trechos: Number(item.trechos) || 0,
     })),
   })
+})
+
+/** Apuração pelo tempo de voo lançado no Diário, com PIC/SIC no mesmo trecho deduplicados. */
+diarioBordoRoutes.get('/api/interno/diario-bordo/horas-tripulantes', async c => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const resultado = await c.env.SHARE_DB.prepare(`
+    WITH referencia AS (SELECT date('now', '-3 hours') AS hoje),
+    diario AS (
+      SELECT id, date(data_registro) AS data, CAST(round(tempo_voo * 60) AS INTEGER) AS minutos,
+        pic_canac, pic_nome, sic_canac, sic_nome
+      FROM lancamentos_diario_bordo, referencia
+      WHERE tempo_voo > 0 AND date(data_registro) BETWEEN min(date(hoje, 'start of year'), date(hoje, '-27 days')) AND hoje
+    ), atribuicao AS (
+      SELECT id, data, minutos, upper(trim(pic_canac)) AS canac, trim(pic_nome) AS nome FROM diario
+      UNION ALL
+      SELECT id, data, minutos, upper(trim(sic_canac)), trim(sic_nome) FROM diario
+    ), etapas AS (
+      SELECT id, COALESCE(NULLIF(canac, ''), 'nome:' || upper(nome)) AS chave,
+        MAX(NULLIF(nome, '')) AS nome, data, minutos
+      FROM atribuicao WHERE coalesce(NULLIF(canac, ''), NULLIF(nome, '')) IS NOT NULL
+      GROUP BY id, chave, data, minutos
+    )
+    SELECT chave AS id, COALESCE(MAX(nome), chave) AS nome,
+      SUM(CASE WHEN data >= date(hoje, '-6 days') THEN minutos ELSE 0 END) AS minutos_7d,
+      SUM(CASE WHEN data >= date(hoje, '-27 days') THEN minutos ELSE 0 END) AS minutos_28d,
+      SUM(CASE WHEN data >= date(hoje, 'start of year') THEN minutos ELSE 0 END) AS minutos_ano
+    FROM etapas, referencia GROUP BY chave ORDER BY nome COLLATE NOCASE
+  `).all()
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({ tripulantes: resultado.results || [] })
+})
+
+diarioBordoRoutes.get('/api/interno/diario-bordo/inspecoes-100h', async c => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  const resultado = await c.env.SHARE_DB.prepare(`
+    SELECT p.aeronave_id, p.item, p.intervalo_horas, p.ultima_execucao_horas,
+      CASE WHEN dm.modo_celula = 'tvoo' THEN dm.celula_atual_tvoo ELSE dm.celula_atual_ttotal END AS leitura
+    FROM ctm_programa_manutencao p
+    JOIN aeronave a ON a.id = p.aeronave_id
+    LEFT JOIN diario_mes dm ON dm.id = (
+      SELECT dm2.id FROM diario_mes dm2 WHERE dm2.aeronave_id = a.id
+        AND printf('%04d-%02d', dm2.ano, dm2.mes) <= strftime('%Y-%m', 'now', '-3 hours')
+      ORDER BY dm2.ano DESC, dm2.mes DESC, dm2.id LIMIT 1
+    )
+    WHERE CAST(p.intervalo_horas AS REAL) = 100
+      AND lower(trim(COALESCE(a.status, ''))) IN ('ativa', 'ativo', 'active')
+      AND NOT EXISTS (SELECT 1 FROM ctm_historico h
+        WHERE h.modulo = 'programa' AND h.registro_id = p.id AND h.acao = 'ARQUIVAR')
+  `).all<{ aeronave_id: string; item: string; intervalo_horas: number; ultima_execucao_horas: number | null; leitura: number | null }>()
+  const hoje = new Date().toISOString().slice(0, 10)
+  const porAeronave = new Map<string, { aeronave_id: string; item: string; minutos_restantes: number | null }>()
+  for (const linha of resultado.results) {
+    const saldo = prever(linha, false, linha.leitura, null, hoje).saldo
+    const anterior = porAeronave.get(linha.aeronave_id)
+    const minutos = saldo != null && Number.isFinite(saldo) ? Math.round(saldo * 60) : null
+    if (!anterior || minutos != null && minutos < (anterior.minutos_restantes ?? Infinity)) {
+      porAeronave.set(linha.aeronave_id, { aeronave_id: linha.aeronave_id, item: linha.item, minutos_restantes: minutos })
+    }
+  }
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({ inspecoes: [...porAeronave.values()] })
 })
 
 diarioBordoRoutes.get('/api/interno/diario-bordo/resumo', async c => {

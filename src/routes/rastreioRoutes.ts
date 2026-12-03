@@ -4,7 +4,7 @@ import { lerHistorico, registrarSinal, LIMITE_SINAL_S } from '../lib/rastreioHis
 import { validarPontosGps } from '../lib/gpsTripulante'
 import { authenticatedColaborador, requireFlightCrewOrOperationsWriteAccess, requireShareInternal } from '../lib/auth'
 import { checkRateLimit, clientIp } from '../lib/cache'
-import { buscarPosicoes, configurarProvedor, normalizarMatricula, provedorIndisponivel, type PosicaoAeronave } from '../lib/adsbProvider'
+import { buscarResultadoPosicoes, configurarProvedor, normalizarMatricula, type PosicaoAeronave } from '../lib/adsbProvider'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from '../lib/flightStatus'
 import { parseCoord } from '../lib/geo'
 
@@ -47,11 +47,11 @@ rastreioRoutes.get('/api/rastreio/aeronave/matricula/:matricula', async (c) => {
   configurarProvedor(c.env.ADSB_PROVIDER)
   try {
     const porHex = /^[0-9A-F]{6}$/.test(identificador)
-    const posicoes = await buscarPosicoes({
+    const { posicoes, disponivel } = await buscarResultadoPosicoes({
       hex: porHex ? [identificador] : [],
       matriculas: porHex ? [] : [identificador],
     })
-    if (provedorIndisponivel()) return c.json({ error: 'provedor_adsb_indisponivel' }, 503)
+    if (!disponivel) return c.json({ error: 'provedor_adsb_indisponivel' }, 503)
 
     const correspondentes = posicoes.filter((posicao) => porHex
       ? posicao.hex === identificador
@@ -132,11 +132,20 @@ export function statusOperacaoRastreio(statusBruto: string, rastreio: PosicaoAer
 /** Uma aeronave não pode alimentar dois agendamentos simultaneamente. Prioriza o horário mais próximo. */
 export function selecionarAgendamentosParaRastreio<T extends { id: string; aeronave_id: string | null; horario_previsto_agendamento: string | null; data_agendada: string }>(itens: T[], agora = Date.now()): T[] {
   const escolhidos = new Map<string, T>()
-  const distancia = (item: T) => Math.abs(Date.parse(item.horario_previsto_agendamento || `${item.data_agendada.slice(0, 10)}T12:00:00Z`) - agora)
+  const prioridade = (item: T) => {
+    const estado = 'status_bruto' in item ? String(item.status_bruto).trim().toLowerCase() : ''
+    if (['decolado', 'em_voo', 'em_rota'].includes(estado)) return 2
+    return Number(['acionado', ...STATUS_EM_SOLO].includes(estado))
+  }
+  const distancia = (item: T) => {
+    const inicio = Date.parse(item.horario_previsto_agendamento || `${String(item.data_agendada).slice(0, 10)}T15:00:00Z`)
+    return Number.isFinite(inicio) ? Math.abs(inicio - agora) : Infinity
+  }
   for (const item of itens) {
     const chave = item.aeronave_id || item.id
     const anterior = escolhidos.get(chave)
-    if (!anterior || distancia(item) < distancia(anterior)) escolhidos.set(chave, item)
+    if (!anterior || prioridade(item) > prioridade(anterior)
+      || (prioridade(item) === prioridade(anterior) && distancia(item) < distancia(anterior))) escolhidos.set(chave, item)
   }
   return [...escolhidos.values()]
 }
@@ -157,8 +166,9 @@ async function coordenadasPorIcao(db: D1Database, icaos: string[]): Promise<Map<
 /** Todas as pernas (da jornada principal) de cada solicitação, em ordem: jornada, depois número da perna. */
 async function buscarPernas(db: D1Database, solicitacaoIds: string[]): Promise<Map<string, Omit<PernaOperacao, 'origem_coord' | 'destino_coord'>[]>> {
   const porSolicitacao = new Map<string, Omit<PernaOperacao, 'origem_coord' | 'destino_coord'>[]>()
-  if (!solicitacaoIds.length) return porSolicitacao
-  const rows = await db.prepare(`
+  for (let i = 0; i < solicitacaoIds.length; i += 50) {
+    const lote = solicitacaoIds.slice(i, i + 50)
+    const rows = await db.prepare(`
     SELECT j.solicitacao_id, j.numero_jornada, p.id, p.numero, p.origem, p.destino, p.status,
       p.horario_ac, p.horario_dep, p.horario_pouso, p.horario_corte,
       p.horario_ac_user_id, p.horario_dep_user_id, p.horario_pouso_user_id, p.horario_corte_user_id,
@@ -172,26 +182,27 @@ async function buscarPernas(db: D1Database, solicitacaoIds: string[]): Promise<M
     LEFT JOIN user_profiles u_dep ON u_dep.id = p.horario_dep_user_id
     LEFT JOIN user_profiles u_pou ON u_pou.id = p.horario_pouso_user_id
     LEFT JOIN user_profiles u_cor ON u_cor.id = p.horario_corte_user_id
-    WHERE j.jornada_principal_id IS NULL AND j.solicitacao_id IN (${solicitacaoIds.map(() => '?').join(', ')})
-    ORDER BY j.solicitacao_id, j.numero_jornada, p.numero`).bind(...solicitacaoIds).all<any>()
-  for (const row of rows.results || []) {
-    const lista = porSolicitacao.get(row.solicitacao_id) || []
-    lista.push({
-      id: row.id, numero: row.numero, jornada_numero: row.numero_jornada,
-      origem: icao(row.origem), destino: icao(row.destino), status: String(row.status || 'programada'),
-      horario_ac: row.horario_ac || null, horario_dep: row.horario_dep || null,
-      horario_pouso: row.horario_pouso || null, horario_corte: row.horario_corte || null,
-      horario_ac_user_id: row.horario_ac_user_id || null, horario_dep_user_id: row.horario_dep_user_id || null,
-      horario_pouso_user_id: row.horario_pouso_user_id || null, horario_corte_user_id: row.horario_corte_user_id || null,
-      horario_ac_usuario_nome: row.horario_ac_usuario_nome || null, horario_dep_usuario_nome: row.horario_dep_usuario_nome || null,
-      horario_pouso_usuario_nome: row.horario_pouso_usuario_nome || null, horario_corte_usuario_nome: row.horario_corte_usuario_nome || null,
-    })
-    porSolicitacao.set(row.solicitacao_id, lista)
+    WHERE j.jornada_principal_id IS NULL AND j.solicitacao_id IN (${lote.map(() => '?').join(', ')})
+    ORDER BY j.solicitacao_id, j.numero_jornada, p.numero`).bind(...lote).all<any>()
+    for (const row of rows.results || []) {
+      const lista = porSolicitacao.get(row.solicitacao_id) || []
+      lista.push({
+        id: row.id, numero: row.numero, jornada_numero: row.numero_jornada,
+        origem: icao(row.origem), destino: icao(row.destino), status: String(row.status || 'programada'),
+        horario_ac: row.horario_ac || null, horario_dep: row.horario_dep || null,
+        horario_pouso: row.horario_pouso || null, horario_corte: row.horario_corte || null,
+        horario_ac_user_id: row.horario_ac_user_id || null, horario_dep_user_id: row.horario_dep_user_id || null,
+        horario_pouso_user_id: row.horario_pouso_user_id || null, horario_corte_user_id: row.horario_corte_user_id || null,
+        horario_ac_usuario_nome: row.horario_ac_usuario_nome || null, horario_dep_usuario_nome: row.horario_dep_usuario_nome || null,
+        horario_pouso_usuario_nome: row.horario_pouso_usuario_nome || null, horario_corte_usuario_nome: row.horario_corte_usuario_nome || null,
+      })
+      porSolicitacao.set(row.solicitacao_id, lista)
+    }
   }
   return porSolicitacao
 }
 
-export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?: string) {
+export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?: string, somenteColeta = false) {
   configurarProvedor(env.ADSB_PROVIDER)
   const db = env.SHARE_DB
   const aeronaveSchema = await db.prepare("SELECT name FROM pragma_table_info('aeronave')").all<{ name: string }>()
@@ -203,17 +214,37 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
   const jornadaDisponivel = await jornadaOperacionalDisponivel(db)
   const statusSql = statusAgendamentoComJornadaSql(jornadaDisponivel)
 
+  const hoje = "date('now', '-3 hours')"
+  const naData = (alias: 's' | 'v') => `date(${alias}.data_agendada) <= ${hoje}
+    AND date(${alias}.data_agendada, '+' || (max(COALESCE(${alias}.dias_duracao, 1), 1) - 1) || ' days') >= ${hoje}`
+  const pernasAindaEmOperacao = jornadaDisponivel ? `OR EXISTS (
+    SELECT 1 FROM jornadas_voo j
+    JOIN pernas_jornada_voo p ON p.jornada_id = j.id
+    WHERE j.solicitacao_id = s.id AND j.jornada_principal_id IS NULL
+      AND lower(trim(j.status)) NOT IN ('encerrada', 'cancelada')
+      AND p.horario_corte IS NULL AND lower(trim(p.status)) NOT IN ('cortado', 'cancelada')
+      AND datetime(COALESCE(p.horario_pouso, p.horario_dep, p.horario_ac)) >= datetime('now', '-36 hours')
+  )` : ''
   const rows = await db.prepare(`
     WITH base AS (
       SELECT s.*, ${statusSql} AS status_calc
       FROM solicitacoes_reserva_voo s
+      WHERE ${solicitacaoId ? 's.id = ?1' : 's.solicitacao_origem_id IS NULL AND s.excluida_em IS NULL'}
     )
-    SELECT s.id, s.numero_voo, s.status_calc AS status_bruto, s.aeronave_id,
+    SELECT s.id, s.numero_voo, s.solicitacao_origem_id, v.id AS vinculado_hoje, CASE WHEN ${naData('s')} THEN 1 ELSE 0 END AS agendamento_hoje,
+      v.origem AS origem_vinculada, v.destino AS destino_vinculado, v.horario_previsto_agendamento AS horario_vinculado,
+      s.status_calc AS status_bruto, s.aeronave_id,
       s.origem, s.destino, s.data_agendada, s.horario_previsto_agendamento, a.matricula_registro, a.modelo, ${colunaIcaoHex},
       COALESCE(hs.nome, cl.razao_social) AS cotista_nome,
       COALESCE(tp.nome_completo, fp.nome_completo) AS piloto_nome,
       COALESCE(tc.nome_completo, fc.nome_completo) AS copiloto_nome
     FROM base s
+    LEFT JOIN solicitacoes_reserva_voo v ON v.id = ${solicitacaoId ? 'NULL' : `(
+      SELECT v.id FROM solicitacoes_reserva_voo v
+      WHERE v.solicitacao_origem_id = s.id AND v.excluida_em IS NULL
+        AND lower(trim(v.status)) = 'aprovada' AND ${naData('v')}
+      ORDER BY v.data_agendada, v.horario_previsto_agendamento, v.criado_em, v.id LIMIT 1
+    )`}
     LEFT JOIN aeronave a ON a.id = s.aeronave_id
     LEFT JOIN hold_socios hs ON hs.id = s.socio_id
     LEFT JOIN cliente cl ON cl.id = s.cliente_id
@@ -221,38 +252,41 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     LEFT JOIN tripulacao_freelancer fp ON fp.id = s.piloto_id
     LEFT JOIN tripulacao tc ON tc.id = s.copiloto_id
     LEFT JOIN tripulacao_freelancer fc ON fc.id = s.copiloto_id
-    WHERE ${solicitacaoId ? 's.id = ?' : `
-      s.excluida_em IS NULL
-      AND s.solicitacao_origem_id IS NULL
-      AND s.status_calc IN ('aprovada', 'decolado', 'acionado', 'em_solo', 'em solo', 'pousado')
-      AND date(s.data_agendada) <= date('now')
-      AND date(s.data_agendada, '+' || max(COALESCE(s.dias_duracao, 1), 1) || ' days') >= date('now')`}
+    ${solicitacaoId ? '' : `WHERE s.status_calc IN ('aprovada', 'decolado', 'acionado', 'em_solo', 'em solo', 'pousado')
+      AND ((${naData('s')}) OR v.id IS NOT NULL ${pernasAindaEmOperacao})`}
     ORDER BY s.criado_em DESC`).bind(...(solicitacaoId ? [solicitacaoId] : [])).all<any>()
 
   const itens = rows.results || []
+  const idsOperacao = itens.map((item) => item.solicitacao_origem_id || item.id)
 
   // Pernas reais de cada operação: a perna é a referência de rota, não a solicitação
   const pernasPorSolicitacao = jornadaDisponivel
-    ? await buscarPernas(db, itens.map((item) => item.id))
+    ? await buscarPernas(db, [...new Set<string>(idsOperacao)])
     : new Map<string, Omit<PernaOperacao, 'origem_coord' | 'destino_coord'>[]>()
   // Uma perna anterior cortada não encerra um voo com outra perna ainda aberta.
   // O acesso por ID continua retornando todas as pernas, mesmo após o último corte.
   const itensParaRastreio = solicitacaoId
     ? itens
-    : itens.filter((item) => !vooFinalizadoPorCorte(pernasPorSolicitacao.get(item.id) || []))
-  const aeronavesRegistradas = solicitacaoId ? [] : ((await db.prepare(`
+    : itens.filter((item) => item.vinculado_hoje || !vooFinalizadoPorCorte(pernasPorSolicitacao.get(item.id) || []))
+  const aeronavesRegistradas = solicitacaoId || somenteColeta ? [] : ((await db.prepare(`
     SELECT a.id, a.matricula_registro, a.modelo, ${colunaIcaoHex}
     FROM aeronave a
     WHERE trim(COALESCE(a.matricula_registro, '')) <> ''
   `).all<{ id: string; matricula_registro: string; modelo: string | null; icao_hex: string | null }>()).results || [])
-  const coordenadas = await coordenadasPorIcao(db, [
-    ...itensParaRastreio.flatMap((item) => [icao(item.origem), icao(item.destino)]),
-    ...itensParaRastreio.flatMap((item) => (pernasPorSolicitacao.get(item.id) || []).flatMap((perna) => [perna.origem, perna.destino])),
+  const coordenadas = somenteColeta ? new Map<string, Coord | null>() : await coordenadasPorIcao(db, [
+    ...itensParaRastreio.flatMap((item) => [icao(item.origem), icao(item.destino), icao(item.origem_vinculada), icao(item.destino_vinculado)]),
+    ...itensParaRastreio.flatMap((item) => (pernasPorSolicitacao.get(item.solicitacao_origem_id || item.id) || []).flatMap((perna) => [perna.origem, perna.destino])),
   ])
 
-  const emVoo = solicitacaoId ? [] : selecionarAgendamentosParaRastreio(itensParaRastreio)
+  const emVoo = solicitacaoId ? [] : selecionarAgendamentosParaRastreio(itensParaRastreio.map(item => {
+    const pernas = pernasPorSolicitacao.get(item.id) || []
+    if (item.vinculado_hoje && (vooFinalizadoPorCorte(pernas) || (!item.agendamento_hoje && !pernas.length))) {
+      return { ...item, status_bruto: 'aprovada', horario_previsto_agendamento: item.horario_vinculado }
+    }
+    return item
+  }))
   const alvosRastreio = solicitacaoId ? emVoo : [...emVoo, ...aeronavesRegistradas]
-  const posicoes = await buscarPosicoes({
+  const { posicoes, disponivel } = await buscarResultadoPosicoes({
     hex: [...new Set(alvosRastreio.map((item) => item.icao_hex).filter(Boolean))],
     matriculas: [...new Set(alvosRastreio.map((item) => item.matricula_registro).filter(Boolean))],
   })
@@ -266,24 +300,29 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     const callsign = normalizarMatricula(item.callsign || '')
     if (callsign && matriculasEsperadas.has(callsign)) porChave.set(callsign, item)
   })
-  const indisponivel = provedorIndisponivel()
+  const indisponivel = !disponivel
 
   const selecionados = new Set(emVoo.map((item) => item.id))
   const voosAgendados = itensParaRastreio.map((item) => {
     const identificador = String(item.icao_hex || '').trim().toUpperCase()
     const matricula = String(item.matricula_registro || '').trim().toUpperCase()
-    const rastreio = selecionados.has(item.id) ? (porChave.get(identificador) || porChave.get(matricula.replace(/-/g, '')) || null) : null
-    const status = statusOperacaoRastreio(item.status_bruto, rastreio)
+    const rastreio = selecionados.has(item.id) ? (porChave.get(identificador) || porChave.get(normalizarMatricula(matricula)) || null) : null
+    const pernasOperacao = pernasPorSolicitacao.get(item.solicitacao_origem_id || item.id) || []
+    const rotaVinculada = item.vinculado_hoje && (vooFinalizadoPorCorte(pernasOperacao) || (!item.agendamento_hoje && !pernasOperacao.length))
+    const status = statusOperacaoRastreio(rotaVinculada ? 'aprovada' : item.status_bruto, rastreio)
     const semIdentificador = !/^[0-9A-F]{6}$/.test(identificador) && !matricula
 
-    const pernas: PernaOperacao[] = (pernasPorSolicitacao.get(item.id) || []).map((perna) => ({
+    const pernas: PernaOperacao[] = (item.solicitacao_origem_id ? pernasOperacao.filter(perna => perna.id === item.id) : pernasOperacao).map((perna) => ({
       ...perna,
       origem_coord: coordenadas.get(perna.origem) ?? null,
       destino_coord: coordenadas.get(perna.destino) ?? null,
     }))
-    const pernaAtual = pernas.find((perna) => !perna.horario_corte && !['cortado', 'cancelada'].includes(perna.status)) ?? pernas[pernas.length - 1] ?? null
-    const origem = pernaAtual?.origem || icao(item.origem) || null
-    const destino = pernaAtual?.destino || icao(item.destino) || null
+    const abertas = pernas.filter(perna => !perna.horario_corte && !['cortado', 'cancelada'].includes(perna.status.toLowerCase()))
+    const iniciadas = abertas.filter(perna => perna.horario_ac || perna.horario_dep)
+    const pernaAtual = iniciadas[iniciadas.length - 1] ?? abertas[0]
+      ?? (rotaVinculada ? null : pernas[pernas.length - 1]) ?? null
+    const origem = pernaAtual?.origem || icao(rotaVinculada ? item.origem_vinculada : item.origem) || null
+    const destino = pernaAtual?.destino || icao(rotaVinculada ? item.destino_vinculado : item.destino) || null
 
     return {
       id: item.id as string, sem_agendamento: false, data_agendada: item.data_agendada, status_agendamento: item.status_bruto, numero_voo: item.numero_voo || null, status, aeronave_id: item.aeronave_id || null,
@@ -293,6 +332,8 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       origem_coord: origem ? coordenadas.get(origem) ?? null : null,
       destino_coord: destino ? coordenadas.get(destino) ?? null : null,
       perna_atual: pernaAtual, pernas,
+      trilha_id: pernaAtual?.id ?? (rotaVinculada ? item.vinculado_hoje as string : item.id as string),
+      operacao_id: (item.solicitacao_origem_id || item.id) as string,
       horario_previsto_agendamento: item.horario_previsto_agendamento || null,
       cotista_nome: item.cotista_nome || null, piloto_nome: item.piloto_nome || null, copiloto_nome: item.copiloto_nome || null,
       rastreio, rastreio_status: statusRastreio(rastreio, semIdentificador, indisponivel),
@@ -304,7 +345,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     if (aeronavesComOperacao.has(aeronave.id)) return []
     const identificador = String(aeronave.icao_hex || '').trim().toUpperCase()
     const matricula = String(aeronave.matricula_registro || '').trim().toUpperCase()
-    const rastreio = (identificador && porChave.get(identificador)) || porChave.get(matricula.replace(/-/g, '')) || null
+    const rastreio = (identificador && porChave.get(identificador)) || porChave.get(normalizarMatricula(matricula)) || null
     if (!rastreio || rastreio.visto_ha_s === null || rastreio.visto_ha_s < 0 || rastreio.visto_ha_s > LIMITE_SINAL_S) return []
     const status = rastreio.no_solo ? 'em_solo' : rastreio.visto_ha_s <= 30 ? 'em_voo' : 'aguardando'
     return [{
@@ -313,7 +354,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       matricula_registro: aeronave.matricula_registro, modelo: aeronave.modelo || null, icao_hex: aeronave.icao_hex || null,
       origem: null, destino: null, origem_coord: null, destino_coord: null,
       horario_previsto_agendamento: null, cotista_nome: null, piloto_nome: null, copiloto_nome: null,
-      perna_atual: null, pernas: [], rastreio,
+      perna_atual: null, pernas: [], rastreio, trilha_id: null, operacao_id: null,
       rastreio_status: statusRastreio(rastreio, false, indisponivel), fonte_rastreio: rastreio.fonte,
     }]
   })
@@ -321,26 +362,32 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
 
   const completos = []
   for (const voo of voos) {
-    const anterior = voo.sem_agendamento
-      ? { trilha: [], eventos: [], disponivel: false }
-      : await lerHistorico(db, voo.id)
-    const apenasEstacionado = voo.status === 'aguardando' && voo.rastreio?.no_solo && !anterior.trilha.length
-    if (!solicitacaoId && selecionados.has(voo.id) && !apenasEstacionado) {
+    let gravacaoRastreio: 'indisponivel' | null = null
+    if (!solicitacaoId && selecionados.has(voo.id) && voo.trilha_id && voo.operacao_id) {
       try {
-        await registrarSinal(db, voo.id, voo.perna_atual?.id ?? voo.id, voo.rastreio, indisponivel)
+        const estacionadoAntesDoVoo = voo.status === 'aguardando' && voo.rastreio?.no_solo
+        const sinal = estacionadoAntesDoVoo && !await db.prepare(
+          'SELECT 1 FROM rastreio_posicoes WHERE solicitacao_id = ?1 AND trilha_id = ?2 LIMIT 1',
+        ).bind(voo.operacao_id, voo.trilha_id).first() ? null : voo.rastreio
+        await registrarSinal(db, voo.operacao_id, voo.trilha_id, sinal, indisponivel)
       } catch (erro) {
-        console.warn('[rastreio] falha ao registrar sinal', erro instanceof Error ? erro.message : erro)
+        gravacaoRastreio = 'indisponivel'
+        console.warn('[rastreio] falha ao registrar sinal', voo.id, erro instanceof Error ? erro.message : erro)
       }
     }
-    const historico = !solicitacaoId && selecionados.has(voo.id) && !apenasEstacionado ? await lerHistorico(db, voo.id) : anterior
-    completos.push({ ...voo, trilha: historico.trilha, eventos_rastreio: historico.eventos, historico_disponivel: historico.disponivel })
+    if (somenteColeta) continue
+    const historico = voo.operacao_id
+      ? await lerHistorico(db, voo.operacao_id, voo.id !== voo.operacao_id ? voo.id : undefined)
+      : { trilha: [], eventos: [], disponivel: false }
+    completos.push({ ...voo, trilha: historico.trilha, eventos_rastreio: historico.eventos,
+      historico_disponivel: historico.disponivel, gravacao_rastreio: gravacaoRastreio })
   }
   return completos
 }
 
-/** Coleta independente de páginas abertas. O cron usa a mesma seleção do painel. */
+/** O cron persiste as posições sem carregar o mapa nem reler as trilhas completas. */
 export async function coletarRastreioAgendado(env: RastreioBindings) {
-  await carregarVoosRastreio(env)
+  await carregarVoosRastreio(env, undefined, true)
 }
 
 rastreioRoutes.get('/api/interno/voos-em-operacao', async (c) => {
@@ -380,14 +427,14 @@ rastreioRoutes.get('/api/colaborador/meus-voos/:id/acompanhamento', async c => {
   let indisponivel = false
   if (atual) {
     try {
-      const rows = await buscarPosicoes({ hex: voo.icao_hex ? [voo.icao_hex] : [], matriculas: voo.matricula_registro ? [voo.matricula_registro] : [] })
-      posicao = rows.find(p => (voo.icao_hex && p.hex.toUpperCase() === voo.icao_hex.toUpperCase())
+      const { posicoes, disponivel } = await buscarResultadoPosicoes({ hex: voo.icao_hex ? [voo.icao_hex] : [], matriculas: voo.matricula_registro ? [voo.matricula_registro] : [] })
+      posicao = posicoes.find(p => (voo.icao_hex && p.hex.toUpperCase() === voo.icao_hex.toUpperCase())
         || (voo.matricula_registro && normalizarMatricula(p.matricula || p.callsign || '') === normalizarMatricula(voo.matricula_registro))) || null
-      indisponivel = provedorIndisponivel()
+      indisponivel = !disponivel
     } catch { indisponivel = true }
   }
   const idade = posicao?.visto_ha_s
-  const observado = idade != null && idade >= 0 ? new Date(agora - idade * 1000).toISOString() : null
+  const observado = idade != null && idade >= 0 ? new Date(posicao?.observado_em_ms ?? (Date.now() - idade * 1000)).toISOString() : null
   return c.json({ ...voo, rastreio: posicao, rastreio_status: atual ? statusRastreio(posicao, false, indisponivel) : 'historico', observado_em: observado, consultado_em: new Date(agora).toISOString() })
 })
 
