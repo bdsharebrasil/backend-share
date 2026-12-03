@@ -392,11 +392,17 @@ portalRoutes.get('/api/portal/contexto', async c => {
   return c.json(contexto)
 })
 
-portalRoutes.get('/api/portal/financeiro', async c => {
-  const user = await portalSession(c)
-  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
   const participantId = user.cliente_id || user.socio_id
-  const ownedAircraftFilter = user.cliente_id ? 'ca.cliente_id = ?1' : 'ca.socio_id = ?1'
+  const ownedAircraftFilter = user.cliente_id ? 'ca.cliente_id = ?1' : 'r.socio_id = ?1'
+  const pagoEfetivo = `CASE WHEN pagamentos.rateio_id IS NOT NULL THEN pagamentos.valor_pago_centavos
+    WHEN COALESCE(r.valor_pago_real_centavos, 0) > 0 THEN r.valor_pago_real_centavos
+    WHEN UPPER(TRIM(COALESCE(r.status, ''))) IN ('PAGO', 'REEMBOLSADO', 'PAGO_DIRETAMENTE')
+      THEN r.valor_rateado_centavos
+    ELSE 0 END`
+  const valorPago = `MIN(MAX(COALESCE(${pagoEfetivo}, 0), 0), MAX(COALESCE(r.valor_rateado_centavos, 0), 0))`
+  const statusPagamento = `CASE WHEN ${valorPago} >= COALESCE(r.valor_rateado_centavos, 0) THEN 'PAGO'
+                          WHEN ${valorPago} > 0 THEN 'PAGO_PARCIAL' ELSE 'EM_ABERTO' END`
   const paymentTable = parcelasDoRateio(user.cliente_id ? 'rateio_despesas' : 'rateio_hold')
   const paymentTotals = `LEFT JOIN (
     SELECT rateio_id,
@@ -407,49 +413,52 @@ portalRoutes.get('/api/portal/financeiro', async c => {
   const query = user.cliente_id
     ? `SELECT r.id, r.aeronave_id, r.data_emissao, r.data_vencimento, r.data_pagamento,
           r.descricao_despesa, r.categoria_nome, r.valor_rateado_centavos,
-          COALESCE(pagamentos.valor_pago_centavos, r.valor_pago_real_centavos, 0) AS valor_pago_real_centavos,
-          CASE WHEN pagamentos.rateio_id IS NOT NULL
-                 THEN CASE WHEN pagamentos.valor_pago_centavos >= r.valor_rateado_centavos THEN 'PAGO'
-                           WHEN pagamentos.valor_pago_centavos > 0 THEN 'PAGO_PARCIAL' ELSE 'EM_ABERTO' END
-                 WHEN COALESCE(r.valor_pago_real_centavos, 0) >= r.valor_rateado_centavos
-                   OR UPPER(COALESCE(r.status, '')) IN ('PAGO', 'REEMBOLSADO', 'PAGO_DIRETAMENTE')
-                 THEN 'PAGO' ELSE 'EM_ABERTO' END AS status,
+          ${valorPago} AS valor_pago_real_centavos,
+          ${statusPagamento} AS status,
           'CLIENTE' AS tipo, a.matricula_registro
        FROM rateio_despesas r
        INNER JOIN cotista_aeronave ca ON ca.id = r.cotista_id
        LEFT JOIN aeronave a ON a.id = r.aeronave_id
        ${paymentTotals}
-      WHERE ${ownedAircraftFilter} AND UPPER(COALESCE(r.status, '')) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
+      WHERE ${ownedAircraftFilter} AND UPPER(TRIM(COALESCE(r.status, ''))) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
       ORDER BY date(r.data_emissao) DESC, r.id DESC`
     : `SELECT r.id, r.aeronave_id, r.data_emissao, r.data_vencimento, r.data_pagamento,
           r.descricao_despesa, r.categoria_nome, r.valor_rateado_centavos,
-          COALESCE(pagamentos.valor_pago_centavos, r.valor_pago_real_centavos, 0) AS valor_pago_real_centavos,
-          CASE WHEN pagamentos.rateio_id IS NOT NULL
-                 THEN CASE WHEN pagamentos.valor_pago_centavos >= r.valor_rateado_centavos THEN 'PAGO'
-                           WHEN pagamentos.valor_pago_centavos > 0 THEN 'PAGO_PARCIAL' ELSE 'EM_ABERTO' END
-                 WHEN COALESCE(r.valor_pago_real_centavos, 0) >= r.valor_rateado_centavos
-                   OR UPPER(COALESCE(r.status, '')) IN ('PAGO', 'REEMBOLSADO', 'PAGO_DIRETAMENTE')
-                 THEN 'PAGO' ELSE 'EM_ABERTO' END AS status,
+          ${valorPago} AS valor_pago_real_centavos,
+          ${statusPagamento} AS status,
           'HOLDING' AS tipo, a.matricula_registro
        FROM rateio_hold r
        INNER JOIN hold_socios hs ON hs.id = r.socio_id
-       INNER JOIN cotista_aeronave ca ON ca.socio_id = hs.id AND ca.aeronave_id = r.aeronave_id
        LEFT JOIN aeronave a ON a.id = r.aeronave_id
        ${paymentTotals}
-      WHERE ${ownedAircraftFilter} AND UPPER(COALESCE(r.status, '')) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
+      WHERE ${ownedAircraftFilter}
+        AND EXISTS (SELECT 1 FROM cotista_aeronave ca WHERE ca.socio_id = hs.id AND ca.aeronave_id = r.aeronave_id)
+        AND UPPER(TRIM(COALESCE(r.status, ''))) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
       ORDER BY date(r.data_emissao) DESC, r.id DESC`
-  const result = await c.env.SHARE_DB.prepare(query).bind(participantId).all<Record<string, unknown>>()
-  const despesas = result.results || []
-  const resumo = despesas.reduce<{ totalCentavos: number; pagoCentavos: number; abertas: number; pagas: number }>((acc, row) => {
+  const result = await db.prepare(query).bind(participantId).all<Record<string, unknown>>()
+  return result.results || []
+}
+
+function resumirDespesasPortal(despesas: Record<string, unknown>[], mes?: string) {
+  const inicial = { totalCentavos: 0, pagoCentavos: 0, abertas: 0, pagas: 0, mesCentavos: 0 }
+  const resumo = despesas.reduce<typeof inicial>((acc, row) => {
     const esperado = Number(row.valor_rateado_centavos || 0)
-    const pago = Number(row.valor_pago_real_centavos || 0)
     acc.totalCentavos += esperado
-    acc.pagoCentavos += Math.min(pago, esperado)
-    if (String(row.status).toUpperCase() === 'PAGO') acc.pagas += 1
-    else acc.abertas += 1
+    acc.pagoCentavos += Number(row.valor_pago_real_centavos || 0)
+    if (row.status === 'PAGO') acc.pagas++
+    else acc.abertas++
+    if (mes && String(row.data_emissao || '').slice(0, 7) === mes) acc.mesCentavos += esperado
     return acc
-  }, { totalCentavos: 0, pagoCentavos: 0, abertas: 0, pagas: 0 })
-  return c.json({ tipo: user.cliente_id ? 'CLIENTE' : 'HOLDING', despesas, resumo: { ...resumo, abertoCentavos: resumo.totalCentavos - resumo.pagoCentavos } })
+  }, inicial)
+  return { ...resumo, abertoCentavos: resumo.totalCentavos - resumo.pagoCentavos }
+}
+
+portalRoutes.get('/api/portal/financeiro', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  const despesas = await despesasFinanceirasPortal(c.env.SHARE_DB, user)
+  const { mesCentavos: _mesCentavos, ...resumo } = resumirDespesasPortal(despesas)
+  return c.json({ tipo: user.cliente_id ? 'CLIENTE' : 'HOLDING', despesas, resumo })
 })
 
 // Indicadores financeiros consolidados: somente para a aeronave do vínculo autenticado.
@@ -579,15 +588,12 @@ portalRoutes.get('/api/portal/overview', async c => {
   const user = await portalSession(c)
   if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
   const today = new Date().toISOString().slice(0, 10)
-  const inicioMes = `${today.slice(0, 8)}01`
+  const podeAgendar = portalHasFeature(user, 'agendamento')
+  const podeVerFinanceiro = portalHasFeature(user, 'financeiro')
   const rateioTable = user.cliente_id ? 'rateio_despesas' : 'rateio_hold'
-  const rateioJoin = user.cliente_id
-    ? 'JOIN cotista_aeronave ca ON ca.id = r.cotista_id'
-    : 'JOIN cotista_aeronave ca ON ca.socio_id = r.socio_id AND ca.aeronave_id = r.aeronave_id'
-  const rateioOwner = user.cliente_id ? '(ca.cliente_id = ?1 OR ca.socio_id = ?2)' : '(ca.socio_id = ?1 OR ca.socio_id = ?2)'
   const recenteRateioJoin = user.cliente_id ? 'JOIN cotista_aeronave rca ON rca.id = r.cotista_id' : 'JOIN cotista_aeronave rca ON rca.socio_id = r.socio_id AND rca.aeronave_id = r.aeronave_id'
   const recenteRateioOwner = user.cliente_id ? '(rca.cliente_id = ?1 OR rca.socio_id = ?2)' : '(rca.socio_id = ?1 OR rca.socio_id = ?2)'
-  const [proximoVoo, voosRecentes, rateios] = await Promise.all([
+  const [proximoVoo, voosRecentes, despesas] = await Promise.all([
     c.env.SHARE_DB.prepare(`SELECT s.id, s.aeronave_id, s.origem, s.destino, s.data_agendada, s.horario_previsto_agendamento, s.status, a.matricula_registro
       FROM solicitacoes_reserva_voo s JOIN cotista_aeronave ca ON ca.aeronave_id = s.aeronave_id LEFT JOIN aeronave a ON a.id = s.aeronave_id
      WHERE (ca.cliente_id = ?1 OR ca.socio_id = ?2) AND date(s.data_agendada) >= date(?3)
@@ -599,29 +605,15 @@ portalRoutes.get('/api/portal/overview', async c => {
             AND ${recenteRateioOwner}), 0) AS custo_centavos
       FROM lancamentos_diario_bordo l JOIN cotista_aeronave ca ON ca.aeronave_id = l.aeronave_id LEFT JOIN aeronave a ON a.id = l.aeronave_id
      WHERE (ca.cliente_id = ?1 OR ca.socio_id = ?2) ORDER BY date(l.data_registro) DESC, l.id DESC LIMIT 3`).bind(user.cliente_id, user.socio_id).all<Record<string, unknown>>(),
-    c.env.SHARE_DB.prepare(`SELECT r.valor_rateado_centavos, r.valor_pago_real_centavos, r.status, r.data_emissao
-      FROM ${rateioTable} r ${rateioJoin}
-     WHERE ${rateioOwner} AND UPPER(COALESCE(r.status, '')) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')`).bind(user.cliente_id, user.socio_id).all<Record<string, unknown>>()
+    podeVerFinanceiro ? despesasFinanceirasPortal(c.env.SHARE_DB, user) : [],
   ])
-  const resumo = (rateios.results || []).reduce<{ totalCentavos: number; pagoCentavos: number; mesCentavos: number; abertas: number; pagas: number }>((acc, row) => {
-    const esperado = Number(row.valor_rateado_centavos || 0)
-    const pago = Math.min(Number(row.valor_pago_real_centavos || 0), esperado)
-    acc.totalCentavos += esperado
-    acc.pagoCentavos += pago
-    if (pago >= esperado || ['PAGO', 'REEMBOLSADO'].includes(String(row.status || '').toUpperCase())) acc.pagas += 1
-    else acc.abertas += 1
-    if (String(row.data_emissao || '').slice(0, 7) === inicioMes.slice(0, 7)) acc.mesCentavos += esperado
-    return acc
-  }, { totalCentavos: 0, pagoCentavos: 0, mesCentavos: 0, abertas: 0, pagas: 0 })
-  const podeAgendar = portalHasFeature(user, 'agendamento')
-  const podeVerFinanceiro = portalHasFeature(user, 'financeiro')
-  const financeiroVazio = { totalCentavos: 0, pagoCentavos: 0, mesCentavos: 0, abertas: 0, pagas: 0, abertoCentavos: 0 }
+  const resumo = resumirDespesasPortal(despesas, today.slice(0, 7))
   return c.json({
     proximoVoo: podeAgendar ? proximoVoo : null,
     voosRecentes: podeAgendar ? (voosRecentes.results || []).map(row => ({
       ...row, custo_centavos: podeVerFinanceiro ? row.custo_centavos : 0,
     })) : [],
-    resumo: podeVerFinanceiro ? { ...resumo, abertoCentavos: resumo.totalCentavos - resumo.pagoCentavos } : financeiroVazio,
+    resumo,
     manutencao: { mensagem: 'Consulte a área de Manutenções para ver os registros disponíveis.' },
   })
 })
