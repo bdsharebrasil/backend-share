@@ -1138,7 +1138,7 @@ function holdingAllocationStatements(
       data_vencimento: nullableText(command.data_vencimento ?? command.vencimento),
       periodicidade: nullableText(command.periodicidade),
       // rateio_hold.categoria_id referencia categoria_movimentacao_cliente.
-      categoria_id: nullableText(command.categoria_cliente_id),
+      categoria_id: nullableText(command.categoria_cliente_id ?? command.categoria_id),
       categoria_nome: nullableText(
         command.categoria_nome ?? command.categoria,
       ),
@@ -1334,11 +1334,14 @@ export async function createExpense(
           fornecedor_nome: nullableText(command.fornecedor_nome ?? command.fornecedor),
           fornecedor_id: nullableText(command.fornecedor_id),
           // movimentos_holding.categoria_id referencia categoria_movimentacao_cliente.
-          categoria_id: nullableText(command.categoria_cliente_id),
+          categoria_id: nullableText(command.categoria_cliente_id ?? command.categoria_id),
           categoria_nome: nullableText(
             command.categoria_nome ?? command.categoria,
           ),
           grupo_categoria: nullableText(command.grupo_categoria),
+          ...Object.fromEntries(['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4', 'numero_voo', 'origem_tipo', 'origem_id']
+            .filter((campo) => schema.get('movimentos_holding')?.has(campo))
+            .map((campo) => [campo, nullableText(command[campo])])),
           colaborador_id: nullableText(command.colaborador_id),
           fluxo: 'SAIDA',
           tipo_caixa: 'HOLD',

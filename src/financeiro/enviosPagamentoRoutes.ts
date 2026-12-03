@@ -173,7 +173,7 @@ enviosPagamentoRoutes.get('/envios-pagamento/opcoes', async (c) => {
     read('SELECT * FROM fornecedores_combustivel ORDER BY nome_cidade, nome_fornecedor'),
     read('SELECT id, matricula_registro, fabricante, modelo FROM aeronave ORDER BY matricula_registro'),
     read("SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino FROM solicitacoes_reserva_voo s WHERE NULLIF(TRIM(s.numero_voo), '') IS NOT NULL AND s.id = (SELECT s2.id FROM solicitacoes_reserva_voo s2 WHERE s2.numero_voo = s.numero_voo AND s2.aeronave_id = s.aeronave_id ORDER BY date(s2.data_agendada) DESC, s2.id DESC LIMIT 1) ORDER BY date(s.data_agendada) DESC, s.numero_voo"),
-    read('SELECT id, nome, grupo_categoria, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM categoria_movimentacao_share ORDER BY nome'),
+    read('SELECT id, nome, grupo_categoria FROM categoria_movimentacao_share ORDER BY nome'),
     read('SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM categoria_movimentacao_cliente ORDER BY nome'),
   ])
   return c.json({ fornecedores, fornecedores_combustivel: fornecedoresCombustivel, aeronaves, voos, categorias, categorias_cliente: categoriasCliente })
