@@ -17,8 +17,29 @@ function exigir(condicao, erro) {
   return `SELECT CASE WHEN (${condicao}) THEN 1 ELSE json('${erro}') END;`
 }
 
-export function planejarMigracao(consultar, remover = false) {
+// DROP TABLE não remove gatilhos definidos na tabela de rateio. Repare apenas
+// a ponte conhecida de transição, sem apagar histórico ou recriar o legado.
+export function planejarCorrecaoGatilhos(consultar) {
   const comandos = []
+  const normalizar = sql => sql.toLowerCase().replace(/["`\[\]\s;]/g, '')
+  for (const [rateio, legado] of dominios) {
+    if (consultar(`PRAGMA table_info(${legado})`).length) continue
+    const nome = `transicao_${legado}_rateio`
+    const esperado = `CREATE TRIGGER ${nome} BEFORE DELETE ON ${rateio} BEGIN DELETE FROM ${legado} WHERE rateio_id=OLD.id; END;`
+    const gatilhos = consultar(`SELECT name, sql FROM sqlite_master WHERE type='trigger'
+      AND instr(lower(sql), '${legado}') > 0`)
+    for (const gatilho of gatilhos) {
+      if (gatilho.name !== nome || normalizar(gatilho.sql) !== normalizar(esperado)) {
+        throw new Error(`Gatilho com referência ao legado ausente exige revisão: ${gatilho.name}`)
+      }
+      comandos.push(`DROP TRIGGER IF EXISTS ${identificador(nome)};`)
+    }
+  }
+  return comandos.join('\n')
+}
+
+export function planejarMigracao(consultar, remover = false) {
+  const comandos = [planejarCorrecaoGatilhos(consultar)]
   if (!remover && !consultar('PRAGMA table_info(financeiro_baixa_revisoes)').length) {
     comandos.push('CREATE TABLE IF NOT EXISTS financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);')
   }
@@ -86,13 +107,15 @@ export function planejarMigracao(consultar, remover = false) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const [modo, alvo] = process.argv.slice(2)
-  if (!['preparar', 'remover-legado'].includes(modo) || !['--local', '--remote'].includes(alvo)) {
-    throw new Error('Uso: node scripts/migrar-baixas-rateio.mjs preparar|remover-legado --local|--remote')
+  if (!['preparar', 'remover-legado', 'reparar-gatilhos'].includes(modo) || !['--local', '--remote'].includes(alvo)) {
+    throw new Error('Uso: node scripts/migrar-baixas-rateio.mjs preparar|remover-legado|reparar-gatilhos --local|--remote')
   }
   const wrangler = fileURLToPath(new URL('../node_modules/.bin/wrangler', import.meta.url))
   const executar = args => execFileSync(wrangler, ['d1', 'execute', 'bd_sharebrasil', alvo, ...args], { encoding: 'utf8' })
   const consultar = sql => JSON.parse(executar(['--json', '--command', sql]))[0].results
-  const sql = planejarMigracao(consultar, modo === 'remover-legado')
+  const sql = modo === 'reparar-gatilhos'
+    ? planejarCorrecaoGatilhos(consultar)
+    : planejarMigracao(consultar, modo === 'remover-legado')
   if (sql) {
     const dir = mkdtempSync(join(tmpdir(), 'baixas-rateio-'))
     try {
