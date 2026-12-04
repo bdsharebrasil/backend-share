@@ -15,7 +15,8 @@ const leitura = () => ({ nomeColaborador:'ANA MARIA SILVA',cpf:null,matricula:'1
   rubricas:[{codigo:'1',descricao:'Salário',referencia:'30 dias',vencimentosCentavos:500000,descontosCentavos:null},
     {codigo:'2',descricao:'Desconto',referencia:null,vencimentosCentavos:null,descontosCentavos:50000}],
   camposAdicionais:[{rotulo:'Cargo',valor:'Administrativo'}],avisos:[],rotuloPagamento:'SALARIO' })
-const anexo='/api/financeiro/pagamentos-folha/anexos?key=financeiro/pagamentos-folha/empresa/2026/12/emp/holerite/abc.pdf'
+const respostaGemini = dados => Response.json({candidates:[{finishReason:'STOP',content:{parts:[{text:JSON.stringify(dados)}]}}]})
+const anexo='/api/financeiro/pagamentos-folha/anexos?key=financeiro/pagamentos-folha/de09adbe-953a-45eb-b5a1-c24656b59b77/2026/12/emp/holerite/abc.pdf'
 const payload=(extra={})=>({user_id:'emp',ano:2026,mes:12,data_pagamento:null,conta_pagamento_id:null,
   observacoes:null,holerite_url:anexo,holerite_dados:leitura(),comprovante_url:null,
   itens:[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:450000}],idempotency_key:'folha-teste',...extra})
@@ -23,13 +24,13 @@ const payload=(extra={})=>({user_id:'emp',ano:2026,mes:12,data_pagamento:null,co
 function banco() {
   const sqlite=new DatabaseSync(':memory:')
   sqlite.exec(`PRAGMA foreign_keys=ON;
-    CREATE TABLE empresa(id TEXT PRIMARY KEY); INSERT INTO empresa VALUES('empresa');
+    CREATE TABLE empresa(id TEXT PRIMARY KEY); INSERT INTO empresa VALUES('de09adbe-953a-45eb-b5a1-c24656b59b77');
     CREATE TABLE user_profiles(id TEXT PRIMARY KEY,nome_completo TEXT,nome_exibicao TEXT,status TEXT,tipo_user TEXT);
     INSERT INTO user_profiles VALUES('admin','Gestor Teste',NULL,'ATIVO','admin'),('rh','Pessoa RH',NULL,'ATIVO','rh'),('emp','Ana Maria Silva',NULL,'ATIVO','colaborador');
     CREATE TABLE usuarios_funcoes(user_id TEXT,funcao TEXT);
     CREATE TABLE contratos_trabalho(user_id TEXT,empresa_id TEXT,status TEXT);
     CREATE TABLE usuarios_empresas(usuario_id TEXT,empresa_id TEXT,status TEXT);
-    INSERT INTO usuarios_empresas VALUES('admin','empresa','ATIVO'),('rh','empresa','ATIVO'),('emp','empresa','ATIVO');
+    INSERT INTO usuarios_empresas VALUES('admin','de09adbe-953a-45eb-b5a1-c24656b59b77','ATIVO'),('rh','de09adbe-953a-45eb-b5a1-c24656b59b77','ATIVO'),('emp','de09adbe-953a-45eb-b5a1-c24656b59b77','ATIVO');
     CREATE TABLE contas_bancarias(id TEXT PRIMARY KEY,ativo INTEGER,tipo_caixa TEXT);
     INSERT INTO contas_bancarias VALUES('banco',1,'SHARE'),('holding',1,'HOLDING');
     CREATE TABLE pagamentos_folha(id TEXT PRIMARY KEY,empresa_id TEXT REFERENCES empresa(id),folha_id TEXT,user_id TEXT REFERENCES user_profiles(id),
@@ -50,7 +51,7 @@ function banco() {
     async all(){return {results:sqlite.prepare(sql).all(...args)}},async run(){return {meta:sqlite.prepare(sql).run(...args)}}}},
     async batch(statements){sqlite.exec('BEGIN');try{const result=[];for(const s of statements)result.push(await s.run());sqlite.exec('COMMIT');return result}catch(e){sqlite.exec('ROLLBACK');throw e}}}
   const app=new Hono().use('*',async(c,next)=>{c.set('userId',c.req.header('x-actor')||'admin');await next()}).route('/',pagamentosFolhaRoutes)
-  const env={SHARE_DB:db,ANTHROPIC_API_KEY:'chave-sintetica',CACHE_KV:{},RATE_LIMITER:{idFromName:x=>x,get:()=>({fetch:async()=>Response.json({allowed:true})})}}
+  const env={SHARE_DB:db,GEMINI_API_KEY:'chave-sintetica',CACHE_KV:{},RATE_LIMITER:{idFromName:x=>x,get:()=>({fetch:async()=>Response.json({allowed:true})})}}
   const post=(body,actor='admin')=>app.request('/pagamentos-folha',{method:'POST',headers:{authorization:'Bearer teste','content-type':'application/json','x-actor':actor},body:JSON.stringify(body)},env)
   return {sqlite,app,env,post}
 }
@@ -65,12 +66,16 @@ test('leitura conserva rubricas/bases sem somar FGTS aos descontos; divergência
 })
 test('leitura de PDF/imagem usa o conteúdo correto e rejeita resposta truncada',async()=>{
   for(const mime of ['application/pdf','image/png']){
-    const dados=await extrairHolerite(new TextEncoder().encode('documento fictício').buffer,mime,'chave',async(_url,options)=>{
-      const body=JSON.parse(options.body);assert.equal(body.messages[0].content[0].type,mime==='application/pdf'?'document':'image')
-      return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})
+    const dados=await extrairHolerite(new TextEncoder().encode('documento fictício').buffer,mime,'chave',async(url,options)=>{
+      assert.equal(url,'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent')
+      assert.equal(options.headers['x-goog-api-key'],'chave')
+      const body=JSON.parse(options.body);assert.equal(body.contents[0].parts[0].inlineData.mimeType,mime)
+      assert.equal(new TextDecoder().decode(Uint8Array.from(atob(body.contents[0].parts[0].inlineData.data),c=>c.charCodeAt(0))),'documento fictício')
+      assert.equal(body.generationConfig.responseFormat.text.mimeType,'APPLICATION_JSON')
+      return respostaGemini(leitura())
     });assert.equal(dados.nomeColaborador,'ANA MARIA SILVA')
   }
-  await assert.rejects(()=>extrairHolerite(new ArrayBuffer(1),'application/pdf','chave',async()=>Response.json({stop_reason:'max_tokens'})),/incompleta/)
+  await assert.rejects(()=>extrairHolerite(new ArrayBuffer(1),'application/pdf','chave',async()=>Response.json({candidates:[{finishReason:'MAX_TOKENS'}]})),/incompleta/)
 })
 test('anexar holerite não dá baixa: registro padrão fica pendente e preserva dados completos',async()=>{
   const {sqlite,post}=banco();try{
@@ -133,7 +138,7 @@ test('13º quitado atualiza a parcela e bloqueia mudança posterior; novos rótu
 test('OCR autenticado valida identidade e formato sem criar pagamento nem enviar a terceiros não configurados',async()=>{
   const {sqlite,app,env}=banco();const original=globalThis.fetch;let chamadas=0
   try{
-    globalThis.fetch=async()=>{chamadas++;return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})}
+    globalThis.fetch=async()=>{chamadas++;return respostaGemini(leitura())}
     const executar=(nome,mime,actor='admin')=>{const form=new FormData();form.append('arquivo',new Blob([nome],{type:mime}),'holerite.pdf');form.append('user_id','emp');return app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste','x-actor':actor},body:form},env)}
     assert.equal((await executar('%PDF-1.7\nconteudo sintetico','application/pdf')).status,200)
     assert.equal(chamadas,1);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
@@ -164,27 +169,27 @@ test('uma baixa concorrente impede edição parcial ou inclusão de novos itens 
   }finally{sqlite.close()}
 })
 
-test('duas empresas sem vínculos: seleção explícita permite ler, anexar e registrar sem inventar vínculo', async () => {
+test('duas empresas sem vínculos: usa Share automaticamente para ler, anexar e registrar sem inventar vínculo', async () => {
   const {sqlite,app,env,post}=banco(); const original=globalThis.fetch
   try {
     sqlite.exec("INSERT INTO empresa VALUES('outra'); DELETE FROM usuarios_empresas;")
     const headers={authorization:'Bearer teste'}
     const listagem=await app.request('/pagamentos-folha?ano=2026&mes=12',{headers},env)
     const opcoes=await listagem.json()
-    assert.equal(opcoes.empresas.length,2); assert.equal(opcoes.empresa_id,null); assert.equal(opcoes.pagamentos.length,0)
-    globalThis.fetch=async()=>Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})
-    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7\nsintetico'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp');form.append('empresa_id','empresa')
+    assert.equal(opcoes.empresas.length,1); assert.equal(opcoes.empresa_id,'de09adbe-953a-45eb-b5a1-c24656b59b77'); assert.equal(opcoes.pagamentos.length,0)
+    globalThis.fetch=async()=>respostaGemini(leitura())
+    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7\nsintetico'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp')
     const ocr=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers,body:form},env)
     assert.equal(ocr.status,200,await ocr.text())
     const objetos=new Map();env.SHARE_FILES={put:async(key,bytes,options)=>objetos.set(key,{body:bytes,...options}),get:async key=>objetos.get(key)}
     form.append('tipo','holerite');form.append('ano','2026');form.append('mes','12')
     const upload=await app.request('/pagamentos-folha/anexos',{method:'POST',headers,body:form},env)
     assert.equal(upload.status,201); const {url}=await upload.json()
-    assert.match(decodeURIComponent(url),/empresa\/2026\/12\/emp\/holerite/)
+    assert.match(decodeURIComponent(url),/de09adbe-953a-45eb-b5a1-c24656b59b77\/2026\/12\/emp\/holerite/)
     assert.equal((await app.request(url.replace('/api/financeiro',''),{headers},env)).status,200)
-    const registro=await post(payload({empresa_id:'empresa',holerite_url:url}))
+    const registro=await post(payload({holerite_url:url}))
     assert.equal(registro.status,200,await registro.text())
-    assert.equal(sqlite.prepare('SELECT empresa_id,status FROM pagamentos_folha').get().empresa_id,'empresa')
+    assert.equal(sqlite.prepare('SELECT empresa_id,status FROM pagamentos_folha').get().empresa_id,'de09adbe-953a-45eb-b5a1-c24656b59b77')
     assert.equal(sqlite.prepare('SELECT status FROM pagamentos_folha').get().status,'PENDENTE')
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM usuarios_empresas').get().n,0)
   } finally {globalThis.fetch=original;sqlite.close()}
@@ -206,25 +211,55 @@ test('leitura e registro recusam CNPJ diferente da empresa selecionada', async (
   try {
     sqlite.exec("ALTER TABLE empresa ADD COLUMN cnpj TEXT; UPDATE empresa SET cnpj='12.345.678/0001-90'")
     const dados={...leitura(),cnpj:'98.765.432/0001-10'}
-    globalThis.fetch=async()=>Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(dados)}]})
-    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp');form.append('empresa_id','empresa')
+    globalThis.fetch=async()=>respostaGemini(dados)
+    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp')
     const r=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste'},body:form},env)
     assert.equal(r.status,409);assert.equal((await r.json()).error,'holerite_de_outra_empresa')
-    assert.equal((await post(payload({empresa_id:'empresa',holerite_dados:dados}))).status,409)
-    assert.equal((await post(payload({empresa_id:'empresa',holerite_dados:{...dados,cnpj:'12345678000190'}}))).status,200)
+    assert.equal((await post(payload({empresa_id:'de09adbe-953a-45eb-b5a1-c24656b59b77',holerite_dados:dados}))).status,409)
+    assert.equal((await post(payload({empresa_id:'de09adbe-953a-45eb-b5a1-c24656b59b77',holerite_dados:{...dados,cnpj:'12345678000190'}}))).status,200)
   }finally{globalThis.fetch=original;sqlite.close()}
 })
-test('listar e excluir competência usam empresa selecionada sem misturar folhas', async () => {
+test('listar e excluir competência usam Share automaticamente e preservam registros históricos da outra empresa', async () => {
   const {sqlite,app,env,post}=banco()
   try {
     sqlite.exec("INSERT INTO empresa VALUES('outra'); DELETE FROM usuarios_empresas")
-    assert.equal((await post(payload({empresa_id:'empresa'}))).status,200)
-    assert.equal((await post(payload({empresa_id:'outra',holerite_url:anexo.replace('/empresa/','/outra/')}))).status,200)
+    assert.equal((await post(payload({empresa_id:'de09adbe-953a-45eb-b5a1-c24656b59b77'}))).status,200)
+    assert.equal((await post(payload({empresa_id:'outra',holerite_url:anexo.replace('/de09adbe-953a-45eb-b5a1-c24656b59b77/','/outra/')}))).status,404)
+    sqlite.exec("INSERT INTO pagamentos_folha (id,empresa_id,user_id,status,competencia_ano,competencia_mes,rotulo) VALUES ('historico-outra','outra','emp','PENDENTE',2026,12,'SALARIO')")
     const headers={authorization:'Bearer teste'}
-    const r=await app.request('/pagamentos-folha?ano=2026&mes=12&empresa_id=empresa',{headers},env)
-    const dados=await r.json();assert.equal(dados.pagamentos.length,1);assert.equal(dados.pagamentos[0].empresa_id,'empresa')
-    const excluir=await app.request('/pagamentos-folha?user_id=emp&ano=2026&mes=12&empresa_id=empresa',{method:'DELETE',headers},env)
+    const r=await app.request('/pagamentos-folha?ano=2026&mes=12',{headers},env)
+    const dados=await r.json();assert.equal(dados.pagamentos.length,1);assert.equal(dados.pagamentos[0].empresa_id,'de09adbe-953a-45eb-b5a1-c24656b59b77')
+    const excluir=await app.request('/pagamentos-folha?user_id=emp&ano=2026&mes=12',{method:'DELETE',headers},env)
     assert.equal(excluir.status,200)
     assert.equal(sqlite.prepare('SELECT empresa_id FROM pagamentos_folha').get().empresa_id,'outra')
+  }finally{sqlite.close()}
+})
+
+test('Gemini recusa bloqueio, resposta vazia, JSON inválido e falha HTTP sem aceitar resultado parcial', async () => {
+  const bytes=new TextEncoder().encode('%PDF-1.7').buffer
+  for(const result of [
+    {promptFeedback:{blockReason:'SAFETY'}},
+    {candidates:[{finishReason:'MAX_TOKENS',content:{parts:[{text:JSON.stringify(leitura())}]}}]},
+    {candidates:[{finishReason:'STOP',content:{parts:[{text:'raciocínio',thought:true}]}}]},
+    {candidates:[{finishReason:'STOP',content:{parts:[{text:'JSON inválido'}]}}]},
+  ]) await assert.rejects(()=>extrairHolerite(bytes,'application/pdf','teste',async()=>Response.json(result)))
+  for(const status of [401,429,503]) await assert.rejects(()=>extrairHolerite(bytes,'application/pdf','teste',async()=>new Response('',{status})),/indisponivel/)
+})
+test('leitura exige GEMINI_API_KEY e não usa ANTHROPIC_API_KEY como alternativa', async () => {
+  const {sqlite,app,env}=banco()
+  try{
+    delete env.GEMINI_API_KEY;env.ANTHROPIC_API_KEY='chave-que-nao-deve-ser-usada'
+    const r=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste'}},env)
+    assert.equal(r.status,503);assert.equal((await r.json()).error,'leitura_holerite_indisponivel')
+  }finally{sqlite.close()}
+})
+test('gestor ou colaborador vinculado somente a outra empresa não opera a folha Share', async () => {
+  const {sqlite,app,env,post}=banco()
+  try{
+    sqlite.exec("INSERT INTO empresa VALUES('outra'); UPDATE usuarios_empresas SET empresa_id='outra' WHERE usuario_id='admin'")
+    assert.equal((await app.request('/pagamentos-folha?ano=2026&mes=12',{headers:{authorization:'Bearer teste'}},env)).status,403)
+    assert.equal((await post(payload())).status,404)
+    sqlite.exec("DELETE FROM usuarios_empresas WHERE usuario_id='admin'; UPDATE usuarios_empresas SET empresa_id='outra' WHERE usuario_id='emp'")
+    assert.equal((await post(payload())).status,404)
   }finally{sqlite.close()}
 })

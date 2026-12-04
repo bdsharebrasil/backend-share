@@ -10,20 +10,24 @@ export async function extrairHolerite(bytes: ArrayBuffer, mime: string, apiKey: 
   const buffer = new Uint8Array(bytes)
   const partes: string[] = []
   for (let i=0;i<buffer.length;i+=32768) partes.push(String.fromCharCode(...buffer.subarray(i,i+32768)))
-  const source = { type: 'base64', media_type: mime, data: btoa(partes.join('')) }
+  const inlineData = { mimeType: mime, data: btoa(partes.join('')) }
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), 55_000)
   try {
-    const response = await request('https://api.anthropic.com/v1/messages', {
+    const response = await request('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent', {
       method:'POST', signal:controller.signal,
-      headers:{'Content-Type':'application/json','x-api-key':apiKey,'anthropic-version':'2023-06-01'},
-      body:JSON.stringify({model:'claude-sonnet-5',max_tokens:12000,temperature:0,system:PROMPT,
-        messages:[{role:'user',content:[{type:mime==='application/pdf'?'document':'image',source},{type:'text',text:'Transcreva este holerite no formato solicitado.'}]}]}),
+      headers:{'Content-Type':'application/json','x-goog-api-key':apiKey},
+      body:JSON.stringify({
+        systemInstruction:{parts:[{text:PROMPT}]},
+        contents:[{role:'user',parts:[{inlineData},{text:'Transcreva este holerite no formato solicitado.'}]}],
+        generationConfig:{maxOutputTokens:12000,responseFormat:{text:{mimeType:'APPLICATION_JSON'}}},
+      }),
     })
     if (!response.ok) throw new Error('leitura_holerite_indisponivel')
-    const result = await response.json<{stop_reason?: string; content?: {type:string;text?:string}[]}>()
-    if (result.stop_reason==='max_tokens') throw new Error('leitura_holerite_incompleta')
-    const texto = result.content?.filter(c => c.type==='text').map(c=>c.text || '').join('') || ''
+    const result = await response.json<{candidates?: {finishReason?: string; content?: {parts?: {text?:string;thought?:boolean}[]}}[]}>()
+    const candidate = result.candidates?.[0]
+    if (candidate?.finishReason !== 'STOP') throw new Error('leitura_holerite_incompleta')
+    const texto = candidate.content?.parts?.filter(c => !c.thought && typeof c.text === 'string').map(c=>c.text).join('') || ''
     if (texto.length>100000) throw new Error('leitura_holerite_incompleta')
     return validarHolerite(JSON.parse(texto.replace(/^\s*```(?:json)?\s*/,'').replace(/\s*```\s*$/,'')))
   } finally {clearTimeout(timer)}
