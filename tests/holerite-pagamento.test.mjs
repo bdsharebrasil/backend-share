@@ -1,0 +1,165 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { DatabaseSync } from 'node:sqlite'
+import { Hono } from 'hono'
+import { pagamentosFolhaRoutes } from '../src/financeiro/pagamentosFolhaRoutes.ts'
+import { validarHolerite, nomeHoleriteCorresponde } from '../src/financeiro/holerite.ts'
+import { extrairHolerite } from '../src/financeiro/holeriteOcr.ts'
+import { validarRegistroPagamentoFolha } from '../src/financeiro/pagamentosFolha.ts'
+import { readFileSync } from 'node:fs'
+
+const leitura = () => ({ nomeColaborador:'ANA MARIA SILVA',cpf:null,matricula:'123',empresaNome:'Empresa teste',cnpj:null,
+  ano:2026,mes:12,tipoPagamento:'SALARIO',parcelaDecimoTerceiro:null,totalVencimentosCentavos:500000,
+  totalDescontosCentavos:50000,totalLiquidoCentavos:450000,salarioBaseCentavos:500000,
+  baseInssCentavos:500000,baseFgtsCentavos:500000,fgtsCentavos:40000,baseIrrfCentavos:null,
+  rubricas:[{codigo:'1',descricao:'Salário',referencia:'30 dias',vencimentosCentavos:500000,descontosCentavos:null},
+    {codigo:'2',descricao:'Desconto',referencia:null,vencimentosCentavos:null,descontosCentavos:50000}],
+  camposAdicionais:[{rotulo:'Cargo',valor:'Administrativo'}],avisos:[],rotuloPagamento:'SALARIO' })
+const anexo='/api/financeiro/pagamentos-folha/anexos?key=financeiro/pagamentos-folha/empresa/2026/12/emp/holerite/abc.pdf'
+const payload=(extra={})=>({user_id:'emp',ano:2026,mes:12,data_pagamento:null,conta_pagamento_id:null,
+  observacoes:null,holerite_url:anexo,holerite_dados:leitura(),comprovante_url:null,
+  itens:[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:450000}],idempotency_key:'folha-teste',...extra})
+
+function banco() {
+  const sqlite=new DatabaseSync(':memory:')
+  sqlite.exec(`PRAGMA foreign_keys=ON;
+    CREATE TABLE empresa(id TEXT PRIMARY KEY); INSERT INTO empresa VALUES('empresa');
+    CREATE TABLE user_profiles(id TEXT PRIMARY KEY,nome_completo TEXT,nome_exibicao TEXT,status TEXT,tipo_user TEXT);
+    INSERT INTO user_profiles VALUES('admin','Gestor Teste',NULL,'ATIVO','admin'),('rh','Pessoa RH',NULL,'ATIVO','rh'),('emp','Ana Maria Silva',NULL,'ATIVO','colaborador');
+    CREATE TABLE usuarios_funcoes(user_id TEXT,funcao TEXT);
+    CREATE TABLE contratos_trabalho(user_id TEXT,empresa_id TEXT,status TEXT);
+    CREATE TABLE usuarios_empresas(usuario_id TEXT,empresa_id TEXT,status TEXT);
+    INSERT INTO usuarios_empresas VALUES('admin','empresa','ATIVO'),('rh','empresa','ATIVO'),('emp','empresa','ATIVO');
+    CREATE TABLE contas_bancarias(id TEXT PRIMARY KEY,ativo INTEGER,tipo_caixa TEXT);
+    INSERT INTO contas_bancarias VALUES('banco',1,'SHARE'),('holding',1,'HOLDING');
+    CREATE TABLE pagamentos_folha(id TEXT PRIMARY KEY,empresa_id TEXT REFERENCES empresa(id),folha_id TEXT,user_id TEXT REFERENCES user_profiles(id),
+      tipo_pagamento TEXT,rotulo TEXT,competencia_ano INTEGER,competencia_mes INTEGER,valor_centavos INTEGER,data_prevista TEXT,
+      data_pagamento TEXT,status TEXT,comprovante_url TEXT,holerite_url TEXT,conta_pagamento_id TEXT REFERENCES contas_bancarias(id),observacoes TEXT,
+      idempotency_key TEXT,criado_por TEXT REFERENCES user_profiles(id),aprovado_por TEXT REFERENCES user_profiles(id),aprovado_em TEXT,
+      atualizado_em TEXT, UNIQUE(empresa_id,user_id,competencia_ano,competencia_mes,rotulo));
+    CREATE TABLE lancamentos_financeiros_rh(id TEXT PRIMARY KEY,empresa_id TEXT REFERENCES empresa(id),origem_tipo TEXT,origem_id TEXT,tipo TEXT,
+      descricao TEXT,valor_centavos INTEGER,data_vencimento TEXT,data_pagamento TEXT,status TEXT,conta_pagamento_id TEXT REFERENCES contas_bancarias(id),
+      criado_por TEXT REFERENCES user_profiles(id),aprovado_por TEXT REFERENCES user_profiles(id),aprovado_em TEXT,idempotency_key TEXT,atualizado_em TEXT,
+      UNIQUE(origem_tipo,origem_id));
+    CREATE TABLE decimo_terceiro(id TEXT PRIMARY KEY,empresa_id TEXT,user_id TEXT,ano INTEGER,parcela TEXT,meses_trabalhados INTEGER,
+      salario_base_centavos INTEGER,media_variaveis_centavos INTEGER,valor_bruto_centavos INTEGER,inss_centavos INTEGER,irrf_centavos INTEGER,
+      valor_liquido_centavos INTEGER,data_pagamento TEXT,status TEXT,aprovado_por TEXT,aprovado_em TEXT,atualizado_em TEXT,
+      UNIQUE(empresa_id,user_id,ano,parcela));`)
+  sqlite.exec(readFileSync(new URL('../migrations/20261204_holerite_dados_folha.sql',import.meta.url),'utf8'))
+  const db={prepare(sql){let args=[];return {bind(...a){args=a;return this},async first(){return sqlite.prepare(sql).get(...args)||null},
+    async all(){return {results:sqlite.prepare(sql).all(...args)}},async run(){return {meta:sqlite.prepare(sql).run(...args)}}}},
+    async batch(statements){sqlite.exec('BEGIN');try{const result=[];for(const s of statements)result.push(await s.run());sqlite.exec('COMMIT');return result}catch(e){sqlite.exec('ROLLBACK');throw e}}}
+  const app=new Hono().use('*',async(c,next)=>{c.set('userId',c.req.header('x-actor')||'admin');await next()}).route('/',pagamentosFolhaRoutes)
+  const env={SHARE_DB:db,ANTHROPIC_API_KEY:'chave-sintetica',CACHE_KV:{},RATE_LIMITER:{idFromName:x=>x,get:()=>({fetch:async()=>Response.json({allowed:true})})}}
+  const post=(body,actor='admin')=>app.request('/pagamentos-folha',{method:'POST',headers:{authorization:'Bearer teste','content-type':'application/json','x-actor':actor},body:JSON.stringify(body)},env)
+  return {sqlite,app,env,post}
+}
+
+test('leitura conserva rubricas/bases sem somar FGTS aos descontos; divergências são recusadas',()=>{
+  const dados=validarHolerite(leitura());assert.equal(dados.fgtsCentavos,40000);assert.equal(dados.rubricas.length,2)
+  assert.equal(dados.totalLiquidoCentavos,450000)
+  assert.throws(()=>validarHolerite({...leitura(),totalLiquidoCentavos:490000}),/nao_conferem/)
+  assert.throws(()=>validarHolerite({...leitura(),multiplosColaboradores:true}),/um_holerite/)
+  assert.equal(nomeHoleriteCorresponde('ANA MARIA SILVA',['Ana Maria Silva']),true)
+  assert.equal(nomeHoleriteCorresponde('ANA MARIA',['Ana Maria Silva']),false)
+})
+test('leitura de PDF/imagem usa o conteúdo correto e rejeita resposta truncada',async()=>{
+  for(const mime of ['application/pdf','image/png']){
+    const dados=await extrairHolerite(new TextEncoder().encode('documento fictício').buffer,mime,'chave',async(_url,options)=>{
+      const body=JSON.parse(options.body);assert.equal(body.messages[0].content[0].type,mime==='application/pdf'?'document':'image')
+      return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})
+    });assert.equal(dados.nomeColaborador,'ANA MARIA SILVA')
+  }
+  await assert.rejects(()=>extrairHolerite(new ArrayBuffer(1),'application/pdf','chave',async()=>Response.json({stop_reason:'max_tokens'})),/incompleta/)
+})
+test('anexar holerite não dá baixa: registro padrão fica pendente e preserva dados completos',async()=>{
+  const {sqlite,post}=banco();try{
+    const result=await post(payload());assert.equal(result.status,200,await result.text())
+    const p=sqlite.prepare('SELECT * FROM pagamentos_folha').get(), l=sqlite.prepare('SELECT * FROM lancamentos_financeiros_rh').get()
+    assert.equal(p.status,'PENDENTE');assert.equal(p.data_pagamento,null);assert.equal(l.status,'AGUARDANDO_APROVACAO')
+    const dados=JSON.parse(p.holerite_dados_json);assert.equal(dados.rubricas.length,2);assert.equal(dados.camposAdicionais[0].valor,'Administrativo')
+    assert.equal(p.valor_centavos,450000)
+  }finally{sqlite.close()}
+})
+test('pendente pode virar pago atomicamente e repetição não duplica nem altera pagamento quitado',async()=>{
+  const {sqlite,post}=banco();try{
+    assert.equal((await post(payload())).status,200)
+    const pago=payload({status_pagamento:'PAGO',data_prevista:'2026-12-03',data_pagamento:'2026-12-04',conta_pagamento_id:'banco',idempotency_key:'baixa'})
+    const result=await post(pago);assert.equal(result.status,200,await result.text())
+    assert.equal((await post(pago)).status,200)
+    for(const tabela of ['pagamentos_folha','lancamentos_financeiros_rh']){
+      const row=sqlite.prepare(`SELECT * FROM ${tabela}`).get();assert.equal(row.status,'PAGO');assert.equal(row.data_pagamento,'2026-12-04');assert.equal(row.aprovado_por,'admin')
+      assert.equal(sqlite.prepare(`SELECT COUNT(*) n FROM ${tabela}`).get().n,1)
+    }
+    assert.equal(sqlite.prepare('SELECT data_prevista FROM pagamentos_folha').get().data_prevista,'2026-12-03')
+    assert.equal((await post(payload({idempotency_key:'alterar-depois'}))).status,409)
+  }finally{sqlite.close()}
+})
+test('já pago ao importar exige conta/data, respeita permissão e não transfere dados de outro empregado',async()=>{
+  const {sqlite,post}=banco();try{
+    assert.equal((await post(payload({status_pagamento:'PAGO'}))).status,400)
+    const pago=payload({status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco'})
+    assert.equal((await post(pago,'rh')).status,403)
+    assert.equal((await post({...pago,holerite_dados:{...leitura(),nomeColaborador:'OUTRA PESSOA'}})).status,409)
+    assert.equal((await post({...pago,conta_pagamento_id:'holding'})).status,400)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+    assert.equal((await post(pago)).status,200)
+  }finally{sqlite.close()}
+})
+test('RH prepara pendente e Financeiro autorizado dá baixa preservando autoria original',async()=>{
+  const {sqlite,post}=banco();try{
+    assert.equal((await post(payload(),'rh')).status,200)
+    assert.equal((await post(payload({status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco',idempotency_key:'baixa-financeiro'}))).status,200)
+    for(const tabela of ['pagamentos_folha','lancamentos_financeiros_rh']){
+      const row=sqlite.prepare(`SELECT criado_por,aprovado_por,status FROM ${tabela}`).get()
+      assert.equal(row.criado_por,'rh');assert.equal(row.aprovado_por,'admin');assert.equal(row.status,'PAGO')
+    }
+  }finally{sqlite.close()}
+})
+test('dados de leitura precisam coincidir com competência, destino e líquido registrado',()=>{
+  assert.equal(validarRegistroPagamentoFolha(payload({mes:11})).erro,'holerite_competencia_incompativel')
+  assert.equal(validarRegistroPagamentoFolha(payload({itens:[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:500000}]})).erro,'liquido_ou_destino_divergente_do_holerite')
+})
+test('13º quitado atualiza a parcela e bloqueia mudança posterior; novos rótulos seguem os tipos corretos',async()=>{
+  const {sqlite,post}=banco();try{
+    const dados={...leitura(),tipoPagamento:'DECIMO_TERCEIRO',parcelaDecimoTerceiro:'SEGUNDA',rotuloPagamento:'13_P2'}
+    const body=payload({holerite_dados:dados,itens:[{rotulo:'13_P2',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:450000}],status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco'})
+    const result=await post(body);assert.equal(result.status,200,await result.text())
+    const row=sqlite.prepare('SELECT * FROM decimo_terceiro').get();assert.equal(row.status,'PAGO');assert.equal(row.parcela,'SEGUNDA');assert.equal(row.aprovado_por,'admin')
+    assert.equal((await post({...body,status_pagamento:'PENDENTE'})).status,409)
+    for(const tipo of ['RESCISAO','ADIANTAMENTO']) assert.ok('valor' in validarRegistroPagamentoFolha(payload({holerite_dados:null,holerite_url:null,itens:[{rotulo:tipo,tipo_pagamento:tipo,valor_centavos:100}]})))
+  }finally{sqlite.close()}
+})
+test('OCR autenticado valida identidade e formato sem criar pagamento nem enviar a terceiros não configurados',async()=>{
+  const {sqlite,app,env}=banco();const original=globalThis.fetch;let chamadas=0
+  try{
+    globalThis.fetch=async()=>{chamadas++;return Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})}
+    const executar=(nome,mime,actor='admin')=>{const form=new FormData();form.append('arquivo',new Blob([nome],{type:mime}),'holerite.pdf');form.append('user_id','emp');return app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste','x-actor':actor},body:form},env)}
+    assert.equal((await executar('%PDF-1.7\nconteudo sintetico','application/pdf')).status,200)
+    assert.equal(chamadas,1);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+    assert.equal((await executar('nao e PDF','application/pdf')).status,415)
+    assert.equal((await executar('%PDF-1.7','application/pdf','emp')).status,403)
+    assert.equal(chamadas,1)
+  }finally{globalThis.fetch=original;sqlite.close()}
+})
+test('falha no lançamento RH reverte também o pagamento e o holerite',async()=>{
+  const {sqlite,post}=banco();try{
+    sqlite.exec("CREATE TRIGGER falhar BEFORE INSERT ON lancamentos_financeiros_rh BEGIN SELECT RAISE(ABORT,'falha teste'); END;")
+    assert.equal((await post(payload())).status,503)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+  }finally{sqlite.close()}
+})
+test('uma baixa concorrente impede edição parcial ou inclusão de novos itens após a quitação',async()=>{
+  const {sqlite,post,env}=banco();try{
+    assert.equal((await post(payload())).status,200)
+    const batch=env.SHARE_DB.batch.bind(env.SHARE_DB)
+    env.SHARE_DB.batch=async stmts=>{
+      sqlite.exec("UPDATE pagamentos_folha SET status='PAGO';UPDATE lancamentos_financeiros_rh SET status='PAGO'")
+      return batch(stmts)
+    }
+    const editar=payload({itens:[...payload().itens,{rotulo:'EXTRA',tipo_pagamento:'OUTRO',valor_centavos:10000}]})
+    assert.equal((await post(editar)).status,409)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,1)
+    assert.equal(sqlite.prepare('SELECT status FROM pagamentos_folha').get().status,'PAGO')
+  }finally{sqlite.close()}
+})

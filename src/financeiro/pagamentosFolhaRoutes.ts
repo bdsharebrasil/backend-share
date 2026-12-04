@@ -1,4 +1,8 @@
 import { Hono } from 'hono'
+import { extrairHolerite } from './holeriteOcr'
+import { nomeHoleriteCorresponde } from './holerite'
+import { usuarioPodeAcessarCaixaShare } from './access'
+import { checkRateLimit } from '../lib/cache'
 import {
   idDeterministicoPagamentoFolha,
   parcelaDecimoTerceiro,
@@ -11,6 +15,9 @@ type Bindings = {
   SHARE_DB: D1Database
   SHARE_FILES?: R2Bucket
   FILES?: R2Bucket
+  ANTHROPIC_API_KEY?: string
+  CACHE_KV: KVNamespace
+  RATE_LIMITER: DurableObjectNamespace
 }
 type Variables = { userId: string | null }
 type PagamentoAtual = {
@@ -18,15 +25,25 @@ type PagamentoAtual = {
   rotulo: RotuloPagamentoFolha | null
   status: string
   lancamento_status: string | null
+  valor_centavos: number
+  tipo_pagamento: string
+  data_pagamento: string | null
+  data_prevista: string
+  conta_pagamento_id: string | null
+  holerite_url: string | null
+  comprovante_url: string | null
+  holerite_dados_json: string | null
+  observacoes: string | null
+  idempotency_key: string | null
 }
 type EmpresaContexto = { empresaId: string; colaborador: { id: string; nome_completo: string; nome_exibicao: string | null; status: string | null } }
 
 export const pagamentosFolhaRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-const ROTULOS = new Set<RotuloPagamentoFolha>(['SALARIO', 'FERIAS', '13_P1', '13_P2', 'BENEFICIO', 'HORAS_VOO', 'EXTRA'])
+const ROTULOS = new Set<RotuloPagamentoFolha>(['SALARIO', 'FERIAS', '13_P1', '13_P2', 'BENEFICIO', 'HORAS_VOO', 'EXTRA', 'RESCISAO', 'ADIANTAMENTO'])
 const EXTENSOES: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
 const TAMANHO_MAXIMO_ANEXO = 10 * 1024 * 1024
 
-function erro(c: any, error: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 503) {
+function erro(c: any, error: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 429 | 503) {
   return c.json({ error }, status)
 }
 
@@ -108,6 +125,17 @@ function primeiroDiaCompetencia(ano: number, mes: number) {
   return `${ano}-${String(mes).padStart(2, '0')}-01`
 }
 
+// Executada dentro do mesmo batch das alterações: uma baixa concorrente não
+// pode ser desfeita nem permitir inclusão/exclusão parcial da competência.
+function guardarCompetenciaAberta(db: D1Database, empresaId: string, payload: Pick<RegistrarPagamentoFolha,'user_id'|'ano'|'mes'>) {
+  return db.prepare(`SELECT CASE WHEN NOT EXISTS (
+    SELECT 1 FROM pagamentos_folha p LEFT JOIN lancamentos_financeiros_rh l
+      ON l.origem_tipo='PAGAMENTO_FOLHA' AND l.origem_id=p.id
+    WHERE p.empresa_id=? AND p.user_id=? AND p.competencia_ano=? AND p.competencia_mes=?
+      AND (p.status='PAGO' OR l.status='PAGO')
+  ) THEN 1 ELSE json('pagamento_concorrente') END`).bind(empresaId,payload.user_id,payload.ano,payload.mes)
+}
+
 async function verificarContaPagamento(db: D1Database, contaId: string | null): Promise<boolean> {
   if (!contaId) return true
   const row = await db.prepare(`SELECT id FROM contas_bancarias WHERE id = ? AND COALESCE(ativo, 1) = 1 AND upper(COALESCE(tipo_caixa, 'SHARE')) = 'SHARE' LIMIT 1`).bind(contaId).first()
@@ -125,7 +153,7 @@ function assinaturaDeArquivoValida(tipo: string, bytes: ArrayBuffer): boolean {
 
 async function carregarAtuais(db: D1Database, empresaId: string, payload: Pick<RegistrarPagamentoFolha, 'user_id' | 'ano' | 'mes'>): Promise<PagamentoAtual[]> {
   const result = await db.prepare(`
-    SELECT p.id, p.rotulo, p.status, l.status AS lancamento_status
+    SELECT p.*, l.status AS lancamento_status
       FROM pagamentos_folha p
       LEFT JOIN lancamentos_financeiros_rh l ON l.origem_tipo = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id
      WHERE p.empresa_id = ? AND p.user_id = ? AND p.competencia_ano = ? AND p.competencia_mes = ?
@@ -175,7 +203,7 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
        WHERE p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO'${escopo}
        ORDER BY p.user_id, p.rotulo
     `).bind(ano, mes, ...empresas).all<Record<string, unknown>>()
-    return c.json({ pagamentos: result.results ?? [] })
+    return c.json({ pagamentos: result.results ?? [], pode_marcar_pago: await usuarioPodeAcessarCaixaShare(db, acesso.userId) })
   } catch (error) {
     console.error('[pagamentos-folha] falha ao listar', error)
     return erro(c, 'falha_ao_listar_pagamentos_folha', 503)
@@ -191,13 +219,25 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
   const db = c.env.SHARE_DB
 
   try {
+    if (payload.status_pagamento === 'PAGO' && !await usuarioPodeAcessarCaixaShare(db, acesso.userId)) return erro(c, 'baixa_folha_nao_autorizada', 403)
     const contexto = await validarColaboradorAtivo(db, payload.user_id, acesso.userId)
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     if (!(await verificarContaPagamento(db, payload.conta_pagamento_id))) return erro(c, 'conta_pagamento_invalida', 400)
     if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload) || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)) return erro(c, 'url_de_anexo_invalida', 400)
+    if (payload.holerite_dados && !nomeHoleriteCorresponde(payload.holerite_dados.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
 
     const atuais = await carregarAtuais(db, contexto.empresaId, payload)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
+      const ativos = atuais.filter(row=>row.status !== 'CANCELADO')
+      const replay = payload.status_pagamento === 'PAGO' && ativos.length === payload.itens.length && payload.itens.every(item=>ativos.some(row=>
+        row.rotulo===item.rotulo && row.tipo_pagamento===item.tipo_pagamento && row.status==='PAGO' && row.lancamento_status==='PAGO'
+        && row.idempotency_key===itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo)
+        && Number(row.valor_centavos)===item.valor_centavos && row.data_pagamento===payload.data_pagamento
+        && row.data_prevista===(payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano,payload.mes))
+        && row.conta_pagamento_id===payload.conta_pagamento_id && row.holerite_url===payload.holerite_url
+        && row.comprovante_url===payload.comprovante_url && row.observacoes===payload.observacoes
+        && row.holerite_dados_json===(payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null)))
+      if (replay) return c.json({ ok:true, pagamentos: (await db.prepare(queryPagamentos(contexto.empresaId,payload.ano,payload.mes)).bind(contexto.empresaId,payload.ano,payload.mes).all()).results ?? [], idempotent:true })
       return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
     }
 
@@ -213,7 +253,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     const keys = payload.itens.map((item) => itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo))
     if (await idempotencyConflitante(db, keys, contexto.empresaId, payload)) return erro(c, 'idempotency_key_reutilizada', 409)
 
-    const statements: D1PreparedStatement[] = []
+    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,payload)]
     const removidos = atuais.filter((row) => row.rotulo && ROTULOS.has(row.rotulo) && !novosRotulos.has(row.rotulo))
     const rotulos13Removidos = removidos.map((row) => row.rotulo && parcelaDecimoTerceiro(row.rotulo)).filter((parcela): parcela is 'PRIMEIRA' | 'SEGUNDA' => Boolean(parcela))
     if (rotulos13Removidos.length) {
@@ -226,13 +266,13 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     for (const row of removidos) {
       statements.push(db.prepare(`UPDATE lancamentos_financeiros_rh SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE origem_tipo = 'PAGAMENTO_FOLHA' AND origem_id = ? AND status <> 'PAGO'`).bind(row.id))
-      statements.push(db.prepare('DELETE FROM pagamentos_folha WHERE id = ? AND empresa_id = ?').bind(row.id, contexto.empresaId))
+      statements.push(db.prepare("DELETE FROM pagamentos_folha WHERE id = ? AND empresa_id = ? AND status <> 'PAGO'").bind(row.id, contexto.empresaId))
       const parcela = row.rotulo ? parcelaDecimoTerceiro(row.rotulo) : null
       if (parcela) statements.push(db.prepare(`UPDATE decimo_terceiro SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE empresa_id = ? AND user_id = ? AND ano = ? AND parcela = ? AND status <> 'PAGO'`).bind(contexto.empresaId, payload.user_id, payload.ano, parcela))
     }
 
-    const dataPrevista = payload.data_pagamento || primeiroDiaCompetencia(payload.ano, payload.mes)
+    const dataPrevista = payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano, payload.mes)
     for (const item of payload.itens) {
       const pagamentoId = await idDeterministicoPagamentoFolha(`${contexto.empresaId}|${payload.user_id}|${payload.ano}|${payload.mes}|${item.rotulo}`)
       const chave = itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo)
@@ -241,65 +281,79 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         INSERT INTO pagamentos_folha (
           id, empresa_id, folha_id, user_id, tipo_pagamento, rotulo, competencia_ano, competencia_mes,
           valor_centavos, data_prevista, data_pagamento, status, comprovante_url, holerite_url,
-          conta_pagamento_id, observacoes, idempotency_key, criado_por
-        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, NULL, 'PENDENTE', ?, ?, ?, ?, ?, ?)
+          conta_pagamento_id, observacoes, idempotency_key, criado_por, holerite_dados_json,
+          aprovado_por, aprovado_em
+        ) VALUES (?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(empresa_id, user_id, competencia_ano, competencia_mes, rotulo) DO UPDATE SET
           tipo_pagamento = excluded.tipo_pagamento,
           valor_centavos = excluded.valor_centavos,
           data_prevista = excluded.data_prevista,
-          data_pagamento = NULL,
-          status = 'PENDENTE',
+          data_pagamento = excluded.data_pagamento,
+          status = excluded.status,
           comprovante_url = excluded.comprovante_url,
           holerite_url = excluded.holerite_url,
           conta_pagamento_id = excluded.conta_pagamento_id,
           observacoes = excluded.observacoes,
           idempotency_key = excluded.idempotency_key,
+          holerite_dados_json = excluded.holerite_dados_json,
+          aprovado_por = excluded.aprovado_por,
+          aprovado_em = excluded.aprovado_em,
           atualizado_em = CURRENT_TIMESTAMP
+        WHERE pagamentos_folha.status <> 'PAGO'
       `).bind(
         pagamentoId, contexto.empresaId, payload.user_id, item.tipo_pagamento, item.rotulo,
-        payload.ano, payload.mes, item.valor_centavos, dataPrevista, payload.comprovante_url,
-        payload.holerite_url, payload.conta_pagamento_id, payload.observacoes, chave, acesso.userId,
+        payload.ano, payload.mes, item.valor_centavos, dataPrevista,
+        payload.status_pagamento === 'PAGO' ? payload.data_pagamento : null, payload.status_pagamento,
+        payload.comprovante_url, payload.holerite_url, payload.conta_pagamento_id, payload.observacoes, chave, acesso.userId,
+        payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null,
+        payload.status_pagamento === 'PAGO' ? acesso.userId : null, payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null,
       ))
 
       const lancamentoId = await idDeterministicoPagamentoFolha(`rh|pagamento-folha|${pagamentoId}`)
       statements.push(db.prepare(`
         INSERT INTO lancamentos_financeiros_rh (
           id, empresa_id, origem_tipo, origem_id, tipo, descricao, valor_centavos,
-          data_vencimento, data_pagamento, status, conta_pagamento_id, criado_por, idempotency_key
-        ) VALUES (?, ?, 'PAGAMENTO_FOLHA', ?, ?, ?, ?, ?, NULL, 'AGUARDANDO_APROVACAO', ?, ?, ?)
+          data_vencimento, data_pagamento, status, conta_pagamento_id, criado_por, idempotency_key, aprovado_por, aprovado_em
+        ) VALUES (?, ?, 'PAGAMENTO_FOLHA', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(origem_tipo, origem_id) DO UPDATE SET
           tipo = excluded.tipo,
           descricao = excluded.descricao,
           valor_centavos = excluded.valor_centavos,
           data_vencimento = excluded.data_vencimento,
-          data_pagamento = NULL,
-          status = 'AGUARDANDO_APROVACAO',
+          data_pagamento = excluded.data_pagamento,
+          status = excluded.status,
           conta_pagamento_id = excluded.conta_pagamento_id,
-          criado_por = excluded.criado_por,
-          aprovado_por = NULL,
-          aprovado_em = NULL,
+          aprovado_por = excluded.aprovado_por,
+          aprovado_em = excluded.aprovado_em,
           idempotency_key = excluded.idempotency_key,
           atualizado_em = CURRENT_TIMESTAMP
-      `).bind(lancamentoId, contexto.empresaId, pagamentoId, item.tipo_pagamento, descricao, item.valor_centavos, dataPrevista, payload.conta_pagamento_id, acesso.userId, chave))
+        WHERE lancamentos_financeiros_rh.status <> 'PAGO'
+      `).bind(lancamentoId, contexto.empresaId, pagamentoId, item.tipo_pagamento, descricao, item.valor_centavos, dataPrevista,
+        payload.status_pagamento === 'PAGO' ? payload.data_pagamento : null, payload.status_pagamento === 'PAGO' ? 'PAGO' : 'AGUARDANDO_APROVACAO',
+        payload.conta_pagamento_id, acesso.userId, chave, payload.status_pagamento === 'PAGO' ? acesso.userId : null,
+        payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null))
 
       const parcela = parcelaDecimoTerceiro(item.rotulo)
       if (parcela) statements.push(db.prepare(`
         INSERT INTO decimo_terceiro (
           id, empresa_id, user_id, ano, parcela, meses_trabalhados, salario_base_centavos,
           media_variaveis_centavos, valor_bruto_centavos, inss_centavos, irrf_centavos,
-          valor_liquido_centavos, data_pagamento, status
-        ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, 0, 0, ?, NULL, 'CALCULADO')
+          valor_liquido_centavos, data_pagamento, status, aprovado_por, aprovado_em
+        ) VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, 0, 0, ?, ?, ?, ?, ?)
         ON CONFLICT(empresa_id, user_id, ano, parcela) DO UPDATE SET
           valor_bruto_centavos = excluded.valor_bruto_centavos,
           valor_liquido_centavos = excluded.valor_liquido_centavos,
-          data_pagamento = NULL,
-          status = 'CALCULADO',
-          aprovado_por = NULL,
-          aprovado_em = NULL,
+          data_pagamento = excluded.data_pagamento,
+          status = excluded.status,
+          aprovado_por = excluded.aprovado_por,
+          aprovado_em = excluded.aprovado_em,
           atualizado_em = CURRENT_TIMESTAMP
+        WHERE decimo_terceiro.status <> 'PAGO'
       `).bind(
         await idDeterministicoPagamentoFolha(`decimo-terceiro|${contexto.empresaId}|${payload.user_id}|${payload.ano}|${parcela}`),
         contexto.empresaId, payload.user_id, payload.ano, parcela, item.valor_centavos, item.valor_centavos,
+        payload.status_pagamento === 'PAGO' ? payload.data_pagamento : null, payload.status_pagamento === 'PAGO' ? 'PAGO' : 'CALCULADO',
+        payload.status_pagamento === 'PAGO' ? acesso.userId : null, payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null,
       ))
     }
 
@@ -308,6 +362,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
       .bind(contexto.empresaId, payload.ano, payload.mes).all<Record<string, unknown>>()
     return c.json({ ok: true, pagamentos: saved.results ?? [] })
   } catch (error) {
+    if (error instanceof Error && /malformed JSON/i.test(error.message)) return erro(c, 'pagamento_alterado_recarregue_a_folha', 409)
     console.error('[pagamentos-folha] falha ao registrar', error)
     return erro(c, 'falha_ao_registrar_pagamentos_folha', 503)
   }
@@ -337,11 +392,11 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
       if ((decimos.results ?? []).some((row) => String(row.status).toUpperCase() === 'PAGO')) return erro(c, 'decimo_terceiro_ja_pago_nao_pode_ser_excluido', 409)
     }
 
-    const statements: D1PreparedStatement[] = []
+    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,{user_id:userId,ano,mes})]
     for (const row of atuais) {
       statements.push(db.prepare(`UPDATE lancamentos_financeiros_rh SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE origem_tipo = 'PAGAMENTO_FOLHA' AND origem_id = ? AND status <> 'PAGO'`).bind(row.id))
-      statements.push(db.prepare('DELETE FROM pagamentos_folha WHERE id = ? AND empresa_id = ?').bind(row.id, contexto.empresaId))
+      statements.push(db.prepare("DELETE FROM pagamentos_folha WHERE id = ? AND empresa_id = ? AND status <> 'PAGO'").bind(row.id, contexto.empresaId))
       const parcela = row.rotulo && parcelaDecimoTerceiro(row.rotulo)
       if (parcela) statements.push(db.prepare(`UPDATE decimo_terceiro SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE empresa_id = ? AND user_id = ? AND ano = ? AND parcela = ? AND status <> 'PAGO'`).bind(contexto.empresaId, userId, ano, parcela))
@@ -349,8 +404,38 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
     await db.batch(statements)
     return c.json({ ok: true })
   } catch (error) {
+    if (error instanceof Error && /malformed JSON/i.test(error.message)) return erro(c, 'pagamento_alterado_recarregue_a_folha', 409)
     console.error('[pagamentos-folha] falha ao excluir', error)
     return erro(c, 'falha_ao_excluir_pagamentos_folha', 503)
+  }
+})
+
+pagamentosFolhaRoutes.post('/pagamentos-folha/ler-holerite', async (c) => {
+  const acesso = await autorizar(c)
+  if ('resposta' in acesso) return acesso.resposta
+  if (!c.env.ANTHROPIC_API_KEY) return erro(c, 'leitura_holerite_indisponivel', 503)
+  try {
+    const form = await c.req.formData()
+    const raw = form.get('arquivo')
+    if (!raw || typeof raw === 'string') return erro(c, 'arquivo_obrigatorio', 400)
+    const file = raw as File
+    if (!EXTENSOES[file.type]) return erro(c, 'formato_de_anexo_nao_permitido', 415)
+    const limite = file.type === 'application/pdf' ? TAMANHO_MAXIMO_ANEXO : 5 * 1024 * 1024
+    if (file.size < 1 || file.size > limite) return erro(c, 'tamanho_de_anexo_invalido', 413)
+    const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, String(form.get('user_id') || ''), acesso.userId)
+    if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
+    const bytes = await file.arrayBuffer()
+    if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
+    if (!await checkRateLimit(c, `holerite:${acesso.userId}`, 10)) return erro(c, 'limite_de_leituras_holerite', 429)
+    const leitura = await extrairHolerite(bytes, file.type, c.env.ANTHROPIC_API_KEY)
+    if (!nomeHoleriteCorresponde(leitura.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
+    return c.json({ leitura })
+  } catch (error) {
+    // O conteúdo da folha e a resposta bruta da IA não vão para logs.
+    if (error instanceof Error && (/indisponivel|rate_limit_unavailable/i.test(error.message) || error.name === 'AbortError')) {
+      return c.json({ error: 'leitura_holerite_indisponivel', message: 'O serviço de leitura está indisponível. Tente novamente ou anexe para preenchimento manual.' }, 503)
+    }
+    return c.json({ error: 'nao_foi_possivel_ler_holerite', message: 'Não foi possível ler o holerite com segurança. Confira a legibilidade e envie um único colaborador por arquivo.' }, 422)
   }
 })
 
