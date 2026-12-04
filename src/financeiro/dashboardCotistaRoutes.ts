@@ -159,7 +159,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              r.numero_nf, r.numero_recibo, r.numero_demonstrativo,
              COALESCE(NULLIF(r.url_doc, ''), NULLIF(r.documento_url, ''), NULLIF(l.url_doc, '')) AS url_doc,
              r.url_demonstrativo, r.url_nf, r.url_recibo, r.url_boleto,
-             ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
+             ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')},
+             ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['anexos_json'], 'anexos_json_lancamento')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
              COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id) AS fornecedor_id,
              NULLIF(TRIM(l.fornecedor_nome), '') AS fornecedor_nome,
              r.categoria_nome, r.tipo_rateio AS grupo_categoria, r.tipo_rateio, r.periodicidade,
@@ -187,6 +188,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['url_recibo'], 'url_recibo')},
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['url_boleto'], 'url_boleto')},
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['anexos_json'], 'anexos_json')},
+             ${selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', ['anexos_json'], 'anexos_json_lancamento')},
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['subcategoria_1'], 'subcategoria_1')},
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['subcategoria_2'], 'subcategoria_2')},
              ${selecionarColunaOpcional(schema, 'rateio_hold', 'r', ['subcategoria_3'], 'subcategoria_3')},
@@ -266,9 +268,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
         pagamentosPorRateio.set(chave, pagamentos)
       }
     }))
-    const rowsComDocumentos = rows.map((row) => ({
-      ...row,
-      documentos_vinculados: documentosVinculados(row.anexos_json, [
+    const rowsComDocumentos = rows.map((row) => {
+      const camposDocumento = [
         { nome: 'Documento', url: row.url_doc, numero: row.numero_doc, tipo: 'documento' },
         { nome: 'Nota fiscal', url: row.url_nf, numero: row.numero_nf, tipo: 'nota_fiscal' },
         { nome: 'Recibo', url: row.url_recibo, numero: row.numero_recibo, tipo: 'recibo' },
@@ -277,8 +278,12 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
         { nome: 'Comprovante', url: comprovantesPorLancamento.get(String(row.lancamento_id ?? row.id)), tipo: 'comprovante' },
         ...(pagamentosPorRateio.get(`${row.origem_rateio}:${row.id}`) ?? [])
           .map(p => ({ nome: 'Comprovante', url: p.comprovante_url, tipo: 'comprovante' })),
-      ]),
-    }))
+      ]
+      const documentosDaLinha = documentosVinculados(row.anexos_json, camposDocumento)
+      const documentosDoPai = documentosVinculados(row.anexos_json_lancamento, [])
+      const documentosUnicos = [...new Map([...documentosDaLinha, ...documentosDoPai].map(documento => [documento.url, documento])).values()]
+      return { ...row, documentos_vinculados: documentosUnicos }
+    })
     const rowsParaExibicao = consolidarRateiosLancamentos(rowsComDocumentos.filter(dentroDoPeriodo))
     const aeronaveIds = [...new Set(rowsParaExibicao.map(row => String(row.aeronave_id ?? '').trim()).filter(Boolean))]
     const aeronavesPorId = new Map<string, string>()
@@ -385,7 +390,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const subcategoriasExibicao = (item: Record<string, unknown>) =>
       [item.subcategoria_1, item.subcategoria_2, item.subcategoria_3, item.subcategoria_4]
         .map(value => String(value ?? '').trim()).filter(Boolean)
-    const lancamentos = rowsParaExibicao.map(row => ({ id: row.id,
+    const lancamentos = rowsParaExibicao.map(row => ({ id: row.id, lancamentoId: row.lancamento_id ? String(row.lancamento_id) : null,
       baixaShare: Boolean(podeDarBaixaShare && row.origem_rateio === 'rateio_despesas' && row.baixa_direta),
       pagamentos: historicoDoLancamento(row),
       reembolsoShare: reembolsosShare.get(String(row.id)) ?? null, aeronaveId: row.aeronave_id ?? null, aeronaveNome: aeronavesPorId.get(String(row.aeronave_id ?? '')) ?? null, participanteId: row.participante_id ?? null, participanteNome: row.participante_nome ?? null, data: row.data, descricao: row.descricao, documento: row.numero_doc ?? null, numeroNf: row.numero_nf ?? null, numeroRecibo: row.numero_recibo ?? null, numeroDemonstrativo: row.numero_demonstrativo ?? null, numeroDoc: row.numero_doc ?? null, fornecedor: row.fornecedor_nome ?? fornecedoresPorId.get(String(row.fornecedor_id ?? "")) ?? row.fornecedor_id ?? null, categoria: row.categoria_nome ?? 'SEM CATEGORIA', grupoCategoria: row.grupo_categoria ?? '', tipo: row.origem_rateio ?? null, tipoRateio: row.tipo_rateio ?? null, baixaDireta: Boolean(row.baixa_direta), periodicidade: row.periodicidade ?? null, prazo: row.data_vencimento ?? null, dataPagamento: row.data_pagamento ?? null, fluxo: String(row.fluxo ?? 'SAIDA').toUpperCase(), valorCentavos: Number(row.valor_centavos ?? row.valor_rateado_centavos ?? 0), valorTotalCentavos: Number(row.valor_total_centavos ?? row.valor_centavos ?? 0), valorRateadoCentavos: Number(row.valor_rateado_centavos ?? row.valor_centavos ?? 0), valorPagoRealCentavos: Number(row.valor_pago_real_centavos ?? 0), percentualSociedade: row.percentual_sociedade == null ? null : Number(row.percentual_sociedade), percentualUso: row.percentual_uso == null ? null : Number(row.percentual_uso), pagoPor: nomePagador(row.pago_por) ?? '', subcategorias: subcategoriasExibicao(row), documentos: row.documentos_vinculados ?? [], caixa: row.tipo_caixa ?? 'SHARE', pagoDiretamente: Boolean(row.pago_diretamente), reembolsavel: Boolean(row.reembolsavel), reembolsoQuitado: Boolean(row.reembolso_quitado), status: row.origem_rateio === 'lancamentos' ? statusLancamentoFinanceiro(row.status, row.data_vencimento) : row.status ?? 'EM_ABERTO', observacoes: row.observacoes ?? null, urlDoc: row.url_doc ?? null, urlDemonstrativo: row.url_demonstrativo ?? null, urlNf: row.url_nf ?? null, urlRecibo: row.url_recibo ?? null, urlBoleto: row.url_boleto ?? null, emailEnviadoEm: row.email_enviado_em ?? null, local: row.local ?? null, rateios: Array.isArray(row.rateio_linhas) ? row.rateio_linhas.map((rateio: Record<string, unknown>) => ({ id: String(rateio.id ?? ''), cotistaId: rateio.cotista_id ? String(rateio.cotista_id) : null, cotista: String(rateio.cotista_nome ?? rateio.cotista_id ?? 'Cotista não informado'), percentual: Number(rateio.percentual_uso ?? rateio.percentual_sociedade ?? 0), percentualSociedade: rateio.percentual_sociedade == null ? null : Number(rateio.percentual_sociedade), valorCentavos: Number(rateio.valor_rateado_centavos ?? 0), valorPagoRealCentavos: Number(rateio.valor_pago_real_centavos ?? 0), pagoPor: nomePagador(rateio.pago_por), dataVencimento: rateio.data_vencimento ?? null, dataPagamento: rateio.data_pagamento ?? null, subcategorias: subcategoriasExibicao(rateio), periodicidade: rateio.periodicidade ?? null, tipoRateio: rateio.tipo_rateio ?? null, documentos: rateio.documentos_vinculados ?? [], pagoDiretamente: Boolean(rateio.pago_diretamente), status: String(rateio.status ?? 'EM_ABERTO') })) : [] }))
