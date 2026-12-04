@@ -77,17 +77,20 @@ export function calcularBalancoMensal(
       avisos.add('Despesa mistura pagamentos por evento e campos legados; conciliar antes de fechar.')
     }
     const pagos = new Map<string, number>()
-    const registrar = (pagador: string | null, v: number, dominio: string) => {
-      if (credito(pagador, v, dominio)) pagos.set(pagador!, (pagos.get(pagador!) || 0) + v)
+    const aplicacoes: Array<{ pagadorId: string; rateio: typeof grupo[number]; valor: number; legado: boolean }> = []
+    const registrar = (pagador: string | null, valor: number, rateio: typeof grupo[number], legado = false) => {
+      if (!credito(pagador, valor, rateio.dominio)) return
+      pagos.set(pagador!, (pagos.get(pagador!) || 0) + valor)
+      aplicacoes.push({ pagadorId: pagador!, rateio, valor, legado })
     }
-    // A fonte de dinheiro é o evento; o beneficiário econômico vem do rateio
-    // ajustado. Pagamentos parciais cobrem proporcionalmente o custo da despesa.
+    // O rateio do evento identifica a obrigação coberta. Somar por pagador
+    // antes de aplicar o pagamento perderia o beneficiário de pagamentos parciais.
     for (const r of comLedger) for (const p of ledgerPorRateio.get(r.id)!) {
       if (p.status.toUpperCase() !== 'CONFIRMADO' || p.data > fim) continue
       // SHARE/HOLDING são fontes coletivas conhecidas: não são desembolso pessoal
       // nem inconsistência de identidade. O ledger também impede fallback legado.
       if (['SHARE', 'HOLDING'].includes(String(p.tipoPagador || '').toUpperCase())) continue
-      registrar(p.pagadorId, centavos(p.valor), r.dominio)
+      registrar(p.pagadorId, centavos(p.valor), r)
     }
     for (const r of grupo.filter(r => !ledgerPorRateio.has(r.id))) {
       const v = centavos(r.pagoReal)
@@ -96,19 +99,61 @@ export function calcularBalancoMensal(
       if (r.dataPagamento > fim) continue
       // Pagamentos não diretos são liquidados por caixa comum; não são crédito pessoal.
       if (!r.direto) continue
-      registrar(r.pagadorId, v, r.dominio)
+      registrar(r.pagadorId, v, r, true)
     }
     const totalPago = [...pagos.values()].reduce((s, v) => s + v, 0)
     const totalDevido = grupo.reduce((s, r) => s + r.devido, 0)
     const detalhe = { chave: `${grupo[0].dominio}|${grupo[0].origemChave}`, dominio: grupo[0].dominio, competencia: grupo[0].competencia, descricao: grupo[0].descricao, categoria: grupo[0].categoria, tipo: grupo[0].tipo, totalCentavos: totalDevido, pagoCentavos: totalPago, pendenteCentavos: Math.max(0, totalDevido-totalPago), excessoCentavos: Math.max(0, totalPago-totalDevido), rateios: grupo.map(r => ({ id: r.id, participanteId: r.participanteId, valorCentavos: r.devido, percentual: totalDevido ? r.devido/totalDevido*100 : 0 })), pagamentos: [...pagos].map(([pagadorId, valorCentavos]) => ({ pagadorId, valorCentavos })), cobertura: [] as Array<{ pagadorId: string; beneficiarioId: string; valorCentavos: number }> }
     despesas.push(detalhe)
-    const idsPagadores = [...pagos.keys()]
-    const cobertura = totalDevido ? distribuirCentavos(Math.min(totalPago, totalDevido), [...pagos.values()]) : idsPagadores.map(() => 0)
-    for (const [indice, pagador] of idsPagadores.entries()) {
-      const v = cobertura[indice]
+    const disponivel = new Map(grupo.map(r => [r.id, r.devido]))
+    const coberturas = new Map<string, Map<string, number>>()
+    const cobrir = (pagadorId: string, rateio: typeof grupo[number], valor: number) => {
+      if (!valor) return
+      disponivel.set(rateio.id, disponivel.get(rateio.id)! - valor)
+      const beneficiarios = coberturas.get(pagadorId) ?? new Map<string, number>()
+      beneficiarios.set(rateio.participanteId, (beneficiarios.get(rateio.participanteId) ?? 0) + valor)
+      coberturas.set(pagadorId, beneficiarios)
+    }
+    // Primeiro preservar TODAS as aplicações identificadas, inclusive de outro
+    // pagador, antes de examinar totais integrais legados ou ajustes de responsabilidade.
+    const excedentes = aplicacoes.map(aplicacao => {
+      const aplicado = Math.min(aplicacao.valor, disponivel.get(aplicacao.rateio.id)!)
+      cobrir(aplicacao.pagadorId, aplicacao.rateio, aplicado)
+      return { ...aplicacao, valor: aplicacao.valor - aplicado }
+    })
+    const transferenciasCobertas = new Map<string, Map<string, number>>()
+    for (const aplicacao of excedentes) {
+      if (!aplicacao.valor) continue
       if (!totalDevido) { avisos.add('Pagamento sem custo correspondente.'); continue }
-      const partes = distribuirCentavos(v, grupo.map(r => r.devido))
-      grupo.forEach((r, i) => { atribuir(pagador, r.participanteId, partes[i]); detalhe.cobertura.push({pagadorId: pagador, beneficiarioId: r.participanteId, valorCentavos: partes[i]}) })
+      // Um evento só muda de beneficiário mediante ajuste explícito daquele
+      // rateio. O destino e o valor transferido vêm do ajuste, nunca das cotas.
+      const pesos = grupo.map(r => aplicacao.legado ? disponivel.get(r.id)!
+        : Math.min(disponivel.get(r.id)!, Math.max(0,
+          ajustes.filter(a => a.origemRateioId === aplicacao.rateio.id && a.destinoRateioId === r.id)
+            .reduce((s, a) => s + a.valor, 0)
+          - ajustes.filter(a => a.origemRateioId === r.id && a.destinoRateioId === aplicacao.rateio.id)
+            .reduce((s, a) => s + a.valor, 0)
+          - (transferenciasCobertas.get(aplicacao.rateio.id)?.get(r.id) ?? 0))))
+      const saldo = pesos.reduce((s, valor) => s + valor, 0)
+      const coberto = Math.min(aplicacao.valor, saldo)
+      if (coberto) {
+        const partes = distribuirCentavos(coberto, pesos)
+        grupo.forEach((r, i) => {
+          cobrir(aplicacao.pagadorId, r, partes[i])
+          if (!aplicacao.legado && partes[i]) {
+            const destinos = transferenciasCobertas.get(aplicacao.rateio.id) ?? new Map<string, number>()
+            destinos.set(r.id, (destinos.get(r.id) ?? 0) + partes[i])
+            transferenciasCobertas.set(aplicacao.rateio.id, destinos)
+          }
+        })
+      }
+      if (!aplicacao.legado && coberto < aplicacao.valor) {
+        avisos.add('Pagamento supera o saldo do rateio indicado: conciliar a aplicação; excedente não atribuído a outro cotista.')
+      }
+    }
+    for (const [pagadorId, beneficiarios] of coberturas) for (const [beneficiarioId, valorCentavos] of beneficiarios) {
+      atribuir(pagadorId, beneficiarioId, valorCentavos)
+      detalhe.cobertura.push({ pagadorId, beneficiarioId, valorCentavos })
     }
     if (totalPago > totalDevido) avisos.add('Pagamento supera o custo: revisar duplicidade ou adiantamento.')
     if (grupo.some(r => r.origemChave.startsWith('SEM_VINCULO:')) && grupo.some(r => r.pagoReal > r.devido)) {
