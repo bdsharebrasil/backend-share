@@ -1,6 +1,7 @@
 import { carregarVinculosReembolso } from './financeiro/reembolsosConsulta'
 import { usuarioPodeAcessarCaixaShare } from './financeiro/access'
 import { Hono } from 'hono'
+import { cancelarLancamentoComEspelhos } from './financeiro/cancelarLancamento'
 import { editarMovimentoHolding } from './financeiro/editarMovimentoHolding'
 import { prepararCorrecaoFluxoShare } from './financeiro/corrigirFluxoShare'
 import {
@@ -694,11 +695,8 @@ financeiroRoutes.delete('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
-    if (ehRateioPai) {
-      await db.batch([
-        db.prepare("UPDATE rateio_despesas SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE lancamento_id = ?").bind(id),
-        db.prepare("UPDATE lancamentos SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ?").bind(id),
-      ])
+    if (ehRateioPai || origem === 'lancamentos') {
+      await cancelarLancamentoComEspelhos(db, id)
       return c.json({ ok: true, id, status: 'CANCELADO', origem })
     }
     await db.prepare(`UPDATE ${origem} SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(id).run()

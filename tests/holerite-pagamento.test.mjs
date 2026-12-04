@@ -317,3 +317,20 @@ test('registro preserva a validação de CPF mesmo com nome completo idêntico',
     assert.equal((await post(payload({holerite_dados:{...leitura(),cpf:'12345678909'}}))).status,200)
   }finally{sqlite.close()}
 })
+
+test('consulta recupera competência salva com holerite e informa meses disponíveis sem misturar empresas',async()=>{
+  const {sqlite,app,env,post}=banco()
+  try{
+    assert.equal((await post(payload())).status,200)
+    assert.equal((await post(payload({mes:11,idempotency_key:'folha-novembro',holerite_dados:{...leitura(),mes:11},holerite_url:anexo.replace('/2026/12/','/2026/11/')}))).status,200)
+    sqlite.exec("INSERT INTO empresa VALUES ('outra');INSERT INTO pagamentos_folha (id,empresa_id,user_id,status,competencia_ano,competencia_mes) VALUES ('fora','outra','emp','PENDENTE',2027,1)")
+    for(const mes of [11,12]){
+      const r=await app.request(`/pagamentos-folha?ano=2026&mes=${mes}`,{headers:{authorization:'Bearer teste'}},env)
+      assert.equal(r.status,200);const dados=await r.json()
+      assert.deepEqual(dados.competencias.map(c=>[c.ano,c.mes,c.total,c.holerites]),[[2026,12,1,1],[2026,11,1,1]])
+      assert.equal(dados.pagamentos.length,1);assert.equal(dados.pagamentos[0].competencia_mes,mes)
+      assert.equal(dados.pagamentos[0].status,'PENDENTE');assert.ok(dados.pagamentos[0].holerite_url)
+      assert.equal(JSON.parse(dados.pagamentos[0].holerite_dados_json).totalLiquidoCentavos,450000)
+    }
+  }finally{sqlite.close()}
+})

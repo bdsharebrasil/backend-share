@@ -206,7 +206,12 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
        WHERE p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO' AND p.empresa_id = ?
        ORDER BY p.user_id, p.rotulo
     `).bind(ano, mes, empresaId).all<Record<string, unknown>>()
-    return c.json({ pagamentos: result.results ?? [], empresas: (opcoes.results ?? []).map(e => ({ id: e.id, nome: e.razao_social || e.id, cnpj: e.cnpj || null })), empresa_id: empresaId, pode_marcar_pago: await usuarioPodeAcessarCaixaShare(db, acesso.userId) })
+    const competencias = await db.prepare(`SELECT competencia_ano AS ano, competencia_mes AS mes, COUNT(*) AS total,
+      SUM(CASE WHEN holerite_url IS NOT NULL THEN 1 ELSE 0 END) AS holerites
+      FROM pagamentos_folha WHERE empresa_id = ? AND status <> 'CANCELADO'
+      GROUP BY competencia_ano, competencia_mes ORDER BY competencia_ano DESC, competencia_mes DESC`)
+      .bind(empresaId).all<{ ano: number; mes: number; total: number; holerites: number }>()
+    return c.json({ pagamentos: result.results ?? [], competencias: competencias.results ?? [], empresas: (opcoes.results ?? []).map(e => ({ id: e.id, nome: e.razao_social || e.id, cnpj: e.cnpj || null })), empresa_id: empresaId, pode_marcar_pago: await usuarioPodeAcessarCaixaShare(db, acesso.userId) })
   } catch (error) {
     console.error('[pagamentos-folha] falha ao listar', error)
     return erro(c, 'falha_ao_listar_pagamentos_folha', 503)
