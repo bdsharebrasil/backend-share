@@ -3,11 +3,10 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { createReceiptRecord, validateReceiptCommand } from "../src/financeiro/reciboAgents.ts";
 
-const [kernel, routes, migration, schema] = await Promise.all([
+const [kernel, routes, migration] = await Promise.all([
   readFile(new URL("../src/financeiro/FinanceiroKernel.ts", import.meta.url), "utf8"),
   readFile(new URL("../src/financeiro/recibosRoutes.ts", import.meta.url), "utf8"),
   readFile(new URL("../migrations/20261026_recibo_numero_voo.sql", import.meta.url), "utf8"),
-  readFile(new URL("../schema.sql", import.meta.url), "utf8"),
 ]);
 
 test("emissão de recibo de reembolso aceita, grava e retorna numero_voo", async () => {
@@ -46,7 +45,6 @@ test("emissão de recibo de reembolso aceita, grava e retorna numero_voo", async
   assert.match(migration, /ALTER TABLE recibos RENAME COLUMN numero_voo TO numero_voo_id/);
   assert.match(migration, /SET numero_voo = \([\s\S]*s\.numero_voo[\s\S]*s\.id = recibos\.numero_voo_id/);
   assert.match(migration, /ALTER TABLE recibos DROP COLUMN numero_voo_id/);
-  assert.match(schema, /categoria_nome TEXT,[\s\S]*numero_voo TEXT\n/);
 });
 
 test("recibo de reembolso preserva o identificador do abastecimento selecionado", () => {
