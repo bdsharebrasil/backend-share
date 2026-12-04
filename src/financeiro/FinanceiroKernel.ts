@@ -1408,6 +1408,8 @@ export async function createExpense(
   const ehDespesaCliente = String(command.tipo_caixa || '').toUpperCase() === 'CLIENTE'
   const contaPagarId = ehDespesaCliente ? null : id()
   const status = 'EM_ABERTO'
+  const reembolsoAutomatico = reembolsavel && !ehDespesaCliente && !command.colaborador_id
+    && (context?.kind === 'CLIENTE' || lines.length > 0)
   const statements = [
     insertStatement(
       db,
@@ -1479,14 +1481,14 @@ export async function createExpense(
       },
       ['id', 'data_vencimento', 'valor_centavos', 'lancamentos_id'],
     )] : []),
-    ...clientAllocationStatements(
+    ...(reembolsoAutomatico ? [] : clientAllocationStatements(
       db,
       schema,
       command,
       lancamentoId,
       lines,
       userId,
-    ),
+    )),
     auditStatement(
       db,
       schema,
@@ -1501,8 +1503,21 @@ export async function createExpense(
     ),
   ]
 
+  let reembolsoCriado: Row | null = null
+  if (reembolsoAutomatico) {
+    const categoriaCliente = await db.prepare('SELECT categoria_cliente_id FROM categoria_movimentacao_share WHERE id = ?')
+      .bind(command.categoria_id).first<{ categoria_cliente_id: string | null }>()
+    const reembolso = await prepararReembolso(db, schema, {
+      ...command,
+      categoria_cliente_id: command.categoria_cliente_id ?? categoriaCliente?.categoria_cliente_id,
+      idempotency_key: `reembolso-despesa:${lancamentoId}`,
+    }, userId, lancamentoId, escopo)
+    statements.push(...reembolso.statements)
+    reembolsoCriado = reembolso.result
+  }
   await db.batch(statements)
   return {
+    ...(reembolsoCriado ? { reembolso: reembolsoCriado } : {}),
     id: lancamentoId,
     lancamento_id: lancamentoId,
     contaPagarId,
@@ -2730,11 +2745,13 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   statements.push(auditStatement(db, schema, 'contas_areceber', receivableId, 'BAIXA', userId, newTotal, finalTotal, nullableText(body.motivo), nullableText(body.idempotency_key)))
   if (reimbursement && novoStatusConta === 'RECEBIDO') {
     statements.push(db.prepare("UPDATE reembolsos SET status = 'REEMBOLSADO', recebido_em = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status <> 'REEMBOLSADO'").bind(lastDate, reimbursement.id))
-    if (reembolsoReclassificado) {
-      statements.push(updateStatement(db, schema, 'lancamentos', {
-        reembolso_quitado: 1, atualizado_em: new Date().toISOString(),
-      }, 'id = ?', [reimbursement.lancamento_origem_id]))
-    }
+    statements.push(db.prepare(`UPDATE lancamentos SET reembolso_quitado = CASE WHEN
+        COALESCE((SELECT SUM(cr.valor_centavos) FROM reembolsos re
+          JOIN contas_areceber cr ON cr.id=re.conta_receber_id
+          WHERE re.lancamento_origem_id=lancamentos.id AND re.status<>'CANCELADO'
+            AND cr.status IN ('RECEBIDO','PAGO')),0) >= valor_centavos
+        THEN 1 ELSE 0 END, atualizado_em=CURRENT_TIMESTAMP WHERE id=?`)
+      .bind(reimbursement.lancamento_origem_id))
   }
   if (row.recibos_saida_id) statements.push(updateStatement(db, schema, 'recibos_saida', { status: novoStatusConta, atualizado_em: new Date().toISOString() }, 'id = ?', [row.recibos_saida_id]))
   if (row.nf_saida_id && schema.get('notas_fiscais_saida')?.has('status')) statements.push(updateStatement(db, schema, 'notas_fiscais_saida', { status: novoStatusConta }, 'id = ?', [row.nf_saida_id]))
@@ -3646,6 +3663,7 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
 
   const amount = asPositiveCents(receipt.valor)
   const reimbursementId = id()
+  const entradaShareId = id()
   const clientLancamentoId = id()
   const contaReceberId = id()
   const data = dateValue(body.data ?? receipt.data_emissao)
@@ -3703,12 +3721,24 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
       origem_tipo: 'RECIBO_REEMBOLSO', origem_id: reimbursementId,
       idempotency_key: `recibo-reembolso-cliente:${receiptId}`, criado_por: userId,
     }, ['id', 'descricao', 'fluxo', 'valor_centavos']),
+    insertStatement(db, schema, 'lancamentos', {
+      id: entradaShareId, aeronave_id: receipt.aeronave_id, cotista_aeronave_id: cotistaId,
+      descricao: receipt.descricao || 'Reembolso de despesa',
+      categoria_share_id: receipt.share_categoria_id, categoria_nome: 'REEMBOLSOS ENTRADAS',
+      grupo_categoria: 'REEMBOLSO', fluxo: 'ENTRADA', tipo_caixa: 'SHARE',
+      valor_centavos: amount, data_emissao: data, data_vencimento: vencimento,
+      status: 'EM_ABERTO', escopo_financeiro: 'CAIXA_SHARE',
+      numero_recibo: nullableText(receipt.numero_recibo), url_recibo: nullableText(receipt.url_recibo),
+      origem_tipo: 'REEMBOLSO', origem_id: reimbursementId,
+      idempotency_key: `recibo-reembolso-entrada:${receiptId}`, criado_por: userId,
+    }, ['id', 'fluxo', 'tipo_caixa', 'valor_centavos']),
     insertStatement(db, schema, 'contas_areceber', {
       id: contaReceberId, data_vencimento: vencimento, valor_centavos: amount, descricao: receipt.descricao || 'Reembolso de despesa',
       categoria_nome: 'REEMBOLSO', aeronave_id: receipt.aeronave_id, cotista_id: cotistaId,
-      lancamentos_id: clientLancamentoId, origem_tipo: 'RECIBO_REEMBOLSO', origem_id: receiptId,
+      lancamentos_id: entradaShareId, origem_tipo: 'RECIBO_REEMBOLSO', origem_id: receiptId,
       status: 'EM_ABERTO', idempotency_key: `recibo-reembolso-cliente:${receiptId}:CONTA_RECEBER`, criado_por: userId,
     }, ['id', 'valor_centavos']),
+    linkStatement(db, schema, 'LANCAMENTO', text(receipt.share_lancamento_id), 'LANCAMENTO', entradaShareId, 'REEMBOLSO_ENTRADA', userId),
     linkStatement(db, schema, 'RECIBO', receiptId, 'LANCAMENTO', clientLancamentoId, 'RECIBO_LANCAMENTO_CLIENTE', userId),
     ...(abastecimentosId ? [linkStatement(db, schema, 'LANCAMENTO', clientLancamentoId, 'ABASTECIMENTO', abastecimentosId, 'LANCAMENTO_ABASTECIMENTO', userId)] : []),
     linkStatement(db, schema, 'LANCAMENTO', text(receipt.share_lancamento_id), 'CONTA_A_RECEBER', contaReceberId, 'REEMBOLSO_CONTA_RECEBER', userId),

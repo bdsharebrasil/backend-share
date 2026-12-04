@@ -1,3 +1,5 @@
+import { carregarVinculosReembolso } from './financeiro/reembolsosConsulta'
+import { usuarioPodeAcessarCaixaShare } from './financeiro/access'
 import { Hono } from 'hono'
 import { editarMovimentoHolding } from './financeiro/editarMovimentoHolding'
 import { prepararCorrecaoFluxoShare } from './financeiro/corrigirFluxoShare'
@@ -249,6 +251,15 @@ financeiroRoutes.get('/lancamentos/opcoes', async (c) => {
     const [categorias, contas, empresas, fornecedores] = await Promise.all(consultas)
     return c.json({ categorias, contas_bancarias: contas, empresas, fornecedores })
   } catch (error) { return errorResponse(c, error) }
+})
+
+financeiroRoutes.get('/reembolsos/vinculos', async (c) => {
+  try {
+    const userId = c.get('userId')
+    if (!userId || !await usuarioPodeAcessarCaixaShare(c.env.SHARE_DB, userId)) return c.json({ error: 'acesso_negado' }, 403)
+    return c.json({ reembolsos: await carregarVinculosReembolso(c.env.SHARE_DB) })
+  }
+  catch (error) { return errorResponse(c, error) }
 })
 
 financeiroRoutes.get('/lancamentos', async (c) => {
