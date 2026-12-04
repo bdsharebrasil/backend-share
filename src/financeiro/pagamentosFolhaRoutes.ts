@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
-import { extrairHolerite } from './holeriteOcr'
-import { nomeHoleriteCorresponde } from './holerite'
+import { extrairHolerite, extrairIdentidadeHolerite } from './holeriteOcr'
+import { identidadeHoleriteCorresponde } from './holerite'
 import { usuarioPodeAcessarCaixaShare } from './access'
 import { checkRateLimit } from '../lib/cache'
 import {
@@ -36,7 +36,7 @@ type PagamentoAtual = {
   observacoes: string | null
   idempotency_key: string | null
 }
-type EmpresaContexto = { empresaId: string; colaborador: { id: string; nome_completo: string; nome_exibicao: string | null; status: string | null } }
+type EmpresaContexto = { empresaId: string; colaborador: { id: string; nome_completo: string; nome_exibicao: string | null; cpf: string | null; status: string | null } }
 
 export const pagamentosFolhaRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 const ROTULOS = new Set<RotuloPagamentoFolha>(['SALARIO', 'FERIAS', '13_P1', '13_P2', 'BENEFICIO', 'HORAS_VOO', 'EXTRA', 'RESCISAO', 'ADIANTAMENTO'])
@@ -78,8 +78,8 @@ async function empresasDoUsuario(db: D1Database, userId: string): Promise<string
 
 async function resolverContextoColaborador(db: D1Database, userId: string, actorId: string, empresaSolicitada?: string | null): Promise<EmpresaContexto | null> {
   const colaborador = await db.prepare(`
-    SELECT id, nome_completo, nome_exibicao, status FROM user_profiles WHERE id = ? LIMIT 1
-  `).bind(userId).first<{ id: string; nome_completo: string; nome_exibicao: string | null; status: string | null }>()
+    SELECT id, nome_completo, nome_exibicao, cpf, status FROM user_profiles WHERE id = ? LIMIT 1
+  `).bind(userId).first<EmpresaContexto['colaborador']>()
   if (!colaborador) return null
 
   const [empresasColaborador, empresasAtor] = await Promise.all([
@@ -227,7 +227,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     if (!(await verificarContaPagamento(db, payload.conta_pagamento_id))) return erro(c, 'conta_pagamento_invalida', 400)
     if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload) || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)) return erro(c, 'url_de_anexo_invalida', 400)
-    if (payload.holerite_dados && !nomeHoleriteCorresponde(payload.holerite_dados.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
+    if (payload.holerite_dados && !identidadeHoleriteCorresponde(payload.holerite_dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
     if (payload.holerite_dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
 
     const atuais = await carregarAtuais(db, contexto.empresaId, payload)
@@ -431,8 +431,12 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/ler-holerite', async (c) => {
     const bytes = await file.arrayBuffer()
     if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
     if (!await checkRateLimit(c, `holerite:${acesso.userId}`, 10)) return erro(c, 'limite_de_leituras_holerite', 429)
-    const leitura = await extrairHolerite(bytes, file.type, c.env.GEMINI_API_KEY)
-    if (!nomeHoleriteCorresponde(leitura.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
+    let leitura = await extrairHolerite(bytes, file.type, c.env.GEMINI_API_KEY)
+    if (!identidadeHoleriteCorresponde(leitura, contexto.colaborador)) {
+      const identidade = await extrairIdentidadeHolerite(bytes, file.type, c.env.GEMINI_API_KEY)
+      if (!identidadeHoleriteCorresponde(identidade, contexto.colaborador)) return c.json({ error: 'holerite_de_outro_colaborador', message: 'A identificação lida no holerite não confere com o colaborador selecionado, mesmo após uma segunda leitura. Confira o arquivo e o cadastro.' }, 409)
+      leitura = { ...leitura, ...identidade }
+    }
     if (!await empresaDoHoleriteCorresponde(c.env.SHARE_DB, contexto.empresaId, leitura.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
     return c.json({ leitura })
   } catch (error) {

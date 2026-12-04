@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import { Hono } from 'hono'
 import { pagamentosFolhaRoutes } from '../src/financeiro/pagamentosFolhaRoutes.ts'
-import { validarHolerite, nomeHoleriteCorresponde } from '../src/financeiro/holerite.ts'
+import { validarHolerite, nomeHoleriteCorresponde, identidadeHoleriteCorresponde } from '../src/financeiro/holerite.ts'
 import { extrairHolerite } from '../src/financeiro/holeriteOcr.ts'
 import { validarRegistroPagamentoFolha } from '../src/financeiro/pagamentosFolha.ts'
 import { readFileSync } from 'node:fs'
@@ -46,6 +46,7 @@ function banco() {
       salario_base_centavos INTEGER,media_variaveis_centavos INTEGER,valor_bruto_centavos INTEGER,inss_centavos INTEGER,irrf_centavos INTEGER,
       valor_liquido_centavos INTEGER,data_pagamento TEXT,status TEXT,aprovado_por TEXT,aprovado_em TEXT,atualizado_em TEXT,
       UNIQUE(empresa_id,user_id,ano,parcela));`)
+  sqlite.exec('ALTER TABLE user_profiles ADD COLUMN cpf TEXT')
   sqlite.exec(readFileSync(new URL('../migrations/20261204_holerite_dados_folha.sql',import.meta.url),'utf8'))
   const db={prepare(sql){let args=[];return {bind(...a){args=a;return this},async first(){return sqlite.prepare(sql).get(...args)||null},
     async all(){return {results:sqlite.prepare(sql).all(...args)}},async run(){return {meta:sqlite.prepare(sql).run(...args)}}}},
@@ -261,5 +262,58 @@ test('gestor ou colaborador vinculado somente a outra empresa não opera a folha
     assert.equal((await post(payload())).status,404)
     sqlite.exec("DELETE FROM usuarios_empresas WHERE usuario_id='admin'; UPDATE usuarios_empresas SET empresa_id='outra' WHERE usuario_id='emp'")
     assert.equal((await post(payload())).status,404)
+  }finally{sqlite.close()}
+})
+
+test('identidade aceita duas vias ou CPF coincidente, mas rejeita nome parcial e CPF divergente',()=>{
+  const perfil={nome_completo:'Ana Maria da Silva',nome_exibicao:'Ana',cpf:'123.456.789-09'}
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'ANA MARIA DA SILVA ANA MARIA DA SILVA',cpf:null},perfil),true)
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'ANA MARIA',cpf:null},perfil),false)
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'Ana',cpf:null},perfil),false)
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'Nome com erro na leitura',cpf:'12345678909'},perfil),true)
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'ANA MARIA DA SILVA',cpf:'111.444.777-35'},perfil),false)
+  assert.equal(identidadeHoleriteCorresponde({nomeColaborador:'ANA MARIA DA SILVA',cpf:'00000000000'},perfil),false)
+})
+test('divergência na primeira leitura dispara identificação independente sem informar nome esperado à IA',async()=>{
+  const {sqlite,app,env}=banco();const original=globalThis.fetch;let chamadas=0
+  try{
+    const bytes='%PDF-1.7\nholerite sintetico em duas vias'
+    globalThis.fetch=async(_url,options)=>{
+      chamadas++;const body=JSON.parse(options.body)
+      assert.equal(atob(body.contents[0].parts[0].inlineData.data),bytes)
+      if(chamadas===1) return respostaGemini({...leitura(),nomeColaborador:'EMPRESA TESTE'})
+      assert.equal(JSON.stringify(body).includes('ANA MARIA SILVA'),false)
+      return respostaGemini({nomeColaborador:'ANA MARIA SILVA',cpf:null,multiplosColaboradores:false})
+    }
+    const form=new FormData();form.append('arquivo',new Blob([bytes],{type:'application/pdf'}),'duas-vias.pdf');form.append('user_id','emp')
+    const r=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste'},body:form},env)
+    assert.equal(r.status,200,await r.clone().text());const dados=(await r.json()).leitura
+    assert.equal(dados.nomeColaborador,'ANA MARIA SILVA');assert.equal(dados.totalLiquidoCentavos,450000)
+    assert.equal(chamadas,2);assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+  }finally{globalThis.fetch=original;sqlite.close()}
+})
+test('releitura não libera outro empregado nem documento com pessoas diferentes',async()=>{
+  const {sqlite,app,env}=banco();const original=globalThis.fetch
+  try{
+    for(const multiplo of [false,true]){
+      let chamadas=0
+      globalThis.fetch=async()=>{
+        chamadas++
+        return respostaGemini(chamadas===1 ? {...leitura(),nomeColaborador:'OUTRA PESSOA'} : {nomeColaborador:'OUTRA PESSOA',cpf:null,multiplosColaboradores:multiplo})
+      }
+      const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7'],{type:'application/pdf'}),'teste.pdf');form.append('user_id','emp')
+      const r=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste'},body:form},env)
+      assert.equal(r.status,multiplo ? 422 : 409);assert.equal(chamadas,2)
+    }
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+  }finally{globalThis.fetch=original;sqlite.close()}
+})
+test('registro preserva a validação de CPF mesmo com nome completo idêntico',async()=>{
+  const {sqlite,post}=banco()
+  try{
+    sqlite.exec("UPDATE user_profiles SET cpf='123.456.789-09' WHERE id='emp'")
+    const r=await post(payload({holerite_dados:{...leitura(),cpf:'11144477735'}}))
+    assert.equal(r.status,409);assert.equal((await r.json()).error,'holerite_de_outro_colaborador')
+    assert.equal((await post(payload({holerite_dados:{...leitura(),cpf:'12345678909'}}))).status,200)
   }finally{sqlite.close()}
 })
