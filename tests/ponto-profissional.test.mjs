@@ -508,6 +508,36 @@ test("RH e gestor não autoaprovam e colaborador financeiro não ganha acesso de
   assert.equal(await podeGerirPonto(db, user("dp"), "dp"), false);
   sql.close();
 });
+test("Financeiro Master não gere ponto mesmo com vínculo de coordenador ou função adicional", async () => {
+  const { db, user, sql } = banco();
+  try {
+    sql.exec(`UPDATE user_profiles SET tipo_user='Financeiro Master' WHERE id='ana';
+      INSERT INTO ponto_escalas (id,nome,tipo,ciclo_json) VALUES ('e-fm','Folga','ROTATIVA','[{"tipo":"FOLGA"}]');
+      INSERT INTO ponto_vinculos (id,user_id,escala_id,regra_id,gestor_id,data_base,vigencia_inicio,fuso_horario,criado_por)
+        VALUES ('v-fm','bea','e-fm','referencia-interna-2026-admin','ana','2026-01-01','2026-01-01','America/Cuiaba','dp');`);
+    assert.deepEqual(await permissoesPonto(db,user('ana')), {dp:false,gestor:false,geral:false});
+    assert.equal(await podeGerirPonto(db,user('ana'),'bea'),false);
+    sql.exec("INSERT INTO usuarios_funcoes (user_id,funcao) VALUES ('ana','rh')");
+    assert.deepEqual(await permissoesPonto(db,user('ana')), {dp:false,gestor:false,geral:false});
+    assert.equal((await listarCoordenadoresPonto(db)).some(u=>u.id==='ana'),false);
+  } finally { sql.close(); }
+});
+test("API nega equipe, configuração e espelho de terceiros ao Financeiro Master e mantém o próprio ponto", async () => {
+  await apiCoordenacao(async ({sql,api})=>{
+    sql.exec(`UPDATE user_profiles SET tipo_user='financeiro_master' WHERE id='ana';
+      INSERT INTO ponto_escalas (id,nome,tipo,ciclo_json) VALUES ('e-fm-api','Folga','ROTATIVA','[{"tipo":"FOLGA"}]');
+      INSERT INTO ponto_vinculos (id,user_id,escala_id,regra_id,gestor_id,data_base,vigencia_inicio,fuso_horario,criado_por)
+        VALUES ('v-fm-api','bea','e-fm-api','referencia-interna-2026-admin','ana','2026-01-01','2026-01-01','America/Cuiaba','dp');`);
+    const contexto=await api('ana','/contexto');assert.equal(contexto.status,200);
+    assert.deepEqual((await contexto.json()).permissoes,{dp:false,gestor:false,geral:false});
+    for(const path of ['/gestao?mes=2026-11','/configuracao','/espelho?mes=2026-11&user_id=bea']) assert.equal((await api('ana',path)).status,403,path);
+    assert.equal((await api('ana','/espelho?mes=2026-11')).status,200);
+    for(const papel of ['FINANCEIRO-MASTER','financeiromaster']) {
+      sql.prepare('UPDATE user_profiles SET tipo_user=? WHERE id=?').run(papel,'ana');
+      assert.equal((await api('ana','/gestao?mes=2026-11')).status,403);
+    }
+  });
+});
 test("fuso local é independente de UTC e valida parâmetros inválidos", () => {
   assert.equal(
     horarioNoFuso(new Date("2026-11-17T02:00:00Z"), "America/Cuiaba").data,
