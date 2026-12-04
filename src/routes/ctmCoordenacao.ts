@@ -158,11 +158,12 @@ coordenacao.get(inicio+'/previsoes',async c=>{
     db.prepare("SELECT tempo_ac,tempo_cor,tempo_dep,tempo_pou,tempo_voo,tempo_total FROM lancamentos_diario_bordo WHERE aeronave_id=? AND date(data_registro) BETWEEN date(?,'-89 days') AND date(?)").bind(id,hoje,hoje).all(),
     db.prepare(`SELECT * FROM ctm_programa_manutencao WHERE aeronave_id=? AND ${ativo('programa','ctm_programa_manutencao')}`).bind(id).all(),
     db.prepare(`SELECT * FROM ctm_mapa_componente WHERE aeronave_id=? AND ${ativo('componentes','ctm_mapa_componente')}`).bind(id).all()])
-  const porVoo=d?.modo_celula==='tvoo'
+  const modoSolicitado=c.req.query('modo')
+  const porVoo=modoSolicitado==='tvoo' || (modoSolicitado!=='celula' && d?.modo_celula==='tvoo')
   const leitura=porVoo?d?.celula_atual_tvoo:d?.celula_atual_ttotal
   const horas=leitura==null?null:Number(leitura)
   const tempos=voos.results.map(v=>porVoo?temposVooPortal(v).minutosVoo:temposVooPortal(v).minutosOperacionais)
   const media=d && tempos.length && tempos.every(v=>v!=null)?tempos.reduce<number>((a,b)=>a+Number(b),0)/5400:null
   const itens=[...programa.results.map(r=>prever(r,false,horas,media,hoje)),...componentes.results.map(r=>prever(r,true,horas,media,hoje))]
-  return c.json({horas,media,itens:itens.sort((a,b)=>(a.data||'9999').localeCompare(b.data||'9999'))})
+  return c.json({modo:porVoo?'tvoo':'celula',horas,media,itens:itens.sort((a,b)=>(a.data||'9999').localeCompare(b.data||'9999'))})
 })
