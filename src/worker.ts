@@ -74,7 +74,7 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'AVATAR_AERONAVES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS'>
+type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS'>
 
 interface ReservationRequest {
   hotelId: string
@@ -831,13 +831,8 @@ app.post('/api/upload', async (c) => {
 
 app.get('/api/sharebrasil/aeronave-imagem', async c => {
   const key = String(c.req.query('key') || '')
-  if (!/^(?:avatar-aeronaves|aeronaves\/images)\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key)) return c.notFound()
-  const legado = key.startsWith('aeronaves/images/')
+  if (!/^avatar-aeronaves\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9._-]+$/.test(key)) return c.notFound()
   let object = await c.env.SHARE_FILES?.get(key)
-  if (!object && legado) {
-    // TEMPORÁRIO: remover após migração
-    object = await c.env.AVATAR_AERONAVES.get(key)
-  }
   if (!object) return c.notFound()
   const headers = new Headers()
   object.writeHttpMetadata(headers)
