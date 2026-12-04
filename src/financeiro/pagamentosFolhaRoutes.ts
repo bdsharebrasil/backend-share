@@ -15,7 +15,7 @@ type Bindings = {
   SHARE_DB: D1Database
   SHARE_FILES?: R2Bucket
   FILES?: R2Bucket
-  ANTHROPIC_API_KEY?: string
+  GEMINI_API_KEY?: string
   CACHE_KV: KVNamespace
   RATE_LIMITER: DurableObjectNamespace
 }
@@ -42,6 +42,7 @@ export const pagamentosFolhaRoutes = new Hono<{ Bindings: Bindings; Variables: V
 const ROTULOS = new Set<RotuloPagamentoFolha>(['SALARIO', 'FERIAS', '13_P1', '13_P2', 'BENEFICIO', 'HORAS_VOO', 'EXTRA', 'RESCISAO', 'ADIANTAMENTO'])
 const EXTENSOES: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
 const TAMANHO_MAXIMO_ANEXO = 10 * 1024 * 1024
+const EMPRESA_FOLHA_SHARE = 'de09adbe-953a-45eb-b5a1-c24656b59b77'
 
 function erro(c: any, error: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 429 | 503) {
   return c.json({ error }, status)
@@ -85,23 +86,10 @@ async function resolverContextoColaborador(db: D1Database, userId: string, actor
     empresasDoUsuario(db, userId),
     empresasDoUsuario(db, actorId),
   ])
-  let empresaId: string | undefined
-  if (empresaSolicitada) {
-    if (empresasColaborador.length && !empresasColaborador.includes(empresaSolicitada)) return null
-    if (!await db.prepare('SELECT id FROM empresa WHERE id = ?').bind(empresaSolicitada).first()) return null
-    empresaId = empresaSolicitada
-  } else if (empresasColaborador.length === 1) empresaId = empresasColaborador[0]
-  else if (empresasColaborador.length > 1) {
-    const coincidentes = empresasColaborador.filter((id) => empresasAtor.includes(id))
-    if (coincidentes.length === 1) empresaId = coincidentes[0]
-    else return null
-  } else if (empresasAtor.length === 1) {
-    empresaId = empresasAtor[0]
-  } else {
-    const empresas = await db.prepare('SELECT id FROM empresa ORDER BY id LIMIT 2').all<{ id: string }>()
-    if ((empresas.results ?? []).length === 1) empresaId = empresas.results![0].id
-  }
-  if (!empresaId) return null
+  const empresaId = EMPRESA_FOLHA_SHARE
+  if (empresaSolicitada && empresaSolicitada !== empresaId) return null
+  if (empresasColaborador.length && !empresasColaborador.includes(empresaId)) return null
+  if (!await db.prepare('SELECT id FROM empresa WHERE id = ?').bind(empresaId).first()) return null
   if (empresasAtor.length && !empresasAtor.includes(empresaId)) return null
   return { empresaId, colaborador }
 }
@@ -206,7 +194,8 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const empresas = await empresasDoUsuario(db, acesso.userId)
-    const opcoes = await db.prepare(`SELECT * FROM empresa${empresas.length ? ` WHERE id IN (${empresas.map(() => '?').join(', ')})` : ''} ORDER BY id`).bind(...empresas).all<{ id: string; razao_social?: string; cnpj?: string }>()
+    if (empresas.length && !empresas.includes(EMPRESA_FOLHA_SHARE)) return erro(c, 'empresa_folha_nao_autorizada', 403)
+    const opcoes = await db.prepare('SELECT * FROM empresa WHERE id = ?').bind(EMPRESA_FOLHA_SHARE).all<{ id: string; razao_social?: string; cnpj?: string }>()
     const empresaSolicitada = c.req.query('empresa_id')?.trim()
     if (empresaSolicitada && !opcoes.results?.some(e => e.id === empresaSolicitada)) return erro(c, 'empresa_folha_nao_autorizada', 403)
     const empresaId = empresaSolicitada || (opcoes.results?.length === 1 ? opcoes.results[0].id : null)
@@ -428,7 +417,7 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
 pagamentosFolhaRoutes.post('/pagamentos-folha/ler-holerite', async (c) => {
   const acesso = await autorizar(c)
   if ('resposta' in acesso) return acesso.resposta
-  if (!c.env.ANTHROPIC_API_KEY) return erro(c, 'leitura_holerite_indisponivel', 503)
+  if (!c.env.GEMINI_API_KEY) return erro(c, 'leitura_holerite_indisponivel', 503)
   try {
     const form = await c.req.formData()
     const raw = form.get('arquivo')
@@ -442,7 +431,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/ler-holerite', async (c) => {
     const bytes = await file.arrayBuffer()
     if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
     if (!await checkRateLimit(c, `holerite:${acesso.userId}`, 10)) return erro(c, 'limite_de_leituras_holerite', 429)
-    const leitura = await extrairHolerite(bytes, file.type, c.env.ANTHROPIC_API_KEY)
+    const leitura = await extrairHolerite(bytes, file.type, c.env.GEMINI_API_KEY)
     if (!nomeHoleriteCorresponde(leitura.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
     if (!await empresaDoHoleriteCorresponde(c.env.SHARE_DB, contexto.empresaId, leitura.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
     return c.json({ leitura })
