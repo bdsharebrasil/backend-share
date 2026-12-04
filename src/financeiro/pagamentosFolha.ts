@@ -1,5 +1,6 @@
+import { validarHolerite, type HoleriteLido } from './holerite'
 export type TipoPagamentoFolha = 'SALARIO' | 'FERIAS' | 'DECIMO_TERCEIRO' | 'RESCISAO' | 'ADIANTAMENTO' | 'OUTRO'
-export type RotuloPagamentoFolha = 'SALARIO' | 'FERIAS' | '13_P1' | '13_P2' | 'BENEFICIO' | 'HORAS_VOO' | 'EXTRA'
+export type RotuloPagamentoFolha = 'SALARIO' | 'FERIAS' | '13_P1' | '13_P2' | 'BENEFICIO' | 'HORAS_VOO' | 'EXTRA' | 'RESCISAO' | 'ADIANTAMENTO'
 
 export type ItemPagamentoFolha = {
   rotulo: RotuloPagamentoFolha
@@ -12,12 +13,15 @@ export type RegistrarPagamentoFolha = {
   ano: number
   mes: number
   data_pagamento: string | null
+  data_prevista: string | null
   conta_pagamento_id: string | null
   observacoes: string | null
   comprovante_url: string | null
   holerite_url: string | null
   itens: ItemPagamentoFolha[]
   idempotency_key: string
+  status_pagamento: 'PENDENTE' | 'PAGO'
+  holerite_dados: HoleriteLido | null
 }
 
 const TIPO_POR_ROTULO: Record<RotuloPagamentoFolha, TipoPagamentoFolha> = {
@@ -28,6 +32,8 @@ const TIPO_POR_ROTULO: Record<RotuloPagamentoFolha, TipoPagamentoFolha> = {
   BENEFICIO: 'OUTRO',
   HORAS_VOO: 'OUTRO',
   EXTRA: 'OUTRO',
+  RESCISAO: 'RESCISAO',
+  ADIANTAMENTO: 'ADIANTAMENTO',
 }
 
 const ROTULOS = Object.keys(TIPO_POR_ROTULO) as RotuloPagamentoFolha[]
@@ -54,7 +60,9 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
   if (!Number.isInteger(ano) || ano < 2000 || ano > 9999) return { erro: 'ano_invalido' }
   if (!Number.isInteger(mes) || mes < 1 || mes > 12) return { erro: 'mes_invalido' }
   if (!key || key.length > 200) return { erro: 'idempotency_key_invalida' }
+  if (body.status_pagamento !== undefined && !['PENDENTE','PAGO'].includes(String(body.status_pagamento))) return { erro: 'status_pagamento_invalido' }
   if (body.data_pagamento !== null && body.data_pagamento !== undefined && body.data_pagamento !== '' && !dataISOValida(body.data_pagamento)) return { erro: 'data_pagamento_invalida' }
+  if (body.data_prevista != null && body.data_prevista !== '' && !dataISOValida(body.data_prevista)) return { erro: 'data_prevista_invalida' }
   if (!Array.isArray(body.itens) || body.itens.length < 1 || body.itens.length > ROTULOS.length) return { erro: 'itens_invalidos' }
 
   const rotulos = new Set<string>()
@@ -68,7 +76,7 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     rotulos.add(rotulo)
     if (item.tipo_pagamento !== TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha]) return { erro: 'tipo_pagamento_incompativel_com_rotulo' }
     const valor = item.valor_centavos
-    if (typeof valor !== 'number' || !Number.isSafeInteger(valor) || valor <= 0) return { erro: 'valor_centavos_invalido' }
+    if (typeof valor !== 'number' || !Number.isSafeInteger(valor) || valor < 0) return { erro: 'valor_centavos_invalido' }
     itens.push({ rotulo: rotulo as RotuloPagamentoFolha, tipo_pagamento: TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha], valor_centavos: valor })
   }
 
@@ -77,18 +85,26 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     const observacoes = textoOpcional(body.observacoes, 2000)
     const comprovanteUrl = textoOpcional(body.comprovante_url, 2048)
     const holeriteUrl = textoOpcional(body.holerite_url, 2048)
+    const status = body.status_pagamento === 'PAGO' ? 'PAGO' : 'PENDENTE'
+    if (status === 'PAGO' && (!body.data_pagamento || !contaId)) return { erro: 'data_e_conta_obrigatorias_para_pagamento' }
+    const holerite = body.holerite_dados == null ? null : validarHolerite(body.holerite_dados)
+    if (holerite && (!holeriteUrl || holerite.ano !== ano || holerite.mes !== mes)) return { erro: 'holerite_competencia_incompativel' }
+    if (holerite && !itens.some(item=>item.rotulo===holerite.rotuloPagamento && item.valor_centavos===holerite.totalLiquidoCentavos)) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
     return {
       valor: {
         user_id: userId,
         ano,
         mes,
         data_pagamento: body.data_pagamento ? String(body.data_pagamento) : null,
+        data_prevista: body.data_prevista ? String(body.data_prevista) : null,
         conta_pagamento_id: contaId,
         observacoes,
         comprovante_url: comprovanteUrl,
         holerite_url: holeriteUrl,
         itens,
         idempotency_key: key,
+        status_pagamento: status,
+        holerite_dados: holerite,
       },
     }
   } catch {
