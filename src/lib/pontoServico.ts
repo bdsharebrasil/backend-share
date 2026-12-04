@@ -70,12 +70,18 @@ export async function elegivelPonto(
 export const escopoGestorPontoSql = (alias = "v") =>
   `(${alias}.gestor_id = ? OR EXISTS (SELECT 1 FROM ponto_vinculos_gestores vg WHERE vg.vinculo_id = ${alias}.id AND vg.gestor_id = ?))`;
 
+const financeiroMasterSemGestaoPonto = (papeis: unknown[]) =>
+  papeis.some((p) =>
+    ["financeiro master", "financeiromaster"].includes(normalizarPonto(p)),
+  );
+
 export function perfisCoordenacaoPonto(
   tipo: unknown,
   funcoes: string[],
   departamento: unknown,
 ) {
   const papeis = [tipo, ...funcoes].map(normalizarPonto);
+  if (financeiroMasterSemGestaoPonto(papeis)) return [];
   const perfis: string[] = [];
   if (papeis.some((p) => ["gestor master", "gestormaster"].includes(p)))
     perfis.push("Gestor Master");
@@ -126,6 +132,7 @@ export async function listarCoordenadoresPonto(db: D1Database) {
     porUsuario.set(f.user_id, [...(porUsuario.get(f.user_id) || []), f.funcao]);
   const existentes = new Set(vinculados.results.map((v) => v.gestor_id));
   return usuarios.results.flatMap((u) => {
+    if (financeiroMasterSemGestaoPonto([u.tipo_user, ...(porUsuario.get(u.id) || [])])) return [];
     const perfis = perfisCoordenacaoPonto(
       u.tipo_user,
       porUsuario.get(u.id) || [],
@@ -149,6 +156,8 @@ export async function permissoesPonto(db: D1Database, user: Colaborador) {
     user.tipo_user,
     ...(funcoes.results || []).map((x) => x.funcao),
   ].map(normalizarPonto);
+  // Negação explícita também prevalece sobre vínculos antigos de coordenação.
+  if (financeiroMasterSemGestaoPonto(papeis)) return { dp: false, gestor: false, geral: false };
   const dp = papeis.some((x) =>
     ["admin", "administrador", "rh", "rh master"].includes(x),
   );
@@ -172,6 +181,7 @@ export async function podeGerirPonto(
 ): Promise<boolean> {
   if (ator.id === alvo && !permitirProprio) return false;
   const p = await permissoesPonto(db, ator);
+  if (!p.gestor) return false;
   if (p.geral) return true;
   return Boolean(
     await db
