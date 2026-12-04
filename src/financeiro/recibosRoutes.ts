@@ -220,7 +220,7 @@ recibosRoutes.get('/recibos', async (c) => {
 recibosRoutes.get('/recibos/opcoes', async (c) => {
   const db = c.env.SHARE_DB
   const schema = await loadSchema(db)
-  const dadosHolding = ['cnpj', 'endereco', 'cidade', 'uf'].map(campo => selecionarColunaOpcional(schema, 'holdings', 'h', campo === 'cnpj' ? ['cnpj', 'documento'] : [campo], campo)).join(', ')
+  const dadosHolding = ['cnpj', 'endereco', 'cidade', 'uf', 'codigo_cliente'].map(campo => selecionarColunaOpcional(schema, 'holdings', 'h', campo === 'cnpj' ? ['cnpj', 'documento'] : [campo], campo)).join(', ')
   const read = async (sql: string) => (await db.prepare(sql).all().catch((error) => { console.warn('[financeiro/lancamentos] consulta opcional indisponível', error); return { results: [] } })).results ?? []
   const [clientes, holdings, colaboradores, freelancers, aeronaves, cotistas, categorias, categoriasCliente, fornecedoresFavoritos, fornecedoresCombustivel, contatosFornecedores, abastecimentos] = await Promise.all([
     read('SELECT id, razao_social, cnpj, endereco, cidade, uf, holding, status, codigo_cliente FROM cliente ORDER BY razao_social'),
