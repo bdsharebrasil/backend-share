@@ -143,7 +143,8 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
     const endpoints = [...new Set([catalog.endpoint ?? GEOAISWEB_WMS, ...WMS_ENDPOINTS])]
     for (const endpoint of endpoints) {
       const controller = new AbortController()
-      const timeout = setTimeout(() => controller.abort(), 40_000)
+      const startedAt = Date.now()
+      const timeout = setTimeout(() => controller.abort(), 60_000)
       try {
         const upstream = await fetch(`${endpoint}?${query.toString()}`, { signal: controller.signal, headers: { Accept: 'image/png', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
         if (!upstream.ok) throw new Error('GeoServer GetMap respondeu HTTP ' + upstream.status)
@@ -152,9 +153,11 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
         const signature = new Uint8Array(body, 0, Math.min(body.byteLength, 8))
         if (signature.length !== 8 || ![137, 80, 78, 71, 13, 10, 26, 10].every((byte, index) => signature[index] === byte)) throw new Error('GeoServer não retornou um PNG válido')
         data = body
+        console.info(`[geoaisweb:${family}] GetMap concluído`, JSON.stringify({ endpoint, elapsedMs: Date.now() - startedAt, status: upstream.status, bytes: body.byteLength }))
         break
       } catch (error) {
         lastError = error
+        console.error(`[geoaisweb:${family}] GetMap falhou`, JSON.stringify({ endpoint, elapsedMs: Date.now() - startedAt, timedOut: controller.signal.aborted, error: error instanceof Error ? error.message : String(error) }))
       } finally {
         clearTimeout(timeout)
       }

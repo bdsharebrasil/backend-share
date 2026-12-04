@@ -262,9 +262,9 @@ dashboardShareRoutes.get('/dashboard/financeiro', async (c) => {
       ? await listar(db, `SELECT r.lancamento_id, rr.justificativa, rr.reativado_em
            FROM recibo_reativacoes rr
            JOIN recibos r ON r.id = rr.recibo_id
-          WHERE r.lancamento_id IN (${lancIds.map(() => '?').join(', ')})
+          WHERE r.lancamento_id IN (SELECT value FROM json_each(?))
             AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
-          ORDER BY rr.reativado_em DESC`, ...lancIds).catch(() => [])
+          ORDER BY rr.reativado_em DESC`, JSON.stringify(lancIds)).catch(() => [])
       : []
     const reativacaoPorLancamento = new Map<string, Record<string, unknown>>()
     reativacoes.forEach((row) => {
