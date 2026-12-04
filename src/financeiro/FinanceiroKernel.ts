@@ -3826,13 +3826,19 @@ async function issueReceiptInternal(
   requireTable(schema, 'recibo_rateio', ['id', 'recibo_id', 'rateio_id', 'percentual', 'valor', 'cotista_id'])
   requireTable(schema, 'sequencia_numeros_recibos', ['id', 'cotista_aeronave_id', 'codigo_cliente', 'ano', 'proximo_numero'])
 
+  let cotistaIdSequencia: string | null = null
   if (input.holding_id) {
     if (input.tipo_recibo === 'recibo_saida') throw new FinanceError('Tipo de recibo inválido para este rateio', 'tipo_recibo_invalido')
     requireTable(schema, 'recibos', ['holding_id', 'categoria_despesa_subcategoria'])
     const holding = await db.prepare('SELECT id, nome FROM holdings WHERE id = ? AND ativo = 1')
       .bind(input.holding_id).first<{ id: string; nome: string }>()
     if (!holding) throw new FinanceError('Selecione uma holding ativa', 'holding_nao_encontrada')
-    await cotistasDoReciboHolding(db, holding.id, text(input.aeronave_id))
+    // A tabela legada de sequência exige cotista_aeronave_id NOT NULL, mesmo
+    // quando o recibo pertence à holding. Use um vínculo real da holding
+    // somente como referência técnica da sequência; o rateio continua sendo
+    // calculado por todos os sócios abaixo, sem alterar valores ou percentuais.
+    const cotistasHolding = await cotistasDoReciboHolding(db, holding.id, text(input.aeronave_id))
+    cotistaIdSequencia = cotistasHolding[0]?.id || null
     if (input.tipo_recibo !== 'recibo_colaborador') {
       input.pagador_tipo = 'cliente'
       input.pagador_id = holding.id
@@ -3862,7 +3868,7 @@ async function issueReceiptInternal(
     pago_diretamente: input.tipo_recibo === 'recibo_pagamento' && ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo),
     reembolsavel: input.tipo_recibo === 'recibo_reembolso',
   }
-  const cotistaId = text(body.cotista_aeronave_id || (input.pagador_tipo === 'cotista_aeronave' ? input.pagador_id : '')) || null
+  const cotistaId = text(body.cotista_aeronave_id || (input.pagador_tipo === 'cotista_aeronave' ? input.pagador_id : '') || cotistaIdSequencia) || null
   const codigoCotista = !existingReceiptId && !text(body.codigo_cliente) && cotistaId
     ? text((await db.prepare('SELECT codigo_cliente FROM cotista_aeronave WHERE id = ?').bind(cotistaId).first<{ codigo_cliente: string | null }>())?.codigo_cliente)
     : ''
