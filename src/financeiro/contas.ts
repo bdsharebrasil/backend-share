@@ -46,7 +46,7 @@ export function mapConta(row: Record<string, unknown>): Record<string, unknown> 
     url_boleto: row.url_boleto ?? null,
     url_doc: row.url_doc ?? null,
     lancamentoId: row.lancamento_id ?? row.lancamentos_id ?? row.lancamento_receita_id ?? null,
-    status: row.status,
+    status: String(row.lancamento_status ?? '').trim().toUpperCase() === 'CANCELADO' ? 'CANCELADO' : row.status,
     solicitanteNome: row.solicitante_nome ?? null,
     criadoEm: row.criado_em,
     atualizadoEm: row.atualizado_em,
