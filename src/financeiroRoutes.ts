@@ -18,6 +18,8 @@ import {
   reclassificarPagamentoDiretoShare,
   settleCotista,
   validateFinanceSchema,
+  loadSchema,
+  holdingMovementColumn,
 } from './financeiro/FinanceiroKernel'
 import { pagamentosFolhaRoutes } from './financeiro/pagamentosFolhaRoutes'
 import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
@@ -559,15 +561,21 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
-    // Fechamento financeiro: edição comum somente antes da baixa. Correções
-    // históricas ficam restritas aos papéis master/admin no dashboard gestor.
-    if (origem === 'lancamentos') {
-      const registro = await db.prepare('SELECT status FROM lancamentos WHERE id = ?').bind(id).first<{ status?: string | null }>()
+    // Edição comum do fechamento somente enquanto o registro estiver aberto.
+    // Correções de lançamentos pagos permanecem restritas aos papéis master/admin.
+    if (['lancamentos', 'rateio_despesas', 'rateio_hold'].includes(origem)) {
+      const registro = origem === 'rateio_despesas' && ehRateioPai
+        ? await db.prepare('SELECT status FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1').bind(id).first<{ status?: string | null }>()
+        : await db.prepare(`SELECT status FROM ${origem} WHERE id = ? LIMIT 1`).bind(id).first<{ status?: string | null }>()
       const status = String(registro?.status ?? '').trim().toUpperCase()
       const baixado = ['PAGO', 'RECEBIDO', 'PAGA', 'RECEBIDA'].includes(status)
+      const aberto = ['EM_ABERTO', 'EM_ATRASO', 'ABERTO', 'EM ABERTO'].includes(status)
       const userId = c.get('userId') || ''
       if (baixado && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) {
-        return c.json({ error: 'lancamento_baixado_edicao_restrita_gestor' }, 403)
+        return c.json({ error: 'lancamento_baixado_edicao_restrita_gestor', code: 'lancamento_baixado_edicao_restrita_gestor' }, 403)
+      }
+      if (!aberto && !baixado) {
+        return c.json({ error: 'lancamento_nao_esta_em_aberto', code: 'lancamento_nao_esta_em_aberto' }, 409)
       }
     }
     if (origem === 'movimentos_holding') {
@@ -822,14 +830,54 @@ financeiroRoutes.post('/lancamentos/:id/anexos', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const id = c.req.param('id')
-    const row = await db.prepare('SELECT anexos_json FROM lancamentos WHERE id = ?').bind(id).first<{ anexos_json?: string }>()
+    let tabela: 'lancamentos' | 'rateio_despesas' | 'rateio_hold' | 'movimentos_holding' = 'lancamentos'
+    let idPersistido = id
+    let row = await db.prepare('SELECT anexos_json FROM lancamentos WHERE id = ?').bind(id).first<{ anexos_json?: string }>()
+    if (!row) {
+      for (const candidata of ['rateio_despesas', 'rateio_hold'] as const) {
+        const colunaAnexos = await db.prepare(`SELECT name FROM pragma_table_info('${candidata}') WHERE name = 'anexos_json' LIMIT 1`).first()
+        if (!colunaAnexos) continue
+        let rateio = await db.prepare(`SELECT id, anexos_json FROM ${candidata} WHERE id = ? LIMIT 1`).bind(id).first<{ id?: string; anexos_json?: string }>()
+        if (!rateio && candidata === 'rateio_despesas') {
+          rateio = await db.prepare('SELECT id, anexos_json FROM rateio_despesas WHERE lancamento_id = ? ORDER BY rowid LIMIT 1').bind(id).first<{ id?: string; anexos_json?: string }>()
+        }
+        if (rateio) {
+          tabela = candidata
+          row = rateio
+          idPersistido = String(rateio.id ?? id)
+          break
+        }
+      }
+    }
+    // Em schemas sem anexos_json no rateio, persistir no registro-pai,
+    // cujos metadados também são projetados no dashboard do balanço.
+    if (!row) {
+      const schema = await loadSchema(db)
+      const rateioDespesa = await db.prepare('SELECT lancamento_id FROM rateio_despesas WHERE id = ? LIMIT 1').bind(id).first<{ lancamento_id?: string | null }>()
+        ?? await db.prepare('SELECT lancamento_id FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1').bind(id).first<{ lancamento_id?: string | null }>()
+      const lancamentoPai = String(rateioDespesa?.lancamento_id ?? '').trim()
+      if (lancamentoPai && schema.get('lancamentos')?.has('anexos_json')) {
+        row = await db.prepare('SELECT anexos_json FROM lancamentos WHERE id = ?').bind(lancamentoPai).first<{ anexos_json?: string }>()
+        if (row) { tabela = 'lancamentos'; idPersistido = lancamentoPai }
+      }
+      if (!row && schema.get('rateio_hold')?.has(holdingMovementColumn(schema))) {
+        const colunaMovimento = holdingMovementColumn(schema)
+        const rateioHold = await db.prepare(`SELECT ${colunaMovimento} AS movimento_id FROM rateio_hold WHERE id = ? LIMIT 1`).bind(id).first<{ movimento_id?: string | null }>()
+        const movimentoId = String(rateioHold?.movimento_id ?? '').trim()
+        if (movimentoId && schema.get('movimentos_holding')?.has('anexos_json')) {
+          row = await db.prepare('SELECT anexos_json FROM movimentos_holding WHERE id = ?').bind(movimentoId).first<{ anexos_json?: string }>()
+          if (row) { tabela = 'movimentos_holding'; idPersistido = movimentoId }
+        }
+      }
+    }
     if (!row) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const body = await c.req.json<Record<string, unknown>>()
     const anexo = { id: crypto.randomUUID(), nome: String(body.nome ?? '').trim(), url: String(body.url ?? '').trim(), tipo: String(body.tipo ?? 'documento'), numero: body.numero ? String(body.numero) : null }
     if (!anexo.nome || !anexo.url) return c.json({ error: 'nome_e_url_obrigatorios' }, 400)
-    const antigos = JSON.parse(String(row.anexos_json || '[]'))
+    let antigos: unknown = []
+    try { antigos = JSON.parse(String(row.anexos_json || '[]')) } catch { antigos = [] }
     const anexos = Array.isArray(antigos) ? [...antigos, anexo] : [anexo]
-    await db.prepare('UPDATE lancamentos SET anexos_json = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?').bind(JSON.stringify(anexos), id).run()
+    await db.prepare(`UPDATE ${tabela} SET anexos_json = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(JSON.stringify(anexos), idPersistido).run()
     return c.json({ anexo }, 201)
   } catch (error) { return errorResponse(c, error) }
 })

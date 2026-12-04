@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { autorizarRequisicaoFinanceira, usuarioPodeAcessarRecibo } from '../src/financeiro/financeiroAuth.ts'
+import { autorizarRequisicaoFinanceira, usuarioPodeAcessarRecibo, usuarioPodeEditarLancamentoPago } from '../src/financeiro/financeiroAuth.ts'
 
 function contexto(method = 'GET') {
   return {
@@ -218,4 +218,41 @@ test('acesso a recibos pertence ao criador, salvo papel financeiro', async () =>
   assert.equal(await usuarioPodeAcessarRecibo(criarDb({ dono: 'user-1' }), 'user-1', 'recibo-1'), true)
   assert.equal(await usuarioPodeAcessarRecibo(criarDb({ dono: 'user-1' }), 'user-2', 'recibo-1'), false)
   assert.equal(await usuarioPodeAcessarRecibo(criarDb({ dono: null, gestor: true }), 'financeiro-1', 'recibo-1'), true)
+})
+
+test('edição de lançamentos e anexos aceita somente os quatro papéis e aliases reconhecidos', async (t) => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async () => Response.json({ id: 'papel-user' })
+  const testar = async (papel, path, method) => {
+    const c = contexto(method)
+    c.env.SHARE_DB = {
+      prepare() {
+        return { bind(userId, ...papeis) { return { async first() { return userId === 'papel-user' && papeis.includes(papel) ? { ok: 1 } : null } } } }
+      },
+    }
+    return autorizarRequisicaoFinanceira(c, path, method)
+  }
+  for (const papel of ['financeiro', 'financeiro_master', 'financeiromaster', 'gestor_master', 'gestormaster', 'admin', 'administrador']) {
+    for (const [path, method] of [
+      ['/api/financeiro/lancamentos/l-1', 'PATCH'],
+      ['/api/financeiro/lancamentos/l-1/anexos', 'POST'],
+    ]) assert.deepEqual(await testar(papel, path, method), { autorizado: true, userId: 'papel-user' }, `${papel} ${method} ${path}`)
+  }
+  for (const papel of ['administrativo', 'financeiro_admin', 'colaborador']) {
+    assert.deepEqual(await testar(papel, '/api/financeiro/lancamentos/l-1', 'PATCH'), { autorizado: false, status: 403 }, papel)
+    assert.deepEqual(await testar(papel, '/api/financeiro/lancamentos/l-1/anexos', 'POST'), { autorizado: false, status: 403 }, papel)
+  }
+})
+
+test('correção de lançamento pago continua vedada ao papel financeiro comum', async () => {
+  const dbPorPapel = (papel) => ({
+    prepare() {
+      return { bind(userId, ...papeis) { return { async first() { return userId === 'u' && papeis.includes(papel) ? { ok: 1 } : null } } } }
+    },
+  })
+  assert.equal(await usuarioPodeEditarLancamentoPago(dbPorPapel('financeiro'), 'u'), false)
+  for (const papel of ['financeiro_master', 'financeiromaster', 'gestor_master', 'gestormaster', 'admin', 'administrador']) {
+    assert.equal(await usuarioPodeEditarLancamentoPago(dbPorPapel(papel), 'u'), true, papel)
+  }
 })

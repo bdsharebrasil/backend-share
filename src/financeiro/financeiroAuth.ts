@@ -19,6 +19,15 @@ const PAPEIS_FINANCEIROS = [
   'financeiro', 'administrativo',
 ]
 
+/** Allowlist estrita para edição de lançamentos; não inclui administrativo nem financeiro_admin. */
+export const PAPEIS_EDICAO_LANCAMENTO = [
+  'financeiro', 'financeiro_master', 'financeiromaster', 'gestor_master', 'gestormaster', 'admin', 'administrador',
+] as const
+
+export function usuarioPodeEditarLancamento(db: FinanceiroAuthDb, userId: string): Promise<boolean> {
+  return usuarioTemPapel(db, userId, PAPEIS_EDICAO_LANCAMENTO)
+}
+
 const normalizarPapelSql = (coluna: string) =>
   `lower(replace(replace(trim(COALESCE(${coluna}, '')), ' ', '_'), '-', '_'))`
 
@@ -193,6 +202,12 @@ export async function autorizarRequisicaoFinanceira(
   }
   if (usuarioPodeConsultarBalancoCotista(path, method)) {
     return { autorizado: true, userId }
+  }
+  if ((['PATCH', 'DELETE'].includes(method) && /^\/lancamentos\/[^/]+$/.test(path))
+    || (method === 'POST' && /^\/lancamentos\/[^/]+\/anexos$/.test(path))) {
+    return await usuarioPodeEditarLancamento(c.env.SHARE_DB, userId)
+      ? { autorizado: true, userId }
+      : { autorizado: false, status: 403 }
   }
   if (usuarioPodeAcessarEnvioPagamento(path, method)) {
     return { autorizado: true, userId }

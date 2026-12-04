@@ -11,11 +11,12 @@ class FakeStatement {
 }
 
 class FakeD1 {
-  constructor({ parentId, sourceLaunch = null, envio = null, directLaunch = false }) {
+  constructor({ parentId, sourceLaunch = null, envio = null, directLaunch = false, status = 'EM_ABERTO' }) {
     this.parentId = parentId
     this.sourceLaunch = sourceLaunch
     this.envio = envio
     this.directLaunch = directLaunch
+    this.status = status
     this.updates = []
   }
   prepare(sql) { return new FakeStatement(this, sql) }
@@ -28,6 +29,10 @@ class FakeD1 {
     if (sql.includes('SELECT id, "lancamentos" AS origem FROM lancamentos WHERE id = ?')) {
       return this.directLaunch && values[0] === this.parentId ? { id: this.parentId, origem: 'lancamentos' } : null
     }
+    if (sql.includes('SELECT status FROM lancamentos WHERE id = ?')) return { status: this.status }
+    if (sql.includes('SELECT status FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1')) return { status: this.status }
+    if (sql.includes('SELECT status FROM rateio_despesas WHERE id = ? LIMIT 1')) return { status: this.status }
+    if (sql.includes('SELECT status FROM rateio_hold WHERE id = ? LIMIT 1')) return { status: this.status }
     if (sql.includes('SELECT * FROM lancamentos WHERE id = ?')) return { id: values[0] }
     if (sql.includes('SELECT id, "movimentos_holding" AS origem FROM movimentos_holding')) return null
     if (sql.includes('SELECT lancamento_id FROM rateio_despesas WHERE id = ?')) return null
@@ -90,8 +95,8 @@ test('edita descrição da despesa originada em envio_despesas sem criar lançam
   assert.ok(!updates.some(({ sql }) => sql.includes('UPDATE lancamentos')))
 })
 
-test('edita data e demais dados da baixa de um lançamento Share já pago', async () => {
-  const db = new FakeD1({ parentId: 'share-pago-1', directLaunch: true })
+test('não permite corrigir lançamento pago sem identidade autenticada', async () => {
+  const db = new FakeD1({ parentId: 'share-pago-1', directLaunch: true, status: 'PAGO' })
   const dados = {
     data_pagamento: '2026-11-21',
     conta_bancaria_id: 'conta-2',
@@ -105,16 +110,23 @@ test('edita data e demais dados da baixa de um lançamento Share já pago', asyn
     body: JSON.stringify(dados),
   }, { SHARE_DB: db })
 
+  assert.equal(response.status, 403, await response.clone().text())
+  assert.equal(db.updates.length, 0)
+})
+
+test('bloqueia edição de lançamento cancelado no fechamento', async () => {
+  const db = new FakeD1({ parentId: 'share-cancelado-1', directLaunch: true, status: 'CANCELADO' })
+  const response = await editarDescricao(db, 'share-cancelado-1')
+
+  assert.equal(response.status, 409, await response.clone().text())
+  assert.equal(db.updates.length, 0)
+})
+
+test('permite editar lançamento em atraso enquanto não foi baixado', async () => {
+  const db = new FakeD1({ parentId: 'share-atrasado-1', directLaunch: true, status: 'EM_ATRASO' })
+  const response = await editarDescricao(db, 'share-atrasado-1')
+
   assert.equal(response.status, 200, await response.clone().text())
-  const update = db.updates.find(({ sql }) => sql.includes('UPDATE lancamentos SET'))
-  assert.ok(update)
-  for (const campo of Object.keys(dados)) assert.match(update.sql, new RegExp(`${campo} = \\?`))
-  assert.ok(Object.values(dados).every((valor) => update.values.includes(valor)))
-  assert.equal(update.values.at(-1), 'share-pago-1')
-  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_apagar SET') && sql.includes('data_pagamento = ?') && values.includes('2026-11-21')))
-  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_areceber SET') && sql.includes('data_recebimento = ?') && values.includes('2026-11-21')))
-  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_apagar SET') && sql.includes('comprovante_pagamento_url = ?') && values.includes('https://docs.test/comprovante.pdf')))
-  assert.ok(db.updates.some(({ sql, values }) => sql.includes('UPDATE contas_areceber SET') && sql.includes('comprovante_recebimento_url = ?') && values.includes('https://docs.test/comprovante.pdf')))
 })
 
 test('edição de vencimento do lançamento Share sincroniza as contas vinculadas', async () => {

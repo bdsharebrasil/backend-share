@@ -3,6 +3,7 @@ import { holdingMovementColumn, issueRevenue, loadSchema, settleReceivable } fro
 import { errorResponse } from "./errorResponse"
 import { requireCaixaShareAccess } from "./access"
 import { listar } from "./repositories/d1"
+import { usuarioPodeEditarLancamento } from './financeiroAuth'
 
 type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES?: R2Bucket; R2_PUBLIC_URL?: string }
 type Variables = { userId: string | null }
@@ -335,6 +336,12 @@ notasSaidaRoutes.post('/notas-saida/anexos', async (c) => {
     if (!(arquivo instanceof File)) return c.json({ error: 'arquivo_obrigatorio' }, 400)
     const origem = String(form.origem ?? 'nota_fiscal_saida')
     if (!['nota_fiscal_saida', 'recibo_saida', 'lancamento'].includes(origem)) return c.json({ error: 'origem_invalida' }, 400)
+    if (origem === 'lancamento') {
+      const userId = c.get('userId') || ''
+      if (!userId || !await usuarioPodeEditarLancamento(c.env.SHARE_DB, userId)) {
+        return c.json({ error: 'edicao_lancamento_nao_autorizada', code: 'edicao_lancamento_nao_autorizada' }, 403)
+      }
+    }
     const tipoArquivo = arquivo.type.toLowerCase().split(';')[0].trim()
     if (origem === 'lancamento' && tipoArquivo !== 'application/pdf' && !tiposImagemLancamentoPermitidos.has(tipoArquivo)) return c.json({ error: 'formato_de_anexo_nao_permitido' }, 415)
     if (arquivo.size > 20 * 1024 * 1024) return c.json({ error: 'arquivo_maior_que_20_mb' }, 413)
