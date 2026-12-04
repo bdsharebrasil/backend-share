@@ -66,5 +66,23 @@ export function validarHolerite(input: unknown): HoleriteLido {
 export function nomeHoleriteCorresponde(nome: string, nomes: string[]) {
   const normalizar = (v: string) => v.normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/[^A-Z0-9 ]/g,' ').split(/\s+/).filter(p => p && !['DA','DAS','DE','DO','DOS','E'].includes(p)).join(' ')
   const valor = normalizar(nome)
-  return nomes.some(n => normalizar(n) === valor && valor.split(' ').length >= 2)
+  return nomes.some(n => {
+    const cadastrado = normalizar(n)
+    if (cadastrado.split(' ').length < 2) return false
+    // Duas vias do mesmo recibo podem repetir o nome na transcrição.
+    return valor === cadastrado || valor === `${cadastrado} ${cadastrado}`
+  })
+}
+
+export type IdentidadeHolerite = { nomeColaborador: string; cpf: string | null }
+
+export function identidadeHoleriteCorresponde(leitura: IdentidadeHolerite, colaborador: { nome_completo: string; nome_exibicao: string | null; cpf: string | null }) {
+  const normalizarCpf = (valor: string | null) => (valor || '').replace(/\D/g, '')
+  const cpfLido = normalizarCpf(leitura.cpf), cpfCadastro = normalizarCpf(colaborador.cpf)
+  // Um CPF divergente nunca é compensado por semelhança de nome.
+  if (cpfLido && cpfCadastro) {
+    if (cpfLido.length !== 11 || cpfCadastro.length !== 11 || /^(\d)\1{10}$/.test(cpfLido)) return false
+    return cpfLido === cpfCadastro
+  }
+  return nomeHoleriteCorresponde(leitura.nomeColaborador, [colaborador.nome_completo, colaborador.nome_exibicao || ''])
 }
