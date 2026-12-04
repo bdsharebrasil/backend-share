@@ -123,7 +123,7 @@ export async function createReceiptRecord(db: D1Database, input: ReceiptInput, i
     input.nome_pagador, input.documento_pagador, input.endereco_pagador,
     input.cidade_pagador, input.uf_pagador, input.valor_centavos, input.descricao,
     input.data_emissao, input.data_vencimento, input.forma_pagamento,
-    ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo) ? 'cliente' : 'share',
+    input.holding_id ? 'holding' : ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo) ? 'cliente' : 'share',
     input.categoria_movimentacao_id, input.grupo_categoria, recebedorNome,
     input.recebedor_cpf, input.recebedor_endereco, input.recebedor_cidade, input.recebedor_uf,
     input.numero_documento_anexo, input.observacoes, userId, input.categoria_nome, input.numero_voo,

@@ -3827,12 +3827,18 @@ async function issueReceiptInternal(
   requireTable(schema, 'sequencia_numeros_recibos', ['id', 'cotista_aeronave_id', 'codigo_cliente', 'ano', 'proximo_numero'])
 
   let cotistaIdSequencia: string | null = null
+  let codigoHolding = ''
   if (input.holding_id) {
     if (input.tipo_recibo === 'recibo_saida') throw new FinanceError('Tipo de recibo inválido para este rateio', 'tipo_recibo_invalido')
     requireTable(schema, 'recibos', ['holding_id', 'categoria_despesa_subcategoria'])
-    const holding = await db.prepare('SELECT id, nome FROM holdings WHERE id = ? AND ativo = 1')
-      .bind(input.holding_id).first<{ id: string; nome: string }>()
+    const colunaCodigo = schema.get('holdings')?.has('codigo_cliente') ? 'codigo_cliente' : 'NULL AS codigo_cliente'
+    const holding = await db.prepare(`SELECT id, nome, ${colunaCodigo} FROM holdings WHERE id = ? AND ativo = 1`)
+      .bind(input.holding_id).first<{ id: string; nome: string; codigo_cliente: string | null }>()
     if (!holding) throw new FinanceError('Selecione uma holding ativa', 'holding_nao_encontrada')
+    codigoHolding = text(holding.codigo_cliente).toUpperCase().replace(/[^A-Z0-9]/g, '')
+    if (!existingReceiptId && !codigoHolding) {
+      throw new FinanceError('Cadastre o código de cliente da holding antes de emitir o recibo', 'codigo_cliente_holding_obrigatorio')
+    }
     // A tabela legada de sequência exige cotista_aeronave_id NOT NULL, mesmo
     // quando o recibo pertence à holding. Use um vínculo real da holding
     // somente como referência técnica da sequência; o rateio continua sendo
@@ -3868,11 +3874,14 @@ async function issueReceiptInternal(
     pago_diretamente: input.tipo_recibo === 'recibo_pagamento' && ['cotista_aeronave', 'cliente'].includes(input.pagador_tipo),
     reembolsavel: input.tipo_recibo === 'recibo_reembolso',
   }
-  const cotistaId = text(body.cotista_aeronave_id || (input.pagador_tipo === 'cotista_aeronave' ? input.pagador_id : '') || cotistaIdSequencia) || null
-  const codigoCotista = !existingReceiptId && !text(body.codigo_cliente) && cotistaId
+  const cotistaId = input.holding_id ? cotistaIdSequencia
+    : text(body.cotista_aeronave_id || (input.pagador_tipo === 'cotista_aeronave' ? input.pagador_id : '')) || null
+  const codigoCotista = !input.holding_id && !existingReceiptId && !text(body.codigo_cliente) && cotistaId
     ? text((await db.prepare('SELECT codigo_cliente FROM cotista_aeronave WHERE id = ?').bind(cotistaId).first<{ codigo_cliente: string | null }>())?.codigo_cliente)
     : ''
-  const codigo = text(body.codigo_cliente) || codigoCotista || 'SHARE'
+  // O vínculo exigido pela FK da sequência não identifica o devedor do recibo.
+  // Recibos da holding usam exclusivamente o cadastro dela, nunca código de sócio ou do payload.
+  const codigo = input.holding_id ? codigoHolding : text(body.codigo_cliente) || codigoCotista || 'SHARE'
   const ano = input.data_emissao.slice(0, 4)
   const numero = existingReceiptId ? text(body.numero_recibo) : await allocateReceiptNumber(db, cotistaId, codigo, ano)
   if (!numero) throw new FinanceError('Número do recibo não encontrado', 'numero_recibo_ausente', 500)
