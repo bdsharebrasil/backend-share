@@ -10,6 +10,7 @@ export type ItemPagamentoFolha = {
 
 export type RegistrarPagamentoFolha = {
   user_id: string
+  empresa_id: string | null
   ano: number
   mes: number
   data_pagamento: string | null
@@ -93,6 +94,7 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     return {
       valor: {
         user_id: userId,
+        empresa_id: textoOpcional(body.empresa_id, 128),
         ano,
         mes,
         data_pagamento: body.data_pagamento ? String(body.data_pagamento) : null,

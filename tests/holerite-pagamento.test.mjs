@@ -163,3 +163,68 @@ test('uma baixa concorrente impede edição parcial ou inclusão de novos itens 
     assert.equal(sqlite.prepare('SELECT status FROM pagamentos_folha').get().status,'PAGO')
   }finally{sqlite.close()}
 })
+
+test('duas empresas sem vínculos: seleção explícita permite ler, anexar e registrar sem inventar vínculo', async () => {
+  const {sqlite,app,env,post}=banco(); const original=globalThis.fetch
+  try {
+    sqlite.exec("INSERT INTO empresa VALUES('outra'); DELETE FROM usuarios_empresas;")
+    const headers={authorization:'Bearer teste'}
+    const listagem=await app.request('/pagamentos-folha?ano=2026&mes=12',{headers},env)
+    const opcoes=await listagem.json()
+    assert.equal(opcoes.empresas.length,2); assert.equal(opcoes.empresa_id,null); assert.equal(opcoes.pagamentos.length,0)
+    globalThis.fetch=async()=>Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(leitura())}]})
+    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7\nsintetico'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp');form.append('empresa_id','empresa')
+    const ocr=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers,body:form},env)
+    assert.equal(ocr.status,200,await ocr.text())
+    const objetos=new Map();env.SHARE_FILES={put:async(key,bytes,options)=>objetos.set(key,{body:bytes,...options}),get:async key=>objetos.get(key)}
+    form.append('tipo','holerite');form.append('ano','2026');form.append('mes','12')
+    const upload=await app.request('/pagamentos-folha/anexos',{method:'POST',headers,body:form},env)
+    assert.equal(upload.status,201); const {url}=await upload.json()
+    assert.match(decodeURIComponent(url),/empresa\/2026\/12\/emp\/holerite/)
+    assert.equal((await app.request(url.replace('/api/financeiro',''),{headers},env)).status,200)
+    const registro=await post(payload({empresa_id:'empresa',holerite_url:url}))
+    assert.equal(registro.status,200,await registro.text())
+    assert.equal(sqlite.prepare('SELECT empresa_id,status FROM pagamentos_folha').get().empresa_id,'empresa')
+    assert.equal(sqlite.prepare('SELECT status FROM pagamentos_folha').get().status,'PENDENTE')
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM usuarios_empresas').get().n,0)
+  } finally {globalThis.fetch=original;sqlite.close()}
+})
+test('seleção não contorna empresa do colaborador nem escopo do gestor', async () => {
+  const {sqlite,app,env,post}=banco()
+  try {
+    sqlite.exec("INSERT INTO empresa VALUES('outra')")
+    assert.equal((await app.request('/pagamentos-folha?ano=2026&mes=12&empresa_id=outra',{headers:{authorization:'Bearer teste'}},env)).status,403)
+    assert.equal((await post(payload({empresa_id:'outra'}))).status,404)
+    sqlite.exec("DELETE FROM usuarios_empresas WHERE usuario_id='admin'")
+    assert.equal((await post(payload({empresa_id:'outra'}))).status,404)
+    assert.equal((await post(payload({empresa_id:'inexistente'}))).status,404)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+  }finally{sqlite.close()}
+})
+test('leitura e registro recusam CNPJ diferente da empresa selecionada', async () => {
+  const {sqlite,app,env,post}=banco();const original=globalThis.fetch
+  try {
+    sqlite.exec("ALTER TABLE empresa ADD COLUMN cnpj TEXT; UPDATE empresa SET cnpj='12.345.678/0001-90'")
+    const dados={...leitura(),cnpj:'98.765.432/0001-10'}
+    globalThis.fetch=async()=>Response.json({stop_reason:'end_turn',content:[{type:'text',text:JSON.stringify(dados)}]})
+    const form=new FormData();form.append('arquivo',new Blob(['%PDF-1.7'],{type:'application/pdf'}),'holerite.pdf');form.append('user_id','emp');form.append('empresa_id','empresa')
+    const r=await app.request('/pagamentos-folha/ler-holerite',{method:'POST',headers:{authorization:'Bearer teste'},body:form},env)
+    assert.equal(r.status,409);assert.equal((await r.json()).error,'holerite_de_outra_empresa')
+    assert.equal((await post(payload({empresa_id:'empresa',holerite_dados:dados}))).status,409)
+    assert.equal((await post(payload({empresa_id:'empresa',holerite_dados:{...dados,cnpj:'12345678000190'}}))).status,200)
+  }finally{globalThis.fetch=original;sqlite.close()}
+})
+test('listar e excluir competência usam empresa selecionada sem misturar folhas', async () => {
+  const {sqlite,app,env,post}=banco()
+  try {
+    sqlite.exec("INSERT INTO empresa VALUES('outra'); DELETE FROM usuarios_empresas")
+    assert.equal((await post(payload({empresa_id:'empresa'}))).status,200)
+    assert.equal((await post(payload({empresa_id:'outra',holerite_url:anexo.replace('/empresa/','/outra/')}))).status,200)
+    const headers={authorization:'Bearer teste'}
+    const r=await app.request('/pagamentos-folha?ano=2026&mes=12&empresa_id=empresa',{headers},env)
+    const dados=await r.json();assert.equal(dados.pagamentos.length,1);assert.equal(dados.pagamentos[0].empresa_id,'empresa')
+    const excluir=await app.request('/pagamentos-folha?user_id=emp&ano=2026&mes=12&empresa_id=empresa',{method:'DELETE',headers},env)
+    assert.equal(excluir.status,200)
+    assert.equal(sqlite.prepare('SELECT empresa_id FROM pagamentos_folha').get().empresa_id,'outra')
+  }finally{sqlite.close()}
+})

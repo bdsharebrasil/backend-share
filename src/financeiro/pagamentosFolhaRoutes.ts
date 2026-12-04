@@ -75,7 +75,7 @@ async function empresasDoUsuario(db: D1Database, userId: string): Promise<string
   return [...new Set((rows.results ?? []).map((row) => String(row.empresa_id)).filter(Boolean))]
 }
 
-async function resolverContextoColaborador(db: D1Database, userId: string, actorId: string): Promise<EmpresaContexto | null> {
+async function resolverContextoColaborador(db: D1Database, userId: string, actorId: string, empresaSolicitada?: string | null): Promise<EmpresaContexto | null> {
   const colaborador = await db.prepare(`
     SELECT id, nome_completo, nome_exibicao, status FROM user_profiles WHERE id = ? LIMIT 1
   `).bind(userId).first<{ id: string; nome_completo: string; nome_exibicao: string | null; status: string | null }>()
@@ -86,7 +86,11 @@ async function resolverContextoColaborador(db: D1Database, userId: string, actor
     empresasDoUsuario(db, actorId),
   ])
   let empresaId: string | undefined
-  if (empresasColaborador.length === 1) empresaId = empresasColaborador[0]
+  if (empresaSolicitada) {
+    if (empresasColaborador.length && !empresasColaborador.includes(empresaSolicitada)) return null
+    if (!await db.prepare('SELECT id FROM empresa WHERE id = ?').bind(empresaSolicitada).first()) return null
+    empresaId = empresaSolicitada
+  } else if (empresasColaborador.length === 1) empresaId = empresasColaborador[0]
   else if (empresasColaborador.length > 1) {
     const coincidentes = empresasColaborador.filter((id) => empresasAtor.includes(id))
     if (coincidentes.length === 1) empresaId = coincidentes[0]
@@ -102,10 +106,17 @@ async function resolverContextoColaborador(db: D1Database, userId: string, actor
   return { empresaId, colaborador }
 }
 
-async function validarColaboradorAtivo(db: D1Database, userId: string, actorId: string): Promise<EmpresaContexto | null> {
-  const contexto = await resolverContextoColaborador(db, userId, actorId)
+async function validarColaboradorAtivo(db: D1Database, userId: string, actorId: string, empresaId?: string | null): Promise<EmpresaContexto | null> {
+  const contexto = await resolverContextoColaborador(db, userId, actorId, empresaId)
   if (!contexto || ['inativo', 'inactive', 'desligado'].includes(String(contexto.colaborador.status ?? '').trim().toLowerCase())) return null
   return contexto
+}
+
+async function empresaDoHoleriteCorresponde(db: D1Database, empresaId: string, cnpj: string | null) {
+  if (!cnpj) return true
+  const empresa = await db.prepare('SELECT * FROM empresa WHERE id = ?').bind(empresaId).first<{ cnpj?: string | null }>()
+  const somenteNumeros = (valor: string) => valor.replace(/\D/g, '')
+  return !empresa?.cnpj || somenteNumeros(empresa.cnpj) === somenteNumeros(cnpj)
 }
 
 function queryPagamentos(empresaId: string, ano: number, mes: number) {
@@ -195,15 +206,18 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const empresas = await empresasDoUsuario(db, acesso.userId)
-    const escopo = empresas.length ? ` AND p.empresa_id IN (${empresas.map(() => '?').join(', ')})` : ''
+    const opcoes = await db.prepare(`SELECT * FROM empresa${empresas.length ? ` WHERE id IN (${empresas.map(() => '?').join(', ')})` : ''} ORDER BY id`).bind(...empresas).all<{ id: string; razao_social?: string; cnpj?: string }>()
+    const empresaSolicitada = c.req.query('empresa_id')?.trim()
+    if (empresaSolicitada && !opcoes.results?.some(e => e.id === empresaSolicitada)) return erro(c, 'empresa_folha_nao_autorizada', 403)
+    const empresaId = empresaSolicitada || (opcoes.results?.length === 1 ? opcoes.results[0].id : null)
     const result = await db.prepare(`
       SELECT p.*, l.id AS lancamento_rh_id
         FROM pagamentos_folha p
         LEFT JOIN lancamentos_financeiros_rh l ON l.origem_tipo = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id
-       WHERE p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO'${escopo}
+       WHERE p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO' AND p.empresa_id = ?
        ORDER BY p.user_id, p.rotulo
-    `).bind(ano, mes, ...empresas).all<Record<string, unknown>>()
-    return c.json({ pagamentos: result.results ?? [], pode_marcar_pago: await usuarioPodeAcessarCaixaShare(db, acesso.userId) })
+    `).bind(ano, mes, empresaId).all<Record<string, unknown>>()
+    return c.json({ pagamentos: result.results ?? [], empresas: (opcoes.results ?? []).map(e => ({ id: e.id, nome: e.razao_social || e.id, cnpj: e.cnpj || null })), empresa_id: empresaId, pode_marcar_pago: await usuarioPodeAcessarCaixaShare(db, acesso.userId) })
   } catch (error) {
     console.error('[pagamentos-folha] falha ao listar', error)
     return erro(c, 'falha_ao_listar_pagamentos_folha', 503)
@@ -220,11 +234,12 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
 
   try {
     if (payload.status_pagamento === 'PAGO' && !await usuarioPodeAcessarCaixaShare(db, acesso.userId)) return erro(c, 'baixa_folha_nao_autorizada', 403)
-    const contexto = await validarColaboradorAtivo(db, payload.user_id, acesso.userId)
+    const contexto = await validarColaboradorAtivo(db, payload.user_id, acesso.userId, payload.empresa_id)
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     if (!(await verificarContaPagamento(db, payload.conta_pagamento_id))) return erro(c, 'conta_pagamento_invalida', 400)
     if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload) || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)) return erro(c, 'url_de_anexo_invalida', 400)
     if (payload.holerite_dados && !nomeHoleriteCorresponde(payload.holerite_dados.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
+    if (payload.holerite_dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
 
     const atuais = await carregarAtuais(db, contexto.empresaId, payload)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
@@ -378,7 +393,7 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
   if (!Number.isInteger(mes) || mes < 1 || mes > 12) return erro(c, 'mes_invalido', 400)
   const db = c.env.SHARE_DB
   try {
-    const contexto = await validarColaboradorAtivo(db, userId, acesso.userId)
+    const contexto = await validarColaboradorAtivo(db, userId, acesso.userId, c.req.query('empresa_id'))
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     const atuais = await carregarAtuais(db, contexto.empresaId, { user_id: userId, ano, mes })
     if (!atuais.length) return erro(c, 'pagamentos_nao_encontrados', 404)
@@ -422,13 +437,14 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/ler-holerite', async (c) => {
     if (!EXTENSOES[file.type]) return erro(c, 'formato_de_anexo_nao_permitido', 415)
     const limite = file.type === 'application/pdf' ? TAMANHO_MAXIMO_ANEXO : 5 * 1024 * 1024
     if (file.size < 1 || file.size > limite) return erro(c, 'tamanho_de_anexo_invalido', 413)
-    const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, String(form.get('user_id') || ''), acesso.userId)
+    const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, String(form.get('user_id') || '').trim(), acesso.userId, String(form.get('empresa_id') || '').trim())
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     const bytes = await file.arrayBuffer()
     if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
     if (!await checkRateLimit(c, `holerite:${acesso.userId}`, 10)) return erro(c, 'limite_de_leituras_holerite', 429)
     const leitura = await extrairHolerite(bytes, file.type, c.env.ANTHROPIC_API_KEY)
     if (!nomeHoleriteCorresponde(leitura.nomeColaborador, [contexto.colaborador.nome_completo, contexto.colaborador.nome_exibicao || ''])) return erro(c, 'holerite_de_outro_colaborador', 409)
+    if (!await empresaDoHoleriteCorresponde(c.env.SHARE_DB, contexto.empresaId, leitura.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
     return c.json({ leitura })
   } catch (error) {
     // O conteúdo da folha e a resposta bruta da IA não vão para logs.
@@ -458,7 +474,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/anexos', async (c) => {
     const extensao = EXTENSOES[file.type]
     if (!extensao) return erro(c, 'formato_de_anexo_nao_permitido', 415)
     if (file.size < 1 || file.size > TAMANHO_MAXIMO_ANEXO) return erro(c, 'tamanho_de_anexo_invalido', 413)
-    const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, userId, acesso.userId)
+    const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, userId, acesso.userId, String(form.get('empresa_id') || '').trim())
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     const atuais = await carregarAtuais(c.env.SHARE_DB, contexto.empresaId, { user_id: userId, ano, mes })
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
@@ -484,7 +500,7 @@ pagamentosFolhaRoutes.get('/pagamentos-folha/anexos', async (c) => {
   const bucket = c.env.SHARE_FILES || c.env.FILES
   if (!bucket) return erro(c, 'armazenamento_de_anexos_indisponivel', 503)
   try {
-    const contexto = await resolverContextoColaborador(c.env.SHARE_DB, ownerId, acesso.userId)
+    const contexto = await resolverContextoColaborador(c.env.SHARE_DB, ownerId, acesso.userId, empresaId)
     if (!contexto || contexto.empresaId !== empresaId || Number(ano) < 2000 || Number(mes) < 1 || Number(mes) > 12) return erro(c, 'anexo_nao_encontrado', 404)
     const object = await bucket.get(key)
     if (!object) return erro(c, 'anexo_nao_encontrado', 404)
