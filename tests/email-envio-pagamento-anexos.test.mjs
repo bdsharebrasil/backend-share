@@ -31,7 +31,9 @@ test("mantém anexos com escopo quando o email não é individualizado por cotis
 test("o envio falha se um UUID selecionado não existir no envio ou não estiver acessível no R2", () => {
   assert.match(source, /anexo_envio_despesa_nao_encontrado/);
   assert.match(source, /anexo_envio_despesa_indisponivel/);
-  assert.match(source, /share\/nf-boletos-clients\/\$\{user\.id\}\/`/);
+  assert.match(source, /share\/nf-boletos-clients\//);
+  assert.match(source, /anexo\.storage_key \|\| anexo\.url/);
+  assert.match(source, /anexo_envio_despesa_invalido/);
   assert.match(source, /attachments: \[\.\.\.logoInline, \.\.\.anexos\]/);
   assert.match(source, /JSON\.stringify\(anexosDetalhes\), anexos\.length/);
 });

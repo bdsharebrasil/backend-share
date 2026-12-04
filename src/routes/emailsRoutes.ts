@@ -478,8 +478,13 @@ emailRoutes.post('/api/interno/emails', async c => {
     if (!prefix && referenciasEnvioPagamento.length) {
       const anexo = anexosEnvioPagamento.find((item) => String(item.id) === id)
       if (!anexo) { erroAnexo = `anexo_envio_despesa_nao_encontrado:${id}`; continue }
-      const caminho = chaveStorageDeUrl(anexo.url || anexo.url_arquivo || anexo.caminho_arquivo || anexo.storage_key)
-      if (!caminho.startsWith(`share/nf-boletos-clients/${user.id}/`)) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
+      // O upload de despesas usa o namespace oficial e o anexo já foi
+      // selecionado a partir de envio_despesas.anexos_json. Não compare a
+      // chave somente com user.id: registros legados podem ter sido criados
+      // com o identificador do contexto de upload, embora continuem
+      // vinculados à despesa autorizada.
+      const caminho = chaveStorageDeUrl(anexo.storage_key || anexo.url || anexo.url_arquivo || anexo.caminho_arquivo)
+      if (!caminho.startsWith('share/nf-boletos-clients/')) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
       const bucket = shareBrasilBucket(c)
       const object = caminho && bucket ? await bucket.get(caminho) : null
       if (!object) { erroAnexo = `anexo_envio_despesa_indisponivel:${id}`; continue }
