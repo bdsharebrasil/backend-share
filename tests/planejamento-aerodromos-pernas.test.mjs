@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import ts from 'typescript';
+import { magvar } from 'magvar';
 
 const ler = p => readFile(new URL('../' + p, import.meta.url), 'utf8');
 const compilar = s => ts.transpileModule(s, { compilerOptions: { target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.ESNext } }).outputText;
@@ -29,8 +30,12 @@ function handler(source, method, path, deps) {
 const astAis = ts.createSourceFile('ais.ts', ais, ts.ScriptTarget.Latest, true);
 const nomes = ['collectionItems', 'normalizeNotamItems', 'normalizeRouteItems'];
 const normalizadores = funcoes(astAis.statements.filter(n => ts.isFunctionDeclaration(n) && nomes.includes(n.name?.text)).map(n => n.getText(astAis)).join('\n'), nomes);
+const cruzeiro = funcoes(
+  (await ler('src/lib/planejamentoCruzeiro.ts')).replace(/^import .*$/m, ''),
+  ['sugerirCruzeiro', 'estimarRumoMagnetico'], { magvar },
+);
 const depsAis = {
-  codigoAerodromoValido, ...geo, ...normalizadores,
+  codigoAerodromoValido, ...geo, ...normalizadores, ...cruzeiro,
   requireAiswebRateLimit: async () => true, cachedFetch: async (_c, _key, _ttl, fn) => fn(),
   fetchAisweb: async () => [], fetchNearby: async () => [], log: { warn() {} },
   fetchRotaerByIcao: async (_c, icao) => ({ name: icao, coordinates: icao === 'SN9T' ? { lat: -12.4841527778, lng: -57.1980555556 } : { lat: -15.65, lng: -56.12 } }),
@@ -99,6 +104,46 @@ test('plano de voo preserva os dados ICAO e de identificação cadastrados para 
     designador_icao: 'AT72', esteira_turbulencia: 'M', equipamentos_icao: 'SDFGIRW',
     vigilancia_icao: 'LB1', pbn_icao: 'B2C2D2', autonomia_padrao_minutos: 240, cor_marcas: 'BRANCO/AZUL',
   });
+});
+
+test('item 15 filtra pelas faixas publicadas e pela performance antes de preencher rota e nível', async () => {
+  const calcular = handler(ais, 'get', '/api/flightplan', {
+    ...depsAis,
+    fetchAisweb: async (_c, area) => area === 'routesp' ? { item: [
+      { level: 'H', type: 'PREF', route: 'SN9T FIXO1 UZ10 FIXO2 SBCY' },
+      { level: 'L', type: 'PREF', route: 'SN9T FIXO3 W10 FIXO4 SBCY', rmk: 'Consultar carta' },
+    ] } : [],
+  });
+  const cadastro = { performance_nivel_cruzeiro_min_ft: 7000, performance_nivel_cruzeiro_max_ft: 15000 };
+  const db = { prepare: () => ({ bind: () => ({ first: async () => cadastro }) }) };
+  const query = { adep: 'SN9T', ades: 'SBCY', aeronave_id: 'a1', data_voo: '2026-12-05' };
+  const ifr = await calcular(contexto({ db, query: { ...query, regra_voo: 'I' } }));
+  assert.equal(ifr.status, 200);
+  assert.equal(ifr.body.flightplan.route_source, 'AISWEB/DECEA');
+  assert.deepEqual(ifr.body.flightplan.sugestao_icao.rota, 'FIXO3 W10 FIXO4');
+  assert.match(ifr.body.flightplan.sugestao_icao.nivel, /^F1[0-5]0$/);
+  assert.equal(ifr.body.flightplan.sugestao_icao.observacoes, 'Consultar carta');
+
+  const vfr = await calcular(contexto({ db, query: { ...query, regra_voo: 'V' } }));
+  assert.equal(vfr.body.flightplan.sugestao_icao.rota, '');
+  assert.match(vfr.body.flightplan.sugestao_icao.nivel, /^F1[0-4]5$/);
+  const misto = await calcular(contexto({ db, query: { ...query, regra_voo: 'Z' } }));
+  assert.equal(misto.body.flightplan.sugestao_icao.nivel, '');
+  assert.equal(misto.body.flightplan.sugestao_icao.rota, '');
+  assert.match(misto.body.flightplan.sugestao_icao.aviso, /ponto de mudança/);
+});
+
+test('níveis sugeridos respeitam o rumo magnético, a aprovação RVSM e o teto cadastrado', () => {
+  const { sugerirCruzeiro, estimarRumoMagnetico } = cruzeiro;
+  const rotas = [{ level: 'H', type: 'PREF', route: 'FIXO1 UZ10 FIXO2', remarks: 'RNAV' }];
+  const perfil = { minimoFt: 22000, maximoFt: 41000, tetoFt: 40000, rvsm: false, pbn: true };
+  assert.equal(sugerirCruzeiro(rotas, perfil, 'I', 90, 'SN9T', 'SBCY').nivel, 'F270');
+  assert.equal(sugerirCruzeiro(rotas, { ...perfil, rvsm: true }, 'I', 270, 'SN9T', 'SBCY').nivel, 'F400');
+  assert.equal(sugerirCruzeiro(rotas, { ...perfil, pbn: false }, 'I', 90, 'SN9T', 'SBCY').rota, '');
+  assert.equal(sugerirCruzeiro(rotas, { rvsm: false, pbn: true }, 'I', 90, 'SN9T', 'SBCY').nivel, '');
+  assert.equal(sugerirCruzeiro([], { ...perfil, minimoFt: 10000, maximoEstimadoFt: 13000 }, 'I', 270, 'SN9T', 'SBCY').nivel, 'F120');
+  assert.equal(estimarRumoMagnetico(-15, -56, -15, -54, new Date('2030-01-01')), null);
+  assert.ok(estimarRumoMagnetico(-15, -56, -15, -54, new Date('2026-12-05')) > 90);
 });
 
 test('salvamento aceita SN9T e mantém a perna selecionada no payload', async () => {
