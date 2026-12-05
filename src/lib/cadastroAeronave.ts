@@ -122,3 +122,18 @@ export function prepararVencimentos(db: D1Database, aeronaveId: string, vencimen
       FROM json_each(?2)`).bind(aeronaveId, JSON.stringify(vencimentos)),
   ]
 }
+
+const snapshotVencimentos = `SELECT json_group_array(json_object(
+  'id', id, 'categoria', categoria, 'descricao', descricao, 'data_vencimento', data_vencimento, 'observacoes', observacoes
+)) AS revisao FROM (SELECT * FROM aeronave_vencimentos WHERE aeronave_id = ?1 ORDER BY data_vencimento, descricao, id)`
+
+export function consultarVencimentos(db: D1Database, id: string) {
+  return db.prepare(snapshotVencimentos).bind(id).first<{ revisao: string }>()
+}
+
+export function conferirVencimentos(db: D1Database, id: string, revisao: unknown) {
+  if (typeof revisao !== 'string') throw new CadastroAeronaveInvalido('vencimentos_revisao')
+  // A divergência viola a chave obrigatória e desfaz o lote inteiro.
+  return db.prepare(`INSERT INTO aeronave_vencimentos (aeronave_id, id, categoria, descricao, data_vencimento)
+    SELECT ?1, NULL, 'OUTRO', 'Revisão', '2000-01-01' WHERE (${snapshotVencimentos}) <> ?2`).bind(id, revisao)
+}

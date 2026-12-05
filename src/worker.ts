@@ -1,5 +1,5 @@
 import {
-  CadastroAeronaveInvalido, camposDaPerformance, dadosIcaoAeronave, dadosPerformanceAeronave,
+  CadastroAeronaveInvalido, camposDaPerformance, conferirVencimentos, consultarVencimentos, dadosIcaoAeronave, dadosPerformanceAeronave,
   inserirPerformanceAeronave, prepararVencimentos, validarFaixaCruzeiro, vencimentosDaAeronave,
 } from "./lib/cadastroAeronave"
 import { resumoHorasPerfil } from './lib/horasTripulante'
@@ -5627,9 +5627,8 @@ app.get('/api/sharebrasil/aeronaves/:id', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare(`SELECT a.*, p.id AS performance_id, p.categoria AS performance_categoria, p.modelo AS performance_modelo, p.teto_servico_ft AS performance_teto_servico_ft, p.nivel_cruzeiro_min_ft AS performance_nivel_cruzeiro_min_ft, p.nivel_cruzeiro_max_ft AS performance_nivel_cruzeiro_max_ft, p.aprovado_rvsm AS performance_aprovado_rvsm, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm FROM aeronave a LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id, (SELECT p2.id FROM performance_aeronave p2 WHERE lower(p2.modelo) = lower(a.modelo) ORDER BY p2.atualizado_em DESC LIMIT 1)) WHERE a.id = ?`).bind(c.req.param('id')).first()
   if (!row) return c.json({ error: 'aeronave_nao_encontrada' }, 404)
-  const vencimentos = await c.env.SHARE_DB.prepare(`SELECT id, categoria, descricao, data_vencimento, observacoes
-    FROM aeronave_vencimentos WHERE aeronave_id = ? ORDER BY data_vencimento, descricao, id`).bind(c.req.param('id')).all()
-  return c.json({ aeronave: { ...row, vencimentos: vencimentos.results } })
+  const revisao = (await consultarVencimentos(c.env.SHARE_DB, c.req.param('id')))?.revisao ?? '[]'
+  return c.json({ aeronave: { ...row, vencimentos: JSON.parse(revisao), vencimentos_revisao: revisao } })
 })
 app.post('/api/sharebrasil/aeronaves', async c => {
   const user = await shareBrasilUser(c)
@@ -5735,9 +5734,7 @@ app.patch('/api/sharebrasil/aeronaves/:id', async c => {
       }
     }
     if (vencimentos !== undefined) {
-      if (!Number.isSafeInteger(body.vencimentos_revisao) || body.vencimentos_revisao < 0) throw new CadastroAeronaveInvalido('vencimentos_revisao')
-      operacoes.push(db.prepare(`UPDATE aeronave SET vencimentos_revisao = CASE
-        WHEN vencimentos_revisao = ? THEN vencimentos_revisao + 1 ELSE NULL END WHERE id = ?`).bind(body.vencimentos_revisao, id))
+      operacoes.push(conferirVencimentos(db, id, body.vencimentos_revisao))
       operacoes.push(...prepararVencimentos(db, id, vencimentos))
     }
     const campos = Object.keys(dados).filter(campo => colunas.has(campo) || campo in dadosIcao)
@@ -5745,7 +5742,7 @@ app.patch('/api/sharebrasil/aeronaves/:id', async c => {
     await db.batch(operacoes)
   } catch (error) {
     if (error instanceof CadastroAeronaveInvalido) return c.json({ error: 'dados_aeronave_invalidos', campo: error.campo }, 400)
-    if (String(error).includes('aeronave.vencimentos_revisao')) return c.json({ error: 'vencimentos_atualizados', message: 'Os vencimentos foram atualizados em outra sessão. Reabra a aeronave antes de salvar.' }, 409)
+    if (String(error).includes('aeronave_vencimentos.id')) return c.json({ error: 'vencimentos_atualizados', message: 'Os vencimentos foram atualizados em outra sessão. Reabra a aeronave antes de salvar.' }, 409)
     throw error
   }
   return c.json({ success: true, performance_id: performanceId })
