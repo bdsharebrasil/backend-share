@@ -1,3 +1,7 @@
+import {
+  CadastroAeronaveInvalido, camposDaPerformance, dadosIcaoAeronave, dadosPerformanceAeronave,
+  inserirPerformanceAeronave, prepararVencimentos, validarFaixaCruzeiro, vencimentosDaAeronave,
+} from "./lib/cadastroAeronave"
 import { resumoHorasPerfil } from './lib/horasTripulante'
 import { parseNomesPassageiros, validarNomesPassageiros } from './lib/pesoBalanceamento'
 import { importarAvatarLegado } from './lib/avatarLegado'
@@ -5623,7 +5627,9 @@ app.get('/api/sharebrasil/aeronaves/:id', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare(`SELECT a.*, p.id AS performance_id, p.categoria AS performance_categoria, p.modelo AS performance_modelo, p.teto_servico_ft AS performance_teto_servico_ft, p.nivel_cruzeiro_min_ft AS performance_nivel_cruzeiro_min_ft, p.nivel_cruzeiro_max_ft AS performance_nivel_cruzeiro_max_ft, p.aprovado_rvsm AS performance_aprovado_rvsm, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm FROM aeronave a LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id, (SELECT p2.id FROM performance_aeronave p2 WHERE lower(p2.modelo) = lower(a.modelo) ORDER BY p2.atualizado_em DESC LIMIT 1)) WHERE a.id = ?`).bind(c.req.param('id')).first()
   if (!row) return c.json({ error: 'aeronave_nao_encontrada' }, 404)
-  return c.json({ aeronave: row })
+  const vencimentos = await c.env.SHARE_DB.prepare(`SELECT id, categoria, descricao, data_vencimento, observacoes
+    FROM aeronave_vencimentos WHERE aeronave_id = ? ORDER BY data_vencimento, descricao, id`).bind(c.req.param('id')).all()
+  return c.json({ aeronave: { ...row, vencimentos: vencimentos.results } })
 })
 app.post('/api/sharebrasil/aeronaves', async c => {
   const user = await shareBrasilUser(c)
@@ -5642,21 +5648,37 @@ app.post('/api/sharebrasil/aeronaves', async c => {
   const existente = await db.prepare('SELECT id FROM aeronave WHERE upper(matricula_registro) = ? LIMIT 1').bind(matricula).first()
   if (existente) return c.json({ error: 'matricula_ja_cadastrada' }, 409)
   const aeronaveId = uuid()
-  const performanceMap: Record<string, string> = { categoria: 'performance_categoria', modelo: 'performance_modelo', teto_servico_ft: 'performance_teto_servico_ft', nivel_cruzeiro_min_ft: 'performance_nivel_cruzeiro_min_ft', nivel_cruzeiro_max_ft: 'performance_nivel_cruzeiro_max_ft', aprovado_rvsm: 'aprovado_rvsm', velocidade_cruzeiro_kt: 'performance_velocidade_cruzeiro_kt', taxa_subida_fpm: 'performance_taxa_subida_fpm', taxa_descida_fpm: 'performance_taxa_descida_fpm' }
-  const performanceData = Object.fromEntries(Object.entries(performanceMap).filter(([key, source]) => (body[source] ?? body[key]) !== undefined && (body[source] ?? body[key]) !== '').map(([key, source]) => [key, key === 'aprovado_rvsm' ? ((body[source] ?? body[key]) === true || (body[source] ?? body[key]) === 'true' || (body[source] ?? body[key]) === 1 ? 1 : 0) : key === 'categoria' || key === 'modelo' ? String(body[source] ?? body[key]) : Number(body[source] ?? body[key])]))
+  const operacoes: D1PreparedStatement[] = []
   let performanceId: string | null = null
-  if (Object.keys(performanceData).length) {
-    performanceId = uuid()
-    const agora = new Date().toISOString()
-    const dadosPerformance = { id: performanceId, categoria: '', modelo, teto_servico_ft: 0, nivel_cruzeiro_min_ft: 0, nivel_cruzeiro_max_ft: 0, aprovado_rvsm: 0, velocidade_cruzeiro_kt: null, taxa_subida_fpm: null, taxa_descida_fpm: null, ...performanceData }
-    const cols = [...Object.keys(dadosPerformance), 'criado_em', 'atualizado_em']
-    await db.prepare(`INSERT INTO performance_aeronave (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).bind(...Object.values(dadosPerformance), agora, agora).run()
+  try {
+    const performance = dadosPerformanceAeronave(body)
+    const dadosIcao = dadosIcaoAeronave(body)
+    const vencimentos = vencimentosDaAeronave(body.vencimentos)
+    validarFaixaCruzeiro(performance)
+    if (Object.values(performance).some(valor => Boolean(valor))) {
+      performanceId = uuid()
+      operacoes.push(inserirPerformanceAeronave(db, performanceId, modelo, performance))
+    }
+    const dados: Record<string, unknown> = {
+      id: aeronaveId, matricula_registro: matricula, fabricante, modelo, icao_hex: icaoHex || null,
+      numero_serie: numeroSerie, nome_proprietario: proprietario, status: body.status || 'ativa',
+      consumo_combustivel: body.consumo_combustivel === '' || body.consumo_combustivel == null ? 0 : Number(body.consumo_combustivel),
+      ano: body.ano ? String(body.ano) : null, base: body.base || null, preco_hora: body.preco_hora ? String(body.preco_hora) : null,
+      url_imagem: body.url_imagem || null, velocidade_cruzeiro: body.velocidade_cruzeiro ? String(body.velocidade_cruzeiro) : null,
+      tipo_aeronave: body.tipo_aeronave || null,
+      numero_motores: body.numero_motores === '' || body.numero_motores == null ? null : Number(body.numero_motores),
+      performance_aeronave_id: performanceId, equipamentos_icao: null, vigilancia_icao: null, esteira_turbulencia: null, ...dadosIcao,
+    }
+    const schema = await db.prepare("SELECT name FROM pragma_table_info('aeronave')").all<{ name: string }>()
+    const existentes = new Set((schema.results || []).map(item => item.name))
+    const colunas = Object.keys(dados).filter(key => existentes.has(key) || key in dadosIcao)
+    operacoes.push(db.prepare(`INSERT INTO aeronave (${colunas.join(',')}) VALUES (${colunas.map(() => '?').join(',')})`).bind(...colunas.map(key => dados[key])))
+    if (vencimentos?.length) operacoes.push(...prepararVencimentos(db, aeronaveId, vencimentos))
+    await db.batch(operacoes)
+  } catch (error) {
+    if (error instanceof CadastroAeronaveInvalido) return c.json({ error: 'dados_aeronave_invalidos', campo: error.campo }, 400)
+    throw error
   }
-  const aircraftData: Record<string, any> = { id: aeronaveId, matricula_registro: matricula, fabricante, modelo, icao_hex: icaoHex || null, numero_serie: numeroSerie, nome_proprietario: proprietario, status: body.status || 'ativa', consumo_combustivel: body.consumo_combustivel === '' || body.consumo_combustivel == null ? 0 : Number(body.consumo_combustivel), ano: body.ano ? String(body.ano) : null, base: body.base || null, preco_hora: body.preco_hora ? String(body.preco_hora) : null, url_imagem: body.url_imagem || null, velocidade_cruzeiro: body.velocidade_cruzeiro ? String(body.velocidade_cruzeiro) : null, tipo_aeronave: body.tipo_aeronave || null, numero_motores: body.numero_motores === '' || body.numero_motores == null ? null : Number(body.numero_motores), performance_aeronave_id: performanceId }
-  const schema = await db.prepare("SELECT name FROM pragma_table_info('aeronave')").all<{ name: string }>()
-  const existentes = new Set((schema.results || []).map((item) => item.name))
-  const colunas = Object.keys(aircraftData).filter((key) => existentes.has(key))
-  await db.prepare(`INSERT INTO aeronave (${colunas.join(',')}) VALUES (${colunas.map(() => '?').join(',')})`).bind(...colunas.map((key) => aircraftData[key])).run()
   const criado = await db.prepare('SELECT * FROM aeronave WHERE id = ?').bind(aeronaveId).first()
   return c.json({ aeronave: criado, performance_id: performanceId }, 201)
 })
@@ -5686,24 +5708,45 @@ app.patch('/api/sharebrasil/aeronaves/:id', async c => {
   if (body.preco_hora !== undefined) dados.preco_hora = body.preco_hora === '' ? null : String(body.preco_hora)
   if (body.velocidade_cruzeiro !== undefined) dados.velocidade_cruzeiro = body.velocidade_cruzeiro === '' ? null : String(body.velocidade_cruzeiro)
   if (body.consumo_combustivel !== undefined) dados.consumo_combustivel = body.consumo_combustivel === '' ? 0 : Number(body.consumo_combustivel)
-  if (body.numero_motores !== undefined) dados.numero_motores = body.numero_motores === '' ? null : Number(body.numero_motores)
-  const campos = Object.keys(dados).filter(campo => colunas.has(campo))
-  await db.prepare(`UPDATE aeronave SET ${campos.map(campo => `${campo} = ?`).join(', ')} WHERE id = ?`).bind(...campos.map(campo => dados[campo]), id).run()
-
-  const mapaPerformance: Record<string, string> = { categoria: 'performance_categoria', modelo: 'performance_modelo', teto_servico_ft: 'performance_teto_servico_ft', nivel_cruzeiro_min_ft: 'performance_nivel_cruzeiro_min_ft', nivel_cruzeiro_max_ft: 'performance_nivel_cruzeiro_max_ft', aprovado_rvsm: 'aprovado_rvsm', velocidade_cruzeiro_kt: 'performance_velocidade_cruzeiro_kt', taxa_subida_fpm: 'performance_taxa_subida_fpm', taxa_descida_fpm: 'performance_taxa_descida_fpm' }
-  const perf = Object.fromEntries(Object.entries(mapaPerformance).filter(([key, frontend]) => body[frontend] !== undefined || body[key] !== undefined).map(([key, frontend]) => { const valor = body[frontend] ?? body[key]; return [key, key === 'aprovado_rvsm' ? (valor === true || valor === 'true' || valor === 1 ? 1 : 0) : ['categoria', 'modelo'].includes(key) ? String(valor ?? '') : valor === '' ? (['teto_servico_ft', 'nivel_cruzeiro_min_ft', 'nivel_cruzeiro_max_ft'].includes(key) ? 0 : null) : Number(valor)] }))
-  let performanceId = atual.performance_aeronave_id || null
-  if (Object.keys(perf).length) {
-    const agora = new Date().toISOString()
-    if (performanceId && await db.prepare('SELECT id FROM performance_aeronave WHERE id = ?').bind(performanceId).first()) {
-      await db.prepare(`UPDATE performance_aeronave SET ${Object.keys(perf).map(key => `${key} = ?`).join(', ')}, atualizado_em = ? WHERE id = ?`).bind(...Object.values(perf), agora, performanceId).run()
-    } else {
-      performanceId = uuid()
-      const dadosPerf = { id: performanceId, categoria: '', modelo, teto_servico_ft: 0, nivel_cruzeiro_min_ft: 0, nivel_cruzeiro_max_ft: 0, aprovado_rvsm: 0, velocidade_cruzeiro_kt: null, taxa_subida_fpm: null, taxa_descida_fpm: null, ...perf }
-      const keys = Object.keys(dadosPerf)
-      await db.prepare(`INSERT INTO performance_aeronave (${[...keys, 'criado_em', 'atualizado_em'].join(',')}) VALUES (${[...keys, 'criado_em', 'atualizado_em'].map(() => '?').join(',')})`).bind(...Object.values(dadosPerf), agora, agora).run()
+  if (body.numero_motores !== undefined) dados.numero_motores = body.numero_motores === '' || body.numero_motores == null ? null : Number(body.numero_motores)
+  let performanceId: string | null = atual.performance_aeronave_id || null
+  try {
+    const dadosIcao = dadosIcaoAeronave(body)
+    const performance = dadosPerformanceAeronave(body)
+    const vencimentos = vencimentosDaAeronave(body.vencimentos)
+    const operacoes: D1PreparedStatement[] = []
+    Object.assign(dados, dadosIcao)
+    if (Object.keys(performance).length) {
+      const perfil = await db.prepare(`SELECT p.* FROM performance_aeronave p
+        WHERE p.id = COALESCE(?1, (SELECT p2.id FROM performance_aeronave p2
+          WHERE lower(p2.modelo) = lower(?2) ORDER BY p2.atualizado_em DESC LIMIT 1))`)
+        .bind(performanceId, atual.modelo).first<Record<string, string | number | null>>()
+      const valores = { ...camposDaPerformance(perfil ?? {}), ...performance }
+      validarFaixaCruzeiro(valores)
+      const compartilhado = performanceId && await db.prepare('SELECT 1 FROM aeronave WHERE performance_aeronave_id = ? AND id <> ? LIMIT 1')
+        .bind(performanceId, id).first()
+      if (performanceId && perfil && !compartilhado) {
+        operacoes.push(db.prepare(`UPDATE performance_aeronave SET ${Object.keys(performance).map(key => `${key} = ?`).join(', ')},
+          atualizado_em = ? WHERE id = ?`).bind(...Object.values(performance), new Date().toISOString(), performanceId))
+      } else {
+        performanceId = uuid()
+        operacoes.push(inserirPerformanceAeronave(db, performanceId, modelo, valores))
+        dados.performance_aeronave_id = performanceId
+      }
     }
-    if (colunas.has('performance_aeronave_id')) await db.prepare('UPDATE aeronave SET performance_aeronave_id = ? WHERE id = ?').bind(performanceId, id).run()
+    if (vencimentos !== undefined) {
+      if (!Number.isSafeInteger(body.vencimentos_revisao) || body.vencimentos_revisao < 0) throw new CadastroAeronaveInvalido('vencimentos_revisao')
+      operacoes.push(db.prepare(`UPDATE aeronave SET vencimentos_revisao = CASE
+        WHEN vencimentos_revisao = ? THEN vencimentos_revisao + 1 ELSE NULL END WHERE id = ?`).bind(body.vencimentos_revisao, id))
+      operacoes.push(...prepararVencimentos(db, id, vencimentos))
+    }
+    const campos = Object.keys(dados).filter(campo => colunas.has(campo) || campo in dadosIcao)
+    operacoes.push(db.prepare(`UPDATE aeronave SET ${campos.map(campo => `${campo} = ?`).join(', ')} WHERE id = ?`).bind(...campos.map(campo => dados[campo]), id))
+    await db.batch(operacoes)
+  } catch (error) {
+    if (error instanceof CadastroAeronaveInvalido) return c.json({ error: 'dados_aeronave_invalidos', campo: error.campo }, 400)
+    if (String(error).includes('aeronave.vencimentos_revisao')) return c.json({ error: 'vencimentos_atualizados', message: 'Os vencimentos foram atualizados em outra sessão. Reabra a aeronave antes de salvar.' }, 409)
+    throw error
   }
   return c.json({ success: true, performance_id: performanceId })
 })

@@ -133,6 +133,21 @@ test('item 15 filtra pelas faixas publicadas e pela performance antes de preench
   assert.match(misto.body.flightplan.sugestao_icao.aviso, /ponto de mudança/);
 });
 
+test('disponibiliza rascunho DCT somente onde a consulta não encontrou rota IFR publicada', async () => {
+  const query = { adep: 'SN9T', ades: 'SBCY', regra_voo: 'I' };
+  const consultar = deps => handler(ais, 'get', '/api/flightplan', deps)(contexto({ query }));
+  const resposta = await consultar(depsAis);
+  assert.equal(resposta.body.flightplan.sugestao_icao.rota, '');
+  assert.equal(resposta.body.flightplan.sugestao_icao.rota_direta, true);
+  const publicada = await consultar({ ...depsAis, fetchAisweb: async (_c, area) => area === 'routesp' ? {
+    routesp: { route: { '#text': 'FICAL W10 METIM', '@_adep': 'SN9T', '@_ades': 'SBCY', '@_level': 'H', '@_type': 'PREF' } },
+  } : [] });
+  assert.equal(publicada.body.flightplan.sugestao_icao.rota_direta, false);
+  const indisponivel = await consultar({ ...depsAis, fetchAisweb: async () => { throw new Error('indisponível'); } });
+  assert.equal(indisponivel.body.flightplan.sugestao_icao.rota_direta, false);
+  assert.match(indisponivel.body.flightplan.sugestao_icao.aviso, /AISWEB está indisponível/);
+});
+
 test('níveis sugeridos respeitam o rumo magnético, a aprovação RVSM e o teto cadastrado', () => {
   const { sugerirCruzeiro, estimarRumoMagnetico } = cruzeiro;
   const rotas = [{ level: 'H', type: 'PREF', route: 'FIXO1 UZ10 FIXO2', remarks: 'RNAV' }];
