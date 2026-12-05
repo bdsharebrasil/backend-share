@@ -4,6 +4,8 @@ import { cachedFetch, checkRateLimit, clientIp } from "../lib/cache"
 import { fetchAisweb } from "../lib/aiswebClient"
 import { haversineKm, numericValue, parseCoord } from "../lib/geo"
 
+import { estimarRumoMagnetico, sugerirCruzeiro, type RotaPublicada } from "../lib/planejamentoCruzeiro"
+
 type Bindings = { AISWEB_API_KEY: string; AISWEB_API_PASS: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; SHARE_DB: D1Database }
 type Variables = Record<string, never>
 interface Airport { icao: string; name: string; lat: number; lon: number; distKm: number }
@@ -44,7 +46,7 @@ function normalizeNotamItems(data: any, icao: string): Record<string, any>[] {
     .filter(item => item.message || item.number)
 }
 
-function normalizeRouteItems(data: any, adep: string, ades: string): Record<string, any>[] {
+function normalizeRouteItems(data: any, adep: string, ades: string): Array<RotaPublicada & { adep: string; ades: string }> {
   const source = data?.routesp ?? data?.routes ?? data?.rotas ?? data
   const candidates = typeof source === 'string' ? [source] : collectionItems(source)
   return candidates
@@ -53,9 +55,9 @@ function normalizeRouteItems(data: any, adep: string, ades: string): Record<stri
       const route = typeof item === 'string' ? item : typeof nested === 'string' ? nested : typeof nested?.route === 'string' ? nested.route : typeof nested?.rota === 'string' ? nested.rota : item?.Route ?? item?.ROUTE ?? ''
       return {
         route: String(route).replace(/\s+/g, ' ').trim(),
-        level: item?.nivel ?? item?.level ?? item?.fl ?? '',
-        type: item?.tipo ?? item?.type ?? '',
-        remarks: item?.rmk ?? item?.obs ?? item?.remarks ?? '',
+        level: String(item?.nivel ?? item?.level ?? item?.fl ?? nested?.level ?? ''),
+        type: String(item?.tipo ?? item?.type ?? nested?.type ?? ''),
+        remarks: String(item?.rmk ?? item?.obs ?? item?.remarks ?? nested?.rmk ?? ''),
       }
     })
     .filter(item => item.route)
@@ -468,6 +470,10 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
   const adep = c.req.query('adep')?.trim().toUpperCase()
   const ades = c.req.query('ades')?.trim().toUpperCase()
   const aircraftId = c.req.query('aeronave_id') || c.req.query('aircraft_id')
+  const regra = c.req.query('regra_voo')?.trim().toUpperCase()
+  if (regra && !['I', 'V', 'Y', 'Z'].includes(regra)) return c.json({ error: 'Regra de voo inválida.' }, 400)
+  const dia = c.req.query('data_voo')
+  const dataVoo = dia && /^\d{4}-\d{2}-\d{2}$/.test(dia) ? new Date(`${dia}T12:00:00Z`) : new Date()
   const requestedSpeed = numericValue(c.req.query('speed'))
   const requestedBurn = numericValue(c.req.query('fuel_burn'))
   const reserveMin = numericValue(c.req.query('reserve')) || 45
@@ -478,7 +484,7 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
     let aircraftData: any = null
     if (aircraftId) {
       try {
-        aircraftData = await c.env.SHARE_DB.prepare(`SELECT a.*, p.categoria AS performance_categoria, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.teto_servico_ft AS performance_teto_servico_ft, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm
+        aircraftData = await c.env.SHARE_DB.prepare(`SELECT a.*, p.categoria AS performance_categoria, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.teto_servico_ft AS performance_teto_servico_ft, p.nivel_cruzeiro_min_ft AS performance_nivel_cruzeiro_min_ft, p.nivel_cruzeiro_max_ft AS performance_nivel_cruzeiro_max_ft, p.aprovado_rvsm AS performance_aprovado_rvsm, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm
           FROM aeronave a
           LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id, (SELECT p2.id FROM performance_aeronave p2 WHERE lower(p2.modelo) = lower(a.modelo) ORDER BY p2.atualizado_em DESC LIMIT 1))
           WHERE a.id = ?1`).bind(aircraftId).first()
@@ -516,16 +522,41 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
 
     let routeStr = `${adep} DCT ${ades}`
     let routeSource: 'AISWEB/DECEA' | 'fallback' = 'fallback'
+    let rotasPublicadas: RotaPublicada[] = []
     try {
       // Reaproveita o cache e normaliza o envelope real da AISWEB.
       const routePref = await cachedFetch(c, `routes-${adep}-${ades}`, 3600, () => fetchAisweb(c, 'routesp', { adep, ades }))
-      const preferredRoutes = normalizeRouteItems(routePref, adep, ades)
-      if (preferredRoutes[0]?.route) {
-        routeStr = preferredRoutes[0].route
+      rotasPublicadas = normalizeRouteItems(routePref, adep, ades)
+      if (!regra && rotasPublicadas[0]?.route) {
+        routeStr = rotasPublicadas[0].route
         routeSource = 'AISWEB/DECEA'
       }
     } catch (error: any) {
       log.warn(`[flightplan] rota preferencial indisponível: ${error.message}`)
+    }
+
+    const rumo = regra ? estimarRumoMagnetico(lat1, lon1, lat2, lon2, dataVoo) : null
+    const subida = numericValue(aircraftData?.performance_taxa_subida_fpm)
+    const descida = numericValue(aircraftData?.performance_taxa_descida_fpm)
+    const elevacaoOrigem = numericValue(depItem.altFt)
+    const elevacaoDestino = numericValue(desItem.altFt)
+    // Aproximação de desempenho em linha direta com tempo para um trecho em cruzeiro.
+    const maximoEstimadoFt = subida && subida > 0 && descida && descida > 0 && elevacaoOrigem != null && elevacaoDestino != null
+      ? (Math.max(0, flightHours * 60 - 5) + elevacaoOrigem / subida + elevacaoDestino / descida) / (1 / subida + 1 / descida)
+      : null
+    const sugestao = regra ? sugerirCruzeiro(rotasPublicadas, {
+      minimoFt: numericValue(aircraftData?.performance_nivel_cruzeiro_min_ft),
+      maximoFt: numericValue(aircraftData?.performance_nivel_cruzeiro_max_ft),
+      tetoFt: numericValue(aircraftData?.performance_teto_servico_ft),
+      maximoEstimadoFt,
+      rvsm: Number(aircraftData?.performance_aprovado_rvsm) === 1
+        && String(aircraftData?.equipamentos_icao ?? '').split('/')[0].toUpperCase().includes('W'),
+      pbn: Boolean(String(aircraftData?.pbn_icao ?? '').trim())
+        && String(aircraftData?.equipamentos_icao ?? '').split('/')[0].toUpperCase().includes('R'),
+    }, regra, rumo, adep, ades) : null
+    if (sugestao?.rota) {
+      routeStr = sugestao.rota
+      routeSource = 'AISWEB/DECEA'
     }
 
     // A rota, distância e combustível continuam úteis mesmo se serviços
@@ -559,6 +590,7 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
         ades,
         route: routeStr,
         route_source: routeSource,
+        ...(sugestao ? { sugestao_icao: sugestao } : {}),
         distance_nm: Math.round(distanceNm),
         estimated_time: `${hours}h${String(minutes).padStart(2, '0')}m`,
         flight_minutes: Math.round(flightHours * 60),
