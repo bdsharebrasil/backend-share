@@ -48,20 +48,22 @@ function normalizeNotamItems(data: any, icao: string): Record<string, any>[] {
 
 function normalizeRouteItems(data: any, adep: string, ades: string): Array<RotaPublicada & { adep: string; ades: string }> {
   const source = data?.routesp ?? data?.routes ?? data?.rotas ?? data
-  const candidates = typeof source === 'string' ? [source] : collectionItems(source)
-  return candidates
-    .map((item: any) => {
-      const nested = item?.route ?? item?.rota ?? item?.route_preferencial ?? item?.rota_preferencial
-      const route = typeof item === 'string' ? item : typeof nested === 'string' ? nested : typeof nested?.route === 'string' ? nested.route : typeof nested?.rota === 'string' ? nested.rota : item?.Route ?? item?.ROUTE ?? ''
-      return {
-        route: String(route).replace(/\s+/g, ' ').trim(),
-        level: String(item?.nivel ?? item?.level ?? item?.fl ?? nested?.level ?? ''),
-        type: String(item?.tipo ?? item?.type ?? nested?.type ?? ''),
-        remarks: String(item?.rmk ?? item?.obs ?? item?.remarks ?? nested?.rmk ?? ''),
-      }
-    })
-    .filter(item => item.route)
-    .map(item => ({ ...item, adep, ades }))
+  const payload = source?.data ?? source
+  const entries = payload?.item ?? payload?.items ?? payload?.routep ?? (Array.isArray(payload?.route) ? payload.route : payload)
+  const candidates = Array.isArray(entries) ? entries : [entries]
+  const xmlText = (value: any) => String(value?.['#text'] ?? value ?? '').trim()
+  return candidates.map(item => {
+    const nested = item?.route ?? item?.rota ?? item?.route_preferencial ?? item?.rota_preferencial
+    const value = typeof item === 'string' ? item : nested?.route ?? nested?.rota ?? nested ?? item?.Route ?? item?.ROUTE ?? item?.['#text']
+    return {
+      route: xmlText(value).replace(/\s+/g, ' '),
+      level: xmlText(item?.nivel ?? item?.level ?? item?.fl ?? item?.['@_level'] ?? nested?.['@_level'] ?? nested?.level),
+      type: xmlText(item?.tipo ?? item?.type ?? item?.['@_type'] ?? nested?.['@_type'] ?? nested?.type),
+      remarks: xmlText(item?.rmk ?? item?.obs ?? item?.remarks ?? nested?.rmk),
+      adep: xmlText(item?.adep ?? item?.['@_adep'] ?? nested?.['@_adep']).toUpperCase() || adep,
+      ades: xmlText(item?.ades ?? item?.['@_ades'] ?? nested?.['@_ades']).toUpperCase() || ades,
+    }
+  }).filter(item => item.route && item.route !== '[object Object]' && item.adep === adep && item.ades === ades)
 }
 
 /**
@@ -384,7 +386,7 @@ aiswebRoutes.get('/api/routes', async (c) => {
   if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
   const adep = c.req.query('adep')?.trim().toUpperCase()
   const ades = c.req.query('ades')?.trim().toUpperCase()
-  if (!codigoAerodromoValido(adep) || !codigoAerodromoValido(ades)) return c.json({ error: 'Informe origem e destino com quatro letras ou números.' }, 400)
+  if (!codigoAerodromoValido(adep) || !codigoAerodromoValido(ades) || adep === ades) return c.json({ error: 'Informe dois aeródromos distintos com quatro letras ou números.' }, 400)
   try {
     const data = await cachedFetch(c, `routes-${adep}-${ades}`, 3600, () => fetchAisweb(c, 'routesp', { adep, ades }))
     const preferred = normalizeRouteItems(data, adep, ades)
@@ -478,7 +480,7 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
   const requestedBurn = numericValue(c.req.query('fuel_burn'))
   const reserveMin = numericValue(c.req.query('reserve')) || 45
 
-  if (!codigoAerodromoValido(adep) || !codigoAerodromoValido(ades)) return c.json({ error: 'Informe origem e destino com quatro letras ou números.' }, 400)
+  if (!codigoAerodromoValido(adep) || !codigoAerodromoValido(ades) || adep === ades) return c.json({ error: 'Informe dois aeródromos distintos com quatro letras ou números.' }, 400)
 
   try {
     let aircraftData: any = null
@@ -523,10 +525,12 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
     let routeStr = `${adep} DCT ${ades}`
     let routeSource: 'AISWEB/DECEA' | 'fallback' = 'fallback'
     let rotasPublicadas: RotaPublicada[] = []
+    let consultaRotasDisponivel = false
     try {
       // Reaproveita o cache e normaliza o envelope real da AISWEB.
       const routePref = await cachedFetch(c, `routes-${adep}-${ades}`, 3600, () => fetchAisweb(c, 'routesp', { adep, ades }))
       rotasPublicadas = normalizeRouteItems(routePref, adep, ades)
+      consultaRotasDisponivel = true
       if (!regra && rotasPublicadas[0]?.route) {
         routeStr = rotasPublicadas[0].route
         routeSource = 'AISWEB/DECEA'
@@ -590,7 +594,12 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
         ades,
         route: routeStr,
         route_source: routeSource,
-        ...(sugestao ? { sugestao_icao: sugestao } : {}),
+        ...(sugestao ? { sugestao_icao: {
+          ...sugestao,
+          rota_direta: !sugestao.rota && (regra === 'V' || (regra === 'I' && consultaRotasDisponivel && !rotasPublicadas.length)),
+          aviso: !consultaRotasDisponivel && regra === 'I'
+            ? 'O AISWEB está indisponível para esta consulta. Consulte o Playbook de Rotas e revise nível, mínimos e restrições.' : sugestao.aviso,
+        } } : {}),
         distance_nm: Math.round(distanceNm),
         estimated_time: `${hours}h${String(minutes).padStart(2, '0')}m`,
         flight_minutes: Math.round(flightHours * 60),

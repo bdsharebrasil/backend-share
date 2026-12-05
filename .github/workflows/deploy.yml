@@ -155,6 +155,20 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
+      - name: Preparar cadastro ICAO e vencimentos das aeronaves
+        run: |
+          colunas=$(pnpm exec wrangler d1 execute bd_sharebrasil --remote --json --command="PRAGMA table_info(aeronave)")
+          while IFS= read -r sql; do
+            coluna=$(awk '{print $6}' <<< "$sql")
+            if ! jq -e --arg c "$coluna" '.[0].results | any(.name == $c)' <<< "$colunas" > /dev/null; then
+              pnpm exec wrangler d1 execute bd_sharebrasil --remote --command="$sql"
+            fi
+          done < migrations/20261205_aeronave_equipamentos_icao.sql
+          pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261205_aeronave_vencimentos.sql
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
       - name: Deploy to Cloudflare Workers
         run: pnpm run deploy
         env:
