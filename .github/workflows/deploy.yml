@@ -139,6 +139,19 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
+      - name: Preparar importação MICCA e MICIA
+        run: |
+          aplicado=$(pnpm exec wrangler d1 execute bd_sharebrasil --remote --json --command="SELECT 1 AS aplicado FROM d1_migrations WHERE name='20261204_ctm_micca_importacao.sql' LIMIT 1")
+          if jq -e '.[0].results | length > 0' <<< "$aplicado" >/dev/null; then
+            echo "Migration MICCA/MICIA já consta no ledger D1."
+          else
+            pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261204_ctm_micca_importacao.sql
+            pnpm exec wrangler d1 execute bd_sharebrasil --remote --command="INSERT INTO d1_migrations(name) VALUES ('20261204_ctm_micca_importacao.sql')"
+          fi
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
       - name: Preparar classificação do reembolso de viagem
         run: |
           colunas=$(pnpm exec wrangler d1 execute bd_sharebrasil --remote --json --command="PRAGMA table_info(relatorio_despesa_viagem)")
