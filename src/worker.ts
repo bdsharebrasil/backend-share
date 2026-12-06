@@ -3225,12 +3225,13 @@ function jsonArray(value: unknown): string {
   return JSON.stringify(Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && item.trim().length > 0) : [])
 }
 
-async function visibleTask(c: Context<{ Bindings: Bindings }>, user: Colaborador, id: string): Promise<any | null> {
-  const manager = isTaskManager(user)
-  const sql = manager
-    ? 'SELECT * FROM tarefas WHERE id = ?1 AND origem = \'KANBAN\''
-    : 'SELECT * FROM tarefas WHERE id = ?1 AND origem = \'KANBAN\' AND (criado_por = ?2 OR publico = 1 OR EXISTS (SELECT 1 FROM json_each(COALESCE(atribuido_para, \'[]\')) WHERE json_each.value = ?2))'
-  return manager ? c.env.SHARE_DB.prepare(sql).bind(id).first() : c.env.SHARE_DB.prepare(sql).bind(id, user.id).first()
+const tipoTarefaSql = "COALESCE(tipo, CASE WHEN origem = 'KANBAN' THEN 'kanban' END)"
+const tarefaVisivelSql = "(criado_por = ?2 OR publico = 1 OR EXISTS (SELECT 1 FROM json_each(COALESCE(atribuido_para, '[]')) WHERE json_each.value = ?2))"
+
+async function visibleTask(c: Context<{ Bindings: Bindings }>, user: Colaborador, id: string) {
+  const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas WHERE id = ?1 AND ${tipoTarefaSql} IN ('kanban', 'lista')`
+  const stmt = c.env.SHARE_DB.prepare(isTaskManager(user) ? sql : `${sql} AND ${tarefaVisivelSql}`)
+  return isTaskManager(user) ? stmt.bind(id).first() : stmt.bind(id, user.id).first()
 }
 
 async function notifyTask(c: Context<{ Bindings: Bindings }>, taskId: string, recipients: string[], mensagem: string, status?: string): Promise<void> {
@@ -3265,10 +3266,14 @@ app.get('/api/sharebrasil/tarefas', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const manager = isTaskManager(user)
-  const sql = manager
-    ? "SELECT * FROM tarefas WHERE origem = 'KANBAN' ORDER BY CASE status WHEN 'ABERTO' THEN 1 WHEN 'EM_ANDAMENTO' THEN 2 WHEN 'CONCLUIDA' THEN 3 ELSE 4 END, prazo IS NULL, prazo, criado_em DESC"
-    : "SELECT * FROM tarefas WHERE origem = 'KANBAN' AND (criado_por = ?1 OR publico = 1 OR EXISTS (SELECT 1 FROM json_each(COALESCE(atribuido_para, '[]')) WHERE json_each.value = ?1)) ORDER BY prazo IS NULL, prazo, criado_em DESC"
-  const tasks = manager ? await c.env.SHARE_DB.prepare(sql).all() : await c.env.SHARE_DB.prepare(sql).bind(user.id).all()
+  const tipo = c.req.query('tipo') ?? 'kanban'
+  if (!['kanban', 'lista', 'todos'].includes(tipo)) return c.json({ error: 'tipo_de_tarefa_invalido' }, 400)
+  const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas
+    WHERE ${tipoTarefaSql} IN ('kanban', 'lista') AND (?1 = 'todos' OR ${tipoTarefaSql} = ?1)
+    ${manager ? '' : `AND ${tarefaVisivelSql}`}
+    ORDER BY CASE status WHEN 'ABERTO' THEN 1 WHEN 'EM_ANDAMENTO' THEN 2 WHEN 'CONCLUIDA' THEN 3 ELSE 4 END, prazo IS NULL, prazo, criado_em DESC`
+  const stmt = c.env.SHARE_DB.prepare(sql)
+  const tasks = await (manager ? stmt.bind(tipo) : stmt.bind(tipo, user.id)).all()
   const taskIds = tasks.results.map((row: any) => row.id)
   const comments: any[] = []
   for (const taskId of taskIds) {
@@ -3276,20 +3281,25 @@ app.get('/api/sharebrasil/tarefas', async c => {
     comments.push(...result.results)
   }
   const notifications = await c.env.SHARE_DB.prepare('SELECT * FROM tarefas_notificacoes WHERE user_id = ?1 ORDER BY criado_em DESC LIMIT 50').bind(user.id).all()
-  return c.json({ tarefas: tasks.results.map((task: any) => ({ ...task, atribuido_para: JSON.parse(task.atribuido_para || '[]'), comentarios: comments.filter((item) => item.tarefa_id === task.id) })), notificacoes: notifications.results })
+  return c.json({ tarefas: tasks.results.map(({ tipo_efetivo, ...task }: any) => ({ ...task, tipo: tipo_efetivo, pode_excluir: manager || task.criado_por === user.id, atribuido_para: JSON.parse(task.atribuido_para || '[]'), comentarios: comments.filter((item) => item.tarefa_id === task.id) })), notificacoes: notifications.results })
 })
 
 app.post('/api/sharebrasil/tarefas', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
-  const body = await c.req.json<{ titulo?: string; descricao?: string; prioridade?: string; prazo?: string; publico?: boolean; atribuido_para?: string[] }>().catch(() => ({} as any))
+  const body = await c.req.json<{ titulo?: string; tipo?: string; status?: string; descricao?: string; prioridade?: string; prazo?: string; publico?: boolean; atribuido_para?: string[] }>().catch(() => ({} as any))
   if (!body.titulo?.trim()) return c.json({ error: 'titulo_obrigatorio' }, 400)
+  const tipo = body.tipo ?? 'kanban'
+  if (tipo !== 'kanban' && tipo !== 'lista') return c.json({ error: 'tipo_de_tarefa_invalido' }, 400)
+  const status = body.status ?? 'ABERTO'
+  if (!['ABERTO', 'CONCLUIDA', ...(tipo === 'kanban' ? ['EM_ANDAMENTO'] : [])].includes(status)) return c.json({ error: 'status_de_tarefa_invalido' }, 400)
+  const progresso = status === 'CONCLUIDA' ? 100 : status === 'EM_ANDAMENTO' ? 50 : 0
   const assigned = Array.isArray(body.atribuido_para) ? body.atribuido_para : []
   if ((assigned.length || body.publico) && !isTaskManager(user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
   const id = uuid(); const publico = body.publico ? 1 : 0; const assignedJson = jsonArray(assigned)
-  await c.env.SHARE_DB.prepare("INSERT INTO tarefas (id, titulo, descricao, status, prioridade, criado_por, prazo, publico, origem, atribuido_para, progresso) VALUES (?, ?, ?, 'ABERTO', ?, ?, ?, ?, 'KANBAN', ?, 0)").bind(id, body.titulo.trim(), body.descricao?.trim() || null, body.prioridade || 'MEDIA', user.id, body.prazo || null, publico, assignedJson).run()
+  await c.env.SHARE_DB.prepare("INSERT INTO tarefas (id, titulo, descricao, status, prioridade, criado_por, prazo, publico, origem, tipo, atribuido_para, progresso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'KANBAN', ?, ?, ?)").bind(id, body.titulo.trim(), body.descricao?.trim() || null, status, body.prioridade || 'MEDIA', user.id, body.prazo || null, publico, tipo, assignedJson, progresso).run()
   await notifyTask(c, id, assigned, `Nova tarefa atribuída: ${body.titulo.trim()}`)
-  return c.json({ id, titulo: body.titulo.trim(), status: 'ABERTO', publico, atribuido_para: assigned }, 201)
+  return c.json({ id, titulo: body.titulo.trim(), status, tipo, publico, atribuido_para: assigned }, 201)
 })
 
 app.patch('/api/sharebrasil/tarefas/:id', async c => {
@@ -3301,11 +3311,28 @@ app.patch('/api/sharebrasil/tarefas/:id', async c => {
   const assigned = body.atribuido_para === undefined ? JSON.parse(task.atribuido_para || '[]') : body.atribuido_para
   if ((body.atribuido_para !== undefined || body.publico !== undefined) && !isTaskManager(user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
   const status = body.status || task.status
-  const progress = body.progresso == null ? (status === 'CONCLUIDA' ? 100 : task.progresso) : Math.max(0, Math.min(100, Number(body.progresso)))
+  if (task.tipo_efetivo === 'lista' && !['ABERTO', 'CONCLUIDA'].includes(status)) return c.json({ error: 'status_de_tarefa_invalido' }, 400)
+  const progress = task.tipo_efetivo === 'lista' ? (status === 'CONCLUIDA' ? 100 : 0) : body.progresso == null ? (status === 'CONCLUIDA' ? 100 : task.progresso) : Math.max(0, Math.min(100, Number(body.progresso)))
   await c.env.SHARE_DB.prepare('UPDATE tarefas SET titulo = COALESCE(?, titulo), descricao = COALESCE(?, descricao), status = ?, prioridade = COALESCE(?, prioridade), prazo = ?, progresso = ?, publico = COALESCE(?, publico), atribuido_para = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?').bind(body.titulo?.trim() || null, body.descricao?.trim() || null, status, body.prioridade || null, body.prazo === undefined ? task.prazo : body.prazo, progress, body.publico === undefined ? null : (body.publico ? 1 : 0), jsonArray(assigned), task.id).run()
   if (status === 'CONCLUIDA' && task.status !== 'CONCLUIDA' && task.criado_por && task.criado_por !== user.id) await notifyTask(c, task.id, [task.criado_por], `A tarefa foi concluída: ${task.titulo}`, 'CONCLUIDA')
   if (body.atribuido_para) await notifyTask(c, task.id, assigned, `A tarefa foi atualizada: ${body.titulo || task.titulo}`)
   return c.json({ success: true, status, progresso: progress, atribuido_para: assigned })
+})
+
+app.delete('/api/sharebrasil/tarefas/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const task = await visibleTask(c, user, id)
+  if (!task) return c.notFound()
+  if (task.criado_por !== user.id && !isTaskManager(user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  const db = c.env.SHARE_DB
+  await db.batch([
+    db.prepare('DELETE FROM tarefas_notificacoes WHERE id_da_tarefa = ?').bind(id),
+    db.prepare('DELETE FROM tarefas_comentarios WHERE tarefa_id = ?').bind(id),
+    db.prepare('DELETE FROM tarefas WHERE id = ?').bind(id),
+  ])
+  return c.json({ success: true })
 })
 
 app.post('/api/sharebrasil/tarefas/:id/comentarios', async c => {
