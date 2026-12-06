@@ -95,7 +95,24 @@ test('reportes são consultados somente para a matrícula solicitada', async t =
 
 test('dashboard preserva as seções quando não existe tabela de carregamentos legada', async t => {
   const { sqlite, env } = ambiente(t)
-  sqlite.exec("ALTER TABLE aeronave ADD COLUMN status TEXT DEFAULT 'ativa'")
+  sqlite.exec(`ALTER TABLE aeronave ADD COLUMN status TEXT DEFAULT 'ativa';
+    ALTER TABLE aeronave ADD COLUMN fabricante TEXT;
+    ALTER TABLE aeronave ADD COLUMN modelo TEXT;
+    ALTER TABLE aeronave ADD COLUMN performance_aeronave_id TEXT;
+    ALTER TABLE aeronave ADD COLUMN url_imagem TEXT;
+    CREATE TABLE performance_aeronave (
+      id TEXT PRIMARY KEY, categoria TEXT, modelo TEXT, teto_servico_ft INTEGER,
+      nivel_cruzeiro_min_ft INTEGER, nivel_cruzeiro_max_ft INTEGER, aprovado_rvsm INTEGER,
+      velocidade_cruzeiro_kt INTEGER, taxa_subida_fpm INTEGER, taxa_descida_fpm INTEGER, atualizado_em TEXT
+    );
+    CREATE TABLE modelo_aeronave_visual (
+      id TEXT PRIMARY KEY, fabricante TEXT, modelo TEXT, imagem_lateral_url TEXT,
+      imagem_frontal_url TEXT, imagem_topo_url TEXT, glb_url TEXT, hotspots_json TEXT, criado_em TEXT
+    );
+    UPDATE aeronave SET fabricante = 'Piper Aircraft', modelo = 'PA-34-220T', url_imagem = 'https://example.test/aeronave.jpg';
+    INSERT INTO performance_aeronave VALUES ('p','piston','PA-34-220T',25000,8000,16000,0,150,900,500,'2026-12-01');
+    UPDATE aeronave SET performance_aeronave_id = 'p' WHERE id = 'a';
+    INSERT INTO modelo_aeronave_visual VALUES ('visual',' PIPER AIRCRAFT ',' pa-34-220t ','https://example.test/modelo.png',NULL,NULL,NULL,'[]','2026-12-01');`)
   for (const modulo of ['programa', 'diretrizes', 'componentes', 'oas', 'orcamentos', 'ras']) {
     if (modulo === 'oas') sqlite.exec('CREATE TABLE ' + modulos[modulo].tabela + '(id TEXT PRIMARY KEY, aeronave_id TEXT, numero TEXT, data_entrada TEXT)')
     else sqlite.exec('CREATE TABLE ' + modulos[modulo].tabela + '(id TEXT PRIMARY KEY, aeronave_id TEXT)')
@@ -108,5 +125,10 @@ test('dashboard preserva as seções quando não existe tabela de carregamentos 
   const { data } = await resposta.json()
   assert.deepEqual(data.falhas, [])
   assert.equal(data.aeronave.id, 'a')
+  assert.equal(data.aeronave.performance_velocidade_cruzeiro_kt, 150)
+  assert.equal(data.aeronave.modelo_imagem_lateral_url, 'https://example.test/modelo.png')
+  assert.equal(data.aeronave.url_imagem, 'https://example.test/aeronave.jpg')
+  assert.equal(data.aeronaves.find(registro => registro.id === 'b').modelo_visual_id, 'visual')
+  assert.equal(data.aeronaves.find(registro => registro.id === 'b').performance_velocidade_cruzeiro_kt, 150)
   assert.deepEqual(data.carregamentos, [])
 })

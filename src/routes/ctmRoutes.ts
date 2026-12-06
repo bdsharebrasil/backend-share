@@ -86,7 +86,35 @@ ctmRoutes.get('/api/ctm/aeronave', async c => {
 ctmRoutes.get('/api/ctm/dashboard', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
   const aeronaveId = String(c.req.query('aeronave_id') || '').trim()
-  const aeronave = await ctmRead(c, 'aeronave', " WHERE lower(COALESCE(status,'ativa')) NOT IN ('inativa','cancelada') ORDER BY matricula_registro")
+  const aeronave = await c.env.SHARE_DB.prepare(`SELECT a.*,
+    p.id AS performance_id,
+    p.categoria AS performance_categoria,
+    p.modelo AS performance_modelo,
+    p.teto_servico_ft AS performance_teto_servico_ft,
+    p.nivel_cruzeiro_min_ft AS performance_nivel_cruzeiro_min_ft,
+    p.nivel_cruzeiro_max_ft AS performance_nivel_cruzeiro_max_ft,
+    p.aprovado_rvsm AS performance_aprovado_rvsm,
+    p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt,
+    p.taxa_subida_fpm AS performance_taxa_subida_fpm,
+    p.taxa_descida_fpm AS performance_taxa_descida_fpm,
+    v.id AS modelo_visual_id,
+    v.imagem_lateral_url AS modelo_imagem_lateral_url,
+    v.imagem_frontal_url AS modelo_imagem_frontal_url,
+    v.imagem_topo_url AS modelo_imagem_topo_url,
+    v.glb_url AS modelo_visual_glb_url,
+    v.hotspots_json AS modelo_visual_hotspots_json
+    FROM aeronave a
+    LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id,
+      (SELECT p2.id FROM performance_aeronave p2
+       WHERE lower(trim(p2.modelo)) = lower(trim(a.modelo))
+       ORDER BY p2.atualizado_em DESC LIMIT 1))
+    LEFT JOIN modelo_aeronave_visual v ON v.id = (
+      SELECT v2.id FROM modelo_aeronave_visual v2
+      WHERE upper(trim(v2.fabricante)) = upper(trim(a.fabricante))
+        AND upper(trim(v2.modelo)) = upper(trim(a.modelo))
+      ORDER BY COALESCE(v2.criado_em, '') DESC, v2.id LIMIT 1)
+    WHERE lower(COALESCE(a.status,'ativa')) NOT IN ('inativa','cancelada')
+    ORDER BY a.matricula_registro`).all<any>()
   if (aeronaveId && !aeronave.results.some(r=>String(r.id)===aeronaveId)) return c.json({error:'Matrícula não encontrada.'},404)
   const selecionada = (aeronave.results || []).find((item: any) => String(item.id) === aeronaveId) || (aeronave.results || [])[0] || null
   const id = selecionada?.id
