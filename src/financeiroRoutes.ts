@@ -1,3 +1,4 @@
+import { consultarConciliacaoDireta, confirmarConciliacaoDireta } from './financeiro/conciliarBaixaDireta'
 import { carregarVinculosReembolso } from './financeiro/reembolsosConsulta'
 import { usuarioPodeAcessarCaixaShare } from './financeiro/access'
 import { Hono } from 'hono'
@@ -650,10 +651,34 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
     for (const t of ['contas_apagar','contas_areceber']) atualizar(t,espelho,`${holding?'movimentos_id':'lancamentos_id'} = ? AND status <> 'CANCELADO'`,[paiId])
   }
   if (!holding && body.descricao != null) statements.push(...await atualizacoesDescricaoVinculada(db,origem,id,String(body.descricao).trim(),paiId))
-  if (!statements.length) throw new Error('nenhum_campo_para_atualizar')
+  if (!statements.length) {
+    const camposDeConferencia = new Set(['valor_centavos','valorCentavos','valor_total','valor','valor_pago_centavos','pago_por','status','rateios'])
+    if (Object.keys(body).some(k=>!camposDeConferencia.has(k))) throw new Error('campo_edicao_nao_suportado')
+    return {ok:true,sem_alteracoes:true,lancamento_id:paiId || id,rateios:rows}
+  }
   await db.batch(statements)
   return {ok:true,lancamento_id:paiId || id,rateios:await listar(db,`SELECT * FROM ${tabela} WHERE ${paiId?coluna:'id'} = ? ORDER BY id`,paiId||id)}
 }
+
+// Explicit correction of a confirmed duplicate, never an implicit side effect of editing.
+financeiroRoutes.get('/lancamentos/:id/conciliar-baixa-direta', async c => {
+  const user = c.get('userId')
+  if (!user || !await usuarioPodeEditarLancamentoPago(c.env.SHARE_DB,user)) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
+  try { return c.json(await consultarConciliacaoDireta(c.env.SHARE_DB,c.req.param('id'))) }
+  catch (e) {
+    if (e instanceof Error && e.message === 'conciliacao_direta_nao_aplicavel') return c.json({error:e.message},409)
+    return errorResponse(c,e)
+  }
+})
+financeiroRoutes.post('/lancamentos/:id/conciliar-baixa-direta', async c => {
+  const user = c.get('userId')
+  if (!user || !await usuarioPodeEditarLancamentoPago(c.env.SHARE_DB,user)) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
+  try { return c.json(await confirmarConciliacaoDireta(c.env.SHARE_DB,c.req.param('id'),await c.req.json<Record<string,unknown>>(),user)) }
+  catch (e) {
+    if (e instanceof Error && ['conciliacao_direta_nao_aplicavel','conciliacao_dados_alterados','confirme_comprovante_e_informe_motivo'].includes(e.message)) return c.json({error:e.message},409)
+    return errorResponse(c,e)
+  }
+})
 
 financeiroRoutes.patch('/lancamentos/:id', async (c) => {
   try {
