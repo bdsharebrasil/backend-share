@@ -80,7 +80,7 @@ test("aprovação já gravada pode repetir a sincronização financeira sem dupl
   assert.match(rotaPublica, /retryApprovedSync = body\.aprovado === true && currentApprovalStatus === 'aprovado' && reportStatus === 'aprovado'/);
   assert.match(rotaPublica, /if \(!retryApprovedSync\) \{\s*const updateStatement = c\.env\.SHARE_DB\.prepare\(`UPDATE relatorio_despesa_viagem/);
   assert.match(rotaPublica, /if \(!retryApprovedSync\) \{\s*try \{\s*await notifyReportDecision/);
-  assert.match(rotaPublica, /await sincronizarRelatorioViagemFinanceiro\(c\.env\.SHARE_DB, \{ \.\.\.updated, data_vencimento_reembolso: dataVencimentoReembolso \}/);
+  assert.match(rotaPublica, /await sincronizarReembolsoAprovado\(c, updatedForNotification, decidedBy \|\| null, 'aprovacao_publica'\)/);
 });
 
 test("ajuste concluído pode ser aprovado novamente pela rota autenticada e pelo link público", () => {
@@ -112,7 +112,7 @@ test("aprovação persiste vencimento e normaliza cliente/data de emissão antes
   assert.match(financeiro, /cliente_id = \?, data_emissao = \?, data_vencimento = \?/);
   assert.match(financeiro, /SELECT id FROM cliente WHERE id = \?1 LIMIT 1/);
   assert.match(financeiro, /cliente_id: kind === 'CLIENTE' \? clienteLancamentoId : null/);
-  assert.match(worker, /persistirMetadadosFinanceirosRelatorio\(c\.env\.SHARE_DB, id, userId, null, false, dataVencimentoReembolso\)/);
+  assert.match(worker, /persistirMetadadosFinanceirosRelatorio\(db, relatorio\.id, usuarioId, null, false, dataVencimentoReembolso\)/);
   assert.match(financeiro, /addTripulantePayableStatements\(/);
 });
 

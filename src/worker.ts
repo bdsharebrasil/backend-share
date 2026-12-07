@@ -1,3 +1,4 @@
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, executarSincronizacaoReembolso } from './lib/sincronizacaoReembolsoViagem'
 import {
   CadastroAeronaveInvalido, camposDaPerformance, conferirVencimentos, consultarVencimentos, dadosIcaoAeronave, dadosPerformanceAeronave,
   inserirPerformanceAeronave, prepararVencimentos, validarFaixaCruzeiro, vencimentosDaAeronave,
@@ -1967,6 +1968,7 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
       dias_duracao: number
       horario_previsto_agendamento: string | null
       numero_passageiros: number
+      passageiros_json: string | null
     }>()
   if (!reservation) return c.json({ error: 'solicitacao_nao_encontrada' }, 404)
   if (reservation.status !== 'pendente') return c.json({ error: 'solicitacao_nao_pendente' }, 409)
@@ -4043,6 +4045,7 @@ async function gerarNumeroRelatorioViagem(
 async function buscarRelatorioViagemComNomes(c: Context<{ Bindings: Bindings }>, id: string): Promise<(Record<string, any> & { despesas: any[] }) | null> {
   const db = c.env.SHARE_DB
   const row = await db.prepare(`SELECT r.*,
+      ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL},
       CASE WHEN r.socio_id IS NOT NULL
         THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente)
         ELSE COALESCE(NULLIF(c.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), NULLIF(h_socio.nome, ''), NULLIF(h_relacao.nome, ''), NULLIF(cc.razao_social, ''), ca.codigo_cliente)
@@ -4079,6 +4082,21 @@ async function buscarRelatorioViagemComNomes(c: Context<{ Bindings: Bindings }>,
   if (!row) return null
   const anexos = await db.prepare('SELECT id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo, criado_em FROM relatorio_despesa_viagem_anexos WHERE relatorio_despesa_viagem_id = ?1 ORDER BY indice_despesa, criado_em').bind(id).all()
   return { ...row, status: statusRelatorioViagem(row.status), despesas: despesasRelatorioViagem(row.despesas), anexos: anexos.results || [] }
+}
+
+async function sincronizarReembolsoAprovado(
+  c: Context<{ Bindings: Bindings }>,
+  relatorio: NonNullable<Awaited<ReturnType<typeof buscarRelatorioViagemComNomes>>>,
+  usuarioId: string | null,
+  origem: Parameters<typeof executarSincronizacaoReembolso>[3],
+) {
+  const db = c.env.SHARE_DB
+  await executarSincronizacaoReembolso(db, relatorio.id, usuarioId, origem, async () => {
+    const dataVencimentoReembolso = calcularVencimentoReembolsoTripulante(relatorio)
+    await persistirMetadadosFinanceirosRelatorio(db, relatorio.id, usuarioId, null, false, dataVencimentoReembolso)
+    await sincronizarRelatorioViagemFinanceiro(db, { ...relatorio, data_vencimento_reembolso: dataVencimentoReembolso }, usuarioId)
+    await persistirMetadadosFinanceirosRelatorio(db, relatorio.id, usuarioId, null, false, dataVencimentoReembolso)
+  }, (erro) => log.error('[relatorio-viagem:sincronizacao-reembolso]', relatorio.id, erro instanceof Error ? erro.message : erro))
 }
 
 async function buscarPosicaoTripulanteRelatorio(db: D1Database, relatorioId: string, userId: string): Promise<PosicaoTripulante | null> {
@@ -4996,7 +5014,7 @@ app.get('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
   try {
     await garantirTabelaRelatorioDespesaViagem(c)
     const token = c.req.param('token')
-    const row = await c.env.SHARE_DB.prepare(`SELECT r.*, a.matricula_registro AS aeronave_matricula,
+    const row = await c.env.SHARE_DB.prepare(`SELECT r.*, ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL}, a.matricula_registro AS aeronave_matricula,
       CASE WHEN r.token_aprovacao_tripulante_1 = ?1 THEN 1 ELSE 2 END AS tripulante_pos
       FROM relatorio_despesa_viagem r LEFT JOIN aeronave a ON a.id = r.aeronave_id
       WHERE r.token_aprovacao_tripulante_1 = ?1 OR r.token_aprovacao_tripulante_2 = ?1 LIMIT 1`).bind(token).first<any>()
@@ -5128,21 +5146,26 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/aprovacao', async c => {
     }
     const updated = await buscarRelatorioViagemComNomes(c, id)
     if (!updated) return c.notFound()
-    if (body.aprovado && updated.status === 'aprovado' && updated.reembolso_caixa_share !== 0) {
-      try {
-        const dataVencimentoReembolso = calcularVencimentoReembolsoTripulante(updated)
-        await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, id, userId, null, false, dataVencimentoReembolso)
-        await sincronizarRelatorioViagemFinanceiro(c.env.SHARE_DB, { ...updated, data_vencimento_reembolso: dataVencimentoReembolso }, userId)
-        await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, id, userId, null, false, dataVencimentoReembolso)
-      } catch (error: any) {
-        log.error('[relatorio-despesa-viagem:aprovacao-direta-financeiro]', error?.message || error)
-        return c.json({ error: 'aprovacao_registrada_falha_conta_a_pagar', message: 'A aprovação foi registrada, mas a conta a pagar não pôde ser gerada. Reenvie a aprovação para tentar novamente.' }, 500)
-      }
+    if (body.aprovado && updated.status === 'aprovado') {
+      await sincronizarReembolsoAprovado(c, updated, userId, 'aprovacao_interna')
     }
     if (!body.aprovado && !retryApprovedSync) await notifyReportRejection(c, updated, String(body.observacoes || '').trim(), userId)
     return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
   } catch (error: any) { log.error('[relatorio-despesa-viagem:aprovacao-direta]', error?.message || error); return c.json({ error: error?.message || 'falha_ao_decidir_aprovacao' }, 400) }
 })
+app.post('/api/financeiro/relatorios-despesa-viagem/:id/sincronizar-reembolso', async c => {
+  const user = await authenticatedColaborador(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const relatorio = await buscarRelatorioViagemComNomes(c, id)
+  if (!relatorio) return c.notFound()
+  if (relatorio.status !== 'aprovado' || relatorio.reembolso_caixa_share === 0) {
+    return c.json({ error: 'relatorio_sem_reembolso_aprovado' }, 409)
+  }
+  await sincronizarReembolsoAprovado(c, relatorio, user.id, 'financeiro')
+  return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) })
+})
+
 app.get('/api/financeiro/relatorios-despesa-viagem/:id/programacao-reembolso', async c => {
   const user = await authenticatedColaborador(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
@@ -5161,16 +5184,13 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id/programacao-reembolso', a
   }
   const relatorioAprovado = await buscarRelatorioViagemComNomes(c, row.id)
   if (!relatorioAprovado) return c.notFound()
-  try {
-    if (relatorioAprovado.reembolso_caixa_share !== 0) {
-      const dataVencimentoReembolso = calcularVencimentoReembolsoTripulante(relatorioAprovado)
-      await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, row.id, user.id, null, false, dataVencimentoReembolso)
-      await sincronizarRelatorioViagemFinanceiro(c.env.SHARE_DB, { ...relatorioAprovado, data_vencimento_reembolso: dataVencimentoReembolso }, user.id)
-      await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, row.id, user.id, null, false, dataVencimentoReembolso)
+  if (relatorioAprovado.reembolso_caixa_share !== 0) {
+    await sincronizarReembolsoAprovado(c, relatorioAprovado, user.id, 'financeiro')
+    const atualizado = await buscarRelatorioViagemComNomes(c, row.id)
+    if (atualizado?.reembolso_sync_status !== 'concluido') {
+      return c.json({ error: 'reembolso_sincronizacao_pendente', message: 'O relatório está aprovado. A sincronização financeira ainda está pendente.' }, 409)
     }
-  } catch (error: any) {
-    log.error('[relatorio-despesa-viagem:programacao-financeira]', error?.message || error)
-    return c.json({ error: 'aprovacao_registrada_falha_conta_a_pagar', message: 'O relatório está aprovado, mas a conta a pagar não pôde ser gerada. Tente novamente.' }, 500)
+    row.data_vencimento_reembolso = atualizado.data_vencimento_reembolso
   }
   return c.json({ descricao: `Relatório Despesa de Viagem - ${row.numero_relatorio}`, valor: Math.max(0, Number(row.total_valor || 0) - Number(row.total_cliente || 0)), fornecedor: row.reembolso_caixa_share === 0 ? null : 'Share Brasil', grupo_categoria_id: 'b4016b98-7b4c-4f18-9f8d-d7b03cd4d300', subcategoria: 'RELATORIO DE VIAGEM', aeronave_id: row.aeronave_id, aeronave_matricula: row.aeronave_matricula, cliente_id: row.cliente_id, socio_id: row.socio_id, data_vencimento_reembolso: row.data_vencimento_reembolso || null, periodicidade: 'EVENTUAL', tipo_rateio: 'VARIAVEL POR VOO', pdf_url: row.pdf_url, pdf_path: row.pdf_path })
 })
@@ -5200,6 +5220,15 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
       }
       return c.json({ success: true, status: 'enviado_cliente', relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: 'Despesa enviada diretamente ao cliente.' })
     }
+    if (statusRelatorioViagem(report.status) === 'aprovado') {
+      const aprovado = await buscarRelatorioViagemComNomes(c, id)
+      if (!aprovado) return c.notFound()
+      await sincronizarReembolsoAprovado(c, aprovado, user.id, 'financeiro')
+      const atualizado = await buscarRelatorioViagemComNomes(c, id)
+      if (atualizado?.reembolso_sync_status !== 'concluido') {
+        return c.json({ error: 'reembolso_sincronizacao_pendente', message: 'Aguarde a sincronização do reembolso antes de enviar ao cliente.' }, 409)
+      }
+    }
     const destino = await selectCotistas(db, report)
     const cotista = destino.rows.find((row) => row.socio_id && row.socio_id === report.socio_id) || destino.rows[0]
     if (!cotista?.id) return c.json({ error: 'cotista_aeronave_nao_encontrado_para_o_relatorio' }, 409)
@@ -5227,7 +5256,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
     const shareLancamentoId = crypto.randomUUID(); const clienteLancamentoId = crypto.randomUUID(); const contaId = crypto.randomUUID()
     const idempotencyBase = `RELATORIO_DESPESA_VIAGEM:${id}:REEMBOLSO_CLIENTE`
     if (destino.kind === 'HOLDING') {
-      await sincronizarRelatorioViagemFinanceiro(db, report, user.id)
+      if (report.status === 'enviado_cliente') await sincronizarRelatorioViagemFinanceiro(db, report, user.id)
       const movimento = await db.prepare(`SELECT fv.destino_id AS id
         FROM financeiro_vinculos fv INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
         WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
@@ -5397,18 +5426,8 @@ app.post('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
         }
       }
     }
-    if (body.aprovado && updatedForNotification?.status === 'aprovado' && row.reembolso_caixa_share !== 0) {
-      const updated = await buscarRelatorioViagemComNomes(c, row.id)
-      if (!updated) return c.notFound()
-      try {
-        const dataVencimentoReembolso = calcularVencimentoReembolsoTripulante(updated)
-        await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, row.id, extractSupabaseUserId(c), null, false, dataVencimentoReembolso)
-        await sincronizarRelatorioViagemFinanceiro(c.env.SHARE_DB, { ...updated, data_vencimento_reembolso: dataVencimentoReembolso }, extractSupabaseUserId(c))
-        await persistirMetadadosFinanceirosRelatorio(c.env.SHARE_DB, row.id, extractSupabaseUserId(c), null, false, dataVencimentoReembolso)
-      } catch (error: any) {
-        log.error('[relatorio-despesa-viagem:aprovacao-publica-financeiro]', error?.message || error)
-        return c.json({ error: 'aprovacao_registrada_falha_conta_a_pagar', message: 'A aprovação foi registrada, mas a conta a pagar não pôde ser gerada. Reenvie a aprovação para tentar novamente.' }, 500)
-      }
+    if (body.aprovado && updatedForNotification?.status === 'aprovado') {
+      await sincronizarReembolsoAprovado(c, updatedForNotification, decidedBy || null, 'aprovacao_publica')
     }
     return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, row.id), token), aprovado: body.aprovado })
   } catch (error: any) { log.error('[relatorio-despesa-viagem:aprovacao-publica]', error?.message || error); return c.json({ error: error?.message || 'falha_ao_decidir_aprovacao' }, 400) }
