@@ -11,6 +11,7 @@ type EstadoRelatorio = {
 type RelatorioAtual = EstadoRelatorio & {
   id: string
   numero_relatorio: string | null
+  reembolso_caixa_share: number | null
   pdf_path: string | null
 }
 const normalizar = (valor: unknown) =>
@@ -21,6 +22,9 @@ const normalizar = (valor: unknown) =>
 export function podeRetornarRelatorioRascunho(
   relatorio: EstadoRelatorio,
 ): boolean {
+  if (!['finalizado', 'aguardando_aprovacao', 'ajuste_concluido'].includes(normalizar(relatorio.status))
+    || ['aprovado', 'reprovado'].includes(normalizar(relatorio.status_aprovacao_tripulante_2))
+    || relatorio.aprovado_tripulante_em || relatorio.aprovado_tripulante_1_em || relatorio.aprovado_tripulante_2_em) return false
   if (normalizar(relatorio.status_aprovacao_tripulante) === 'pendente')
     return true
   // Compatibilidade com finalizados antigos que ainda não iniciaram aprovação.
@@ -56,7 +60,7 @@ export function valoresConcorrenciaRelatorio(relatorio: EstadoRelatorio) {
 export async function retornarRelatorioRascunho(db: D1Database, id: string) {
   const atual = await db
     .prepare(
-      `SELECT id, status, numero_relatorio, pdf_path,
+      `SELECT id, status, numero_relatorio, pdf_path, reembolso_caixa_share,
     status_aprovacao_tripulante, status_aprovacao_tripulante_2,
     token_aprovacao_tripulante_1, token_aprovacao_tripulante_2,
     aprovado_tripulante_em, aprovado_tripulante_1_em, aprovado_tripulante_2_em
@@ -72,16 +76,21 @@ export async function retornarRelatorioRascunho(db: D1Database, id: string) {
       status: 409 as const,
       error: 'relatorio_aprovacao_tripulante_nao_pendente',
     }
+  const vinculo = `EXISTS (SELECT 1 FROM lancamentos WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?1)
+    OR EXISTS (SELECT 1 FROM financeiro_vinculos WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM'
+      AND origem_id = ?1 AND destino_tipo IN ('LANCAMENTO', 'MOVIMENTO_HOLDING', 'CONTA_PAGAR', 'CONTA_RECEBER', 'RATEIO_DESPESAS', 'RATEIO_HOLD'))`
+  if (await db.prepare(`SELECT 1 WHERE ${vinculo}`).bind(id).first())
+    return { status: 409 as const, error: 'relatorio_com_lancamento_vinculado' }
   const resultado = await db
     .prepare(
-      `UPDATE relatorio_despesa_viagem SET status = 'rascunho',
+      `UPDATE relatorio_despesa_viagem SET status = 'rascunho', reembolso_caixa_share = NULL,
     token_aprovacao_tripulante_1 = NULL, token_aprovacao_tripulante_2 = NULL,
     aprovado_tripulante_1_em = NULL, aprovado_tripulante_2_em = NULL, aprovado_tripulante_em = NULL,
     enviado_para_tripulante_em = NULL, enviado_para_tripulante_2_em = NULL, enviado_para_cliente_em = NULL,
     status_aprovacao_tripulante = 'pendente', status_aprovacao_tripulante_2 = NULL,
     motivo_reprovacao_tripulante_1 = NULL, motivo_reprovacao_tripulante_2 = NULL,
     pdf_url = NULL, pdf_path = NULL, atualizado_em = CURRENT_TIMESTAMP
-    WHERE id = ? AND ${CONCORRENCIA_RELATORIO_SQL} AND pdf_path IS ?`,
+    WHERE id = ?1 AND ${CONCORRENCIA_RELATORIO_SQL} AND pdf_path IS ? AND NOT (${vinculo})`,
     )
     .bind(id, ...valoresConcorrenciaRelatorio(atual), atual.pdf_path)
     .run()

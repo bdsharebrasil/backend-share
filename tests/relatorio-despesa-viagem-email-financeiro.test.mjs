@@ -9,9 +9,13 @@ const routeEnd = worker.indexOf("app.post('/api/public/relatorios-despesa-viagem
 const reportEmailRoute = worker.slice(routeStart, routeEnd);
 const reportEmailAssociation = emailRoutes.slice(emailRoutes.indexOf("} else if (prefix === 'relatorio_pdf')"), emailRoutes.indexOf("} else if (prefix === 'envio_despesa')"));
 
-test("programação idempotente do relatório repara os metadados de email nos lançamentos do cliente", () => {
+test("programação registra o financeiro antes do disparo e só o e-mail conclui o envio", () => {
   assert.match(reportEmailRoute, /\['aprovado', 'enviado_cliente'\]/);
-  assert.match(reportEmailRoute, /SET email_enviado_id = \?, email_enviado_em = COALESCE\(email_enviado_em, CURRENT_TIMESTAMP\)[\s\S]*?idempotency_key IN/);
+  assert.match(reportEmailRoute, /reservarProgramacaoEmailRelatorio/);
+  assert.doesNotMatch(reportEmailRoute, /SET status = 'enviado_cliente'/);
+  assert.match(emailRoutes, /lancamento_relatorio_viagem_nao_confirmado/);
+  assert.match(emailRoutes, /INSERT INTO relatorio_viagem_email/);
+  assert.match(emailRoutes, /SET status = 'enviado_cliente'/);
   assert.doesNotMatch(reportEmailRoute, /UPDATE movimentos_holding/);
 });
 

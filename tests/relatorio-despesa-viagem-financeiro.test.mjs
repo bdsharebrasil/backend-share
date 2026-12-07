@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { registrarDespesaDiretaRelatorioViagem, sincronizarRelatorioViagemFinanceiro } from "../src/relatorioFinanceiro.ts";
+import { calcularRateioDiretoRelatorio, resumoFinanceiroRelatorio, registrarDespesaDiretaRelatorioViagem, sincronizarRelatorioViagemFinanceiro } from "../src/relatorioFinanceiro.ts";
 
 const columns = [
   "id", "aeronave_id", "holding_id", "socio_id", "colaborador_id", "data_emissao", "data_vencimento", "data_pagamento",
@@ -79,6 +79,7 @@ function insertedRows(db, table) {
 function report(overrides = {}) {
   return {
     id: "relatorio-1",
+    reembolso_caixa_share: 1,
     status: "aprovado",
     numero_relatorio: "REL-001/26",
     data_inicio: "2026-10-10",
@@ -275,4 +276,34 @@ test("cliente direto mantém despesa no envio", async () => {
   assert.equal(despesa.tipo_caixa, "CLIENTE");
   assert.equal(insertedRows(db, "contas_apagar").length, 0);
   assert.equal(insertedRows(db, "contas_areceber").length, 0);
+});
+
+test("relatório sem pagador definido não lança no Caixa Share", async () => {
+  assert.deepEqual(await sincronizarRelatorioViagemFinanceiro(fakeDb(), report({ reembolso_caixa_share: null }), "usuario-1"), {
+    idempotent: true, destinos: [],
+  });
+});
+
+test("pagamento direto discrimina saldos e despesa adiantada pela Share", () => {
+  const resumo = resumoFinanceiroRelatorio(report({ reembolso_caixa_share: 0 }));
+  assert.equal(resumo.custoCentavos, 8500);
+  assert.equal(resumo.pagoPeloCotistaCentavos, 1000);
+  assert.deepEqual(resumo.favorecidos, [
+    { favorecido: "Tripulante 1", centavos: 2500 },
+    { favorecido: "Share Brasil", centavos: 5000 },
+  ]);
+});
+
+test("rateio por voo e por hora usam as bases confirmadas, com centavos exatos", () => {
+  const cotistas = ["a", "b"].map(id => ({ id, nome: id, socio_id: null, holding_id: null, percentual_sociedade: 50 }));
+  const valores = (tipo, bases, exclusivo = false) => calcularRateioDiretoRelatorio(100001, cotistas[0], cotistas, tipo, exclusivo, bases)
+    .map(linha => linha.valor_rateado_centavos);
+  assert.deepEqual(valores("FIXO", {}), [50001, 50000]);
+  assert.deepEqual(valores("VARIAVEL_POR_VOO", { a: 6, b: 4 }), [60001, 40000]);
+  assert.deepEqual(valores("VARIAVEL_POR_HORA", { a: 1.5, b: 2.5 }), [37500, 62501]);
+  assert.deepEqual(valores("EXTRA", { a: 80, b: 20 }), [80001, 20000]);
+  assert.deepEqual(valores("VARIAVEL_POR_VOO", {}, true), [100001]);
+  assert.throws(() => valores("VARIAVEL_POR_VOO", {}), /base_rateio_incompleta/);
+  assert.throws(() => valores("EXTRA", { a: 60 }), /base_rateio_incompleta/);
+  assert.throws(() => valores("VARIAVEL_POR_HORA", { terceiro: 4 }), /cotista_inelegivel/);
 });

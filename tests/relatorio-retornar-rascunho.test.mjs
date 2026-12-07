@@ -69,7 +69,7 @@ function ambiente(campos = {}) {
  CREATE TABLE relatorio_despesa_viagem_historico_ajustes(id TEXT PRIMARY KEY,relatorio_despesa_viagem_id TEXT,tripulante_pos INTEGER,motivo TEXT,anexos TEXT,criado_em TEXT);
  CREATE TABLE auditoria_financeira(id TEXT PRIMARY KEY,entidade TEXT,entidade_id TEXT,operacao TEXT,usuario_id TEXT,motivo TEXT);
  CREATE TABLE lancamentos(id TEXT PRIMARY KEY,origem_tipo TEXT,origem_id TEXT,url_doc TEXT,atualizado_em TEXT,valor_centavos INTEGER,status TEXT);
- INSERT INTO lancamentos VALUES('l1','RELATORIO_DESPESA_VIAGEM','r1','pdf-antigo',NULL,90000,'EM_ABERTO');`);
+ CREATE TABLE financeiro_vinculos (origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT);`);
   const row = {
     id: 'r1',
     numero_relatorio: 'REL-ARM-007/26 PR-LRM',
@@ -147,7 +147,7 @@ function ambiente(campos = {}) {
     },
   };
   sql.exec('ALTER TABLE relatorio_despesa_viagem ADD COLUMN reembolso_caixa_share INTEGER DEFAULT 1');
-  sql.exec('CREATE TABLE holdings(id TEXT); ALTER TABLE relatorio_despesa_viagem ADD COLUMN socio_id TEXT; ALTER TABLE relatorio_despesa_viagem ADD COLUMN cliente_id TEXT');
+  sql.exec('CREATE TABLE holdings(id TEXT); ALTER TABLE relatorio_despesa_viagem ADD COLUMN socio_id TEXT; ALTER TABLE relatorio_despesa_viagem ADD COLUMN cliente_id TEXT; ALTER TABLE relatorio_despesa_viagem ADD COLUMN holding_id TEXT');
   sql.exec(migrationReembolso);
   const deps = {
     semSegredos,
@@ -270,30 +270,18 @@ test('aguardando aprovação com links volta a rascunho e invalida links e PDF',
     a.sql.prepare('SELECT count(*) n FROM auditoria_financeira').get().n,
     1,
   );
-  const l = a.sql.prepare('SELECT * FROM lancamentos').get();
-  assert.equal(l.url_doc, null);
-  assert.equal(l.valor_centavos, 90000);
-  assert.equal(l.status, 'EM_ABERTO');
+  assert.equal(a.atual().reembolso_caixa_share, null);
 });
-test('pendente independe do status do relatório e da aprovação do segundo tripulante', async () => {
-  for (const status of [
-    'finalizado',
-    'aguardando_aprovacao',
-    'ajuste_necessario',
-    'ajuste_concluido',
-    'aprovado',
-    'enviado_cliente',
-    'OUTRO_STATUS',
-  ]) {
-    const a = ambiente({
-      status,
-      status_aprovacao_tripulante: ' PENDENTE ',
-      status_aprovacao_tripulante_2: 'aprovado',
-      aprovado_tripulante_2_em: '2026-11-13',
-    });
-    assert.equal((await voltar(a)).status, 200, status);
-    assert.equal(a.atual().status, 'rascunho');
-    assert.equal(a.atual().aprovado_tripulante_2_em, null);
+test('retorno preserva o relatório se houver lançamento ou aprovação de um dos tripulantes', async () => {
+  const comLancamento = ambiente();
+  comLancamento.sql.exec("INSERT INTO lancamentos VALUES('l1','RELATORIO_DESPESA_VIAGEM','r1','pdf-antigo',NULL,90000,'EM_ABERTO')");
+  assert.equal((await voltar(comLancamento)).status, 409);
+  assert.equal(comLancamento.atual().reembolso_caixa_share, 1);
+  assert.equal(comLancamento.sql.prepare('SELECT url_doc FROM lancamentos').get().url_doc, 'pdf-antigo');
+  for (const status of ['finalizado', 'aguardando_aprovacao', 'aprovado', 'enviado_cliente']) {
+    const a = ambiente({ status, status_aprovacao_tripulante_2: 'aprovado', aprovado_tripulante_2_em: '2026-11-13' });
+    assert.equal((await voltar(a)).status, 409, status);
+    assert.equal(a.atual().status, status);
   }
 });
 test('aprovação principal concluída bloqueia o retorno sem apagar PDF ou links', async () => {
@@ -423,4 +411,12 @@ test('rota mantém exigência de sessão e retorna 404 para relatório ausente',
     ).status,
     404,
   );
+});
+
+test('aprovação pelo link e pelo app exigem pagador fora da holding', async () => {
+  const a = ambiente();
+  a.sql.exec("UPDATE relatorio_despesa_viagem SET reembolso_caixa_share = NULL");
+  assert.equal((await a.request('/api/public/relatorios-despesa-viagem/aprovacao/token1', { aprovado: true }, false)).status, 409);
+  assert.equal((await a.request('/api/financeiro/relatorios-despesa-viagem/r1/aprovacao', { aprovado: true })).status, 409);
+  assert.equal(a.atual().status, 'aguardando_aprovacao');
 });
