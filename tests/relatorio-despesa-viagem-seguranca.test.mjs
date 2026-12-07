@@ -9,7 +9,7 @@ import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL } from '../src/financeiro/financeiroAuth.ts'
 import { authenticatedColaborador, getAuthenticatedUserId } from '../src/lib/auth.ts'
 import { validateWorkerSchema } from '../src/lib/schema.ts'
-import { shareBrasilBucket, shareBrasilFileName } from '../src/lib/storage.ts'
+import { shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../src/lib/storage.ts'
 import { CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio } from '../src/financeiro/relatorioRascunho.ts'
 
 // Executa os handlers do Worker e o middleware financeiro reais. SQLite substitui
@@ -66,7 +66,7 @@ function ambiente(t) {
   sql.exec(readFileSync(new URL('../migrations/20261206_relatorio_viagem_sincronizacao_reembolso.sql', import.meta.url), 'utf8'))
   const report = {
     id: 'r1', numero_relatorio: 'REL-001/26', status: 'aguardando_aprovacao',
-    despesas: JSON.stringify([{ valor: 100, pago_por: 'tripulante_1' }, { valor: 50, pago_por: 'tripulante_2' }]),
+    despesas: JSON.stringify([{ id: 'despesa-1', valor: 100, pago_por: 'tripulante_1' }, { id: 'despesa-2', valor: 50, pago_por: 'tripulante_2' }]),
     token_aprovacao_tripulante_1: 'segredo-piloto-1', token_aprovacao_tripulante_2: 'segredo-piloto-2',
     pdf_path: 'r2-interno/relatorio.pdf', pdf_url: 'https://storage.test/r2-interno/relatorio.pdf',
     anexos_rejeicao: JSON.stringify([{ id: 'rejeicao1', caminho_arquivo: 'r2-interno/rejeicao.png', nome_arquivo: 'rejeicao.png' }]),
@@ -81,6 +81,8 @@ function ambiente(t) {
   sql.prepare('INSERT INTO relatorio_despesa_viagem_anexos VALUES (?,?,?,?,?,?,?,?,?)')
     .run('anexo1', 'r1', 0, 'nota.pdf', 'r2-interno/nota.pdf', 'https://storage.test/r2-interno/nota.pdf', 'application/pdf', 10, '2026-11-30')
   let consultasR2 = 0
+  let falhaDeleteR2 = false
+  let depoisPutR2 = null
   const preparar = (query, args = []) => ({
     bind: (...v) => preparar(query, v),
     first: async () => sql.prepare(query).get(...args) || null,
@@ -88,18 +90,27 @@ function ambiente(t) {
     run: async () => ({ meta: { changes: Number(sql.prepare(query).run(...args).changes) } }),
   })
   const env = {
-    SHARE_DB: { prepare: preparar }, SUPABASE_URL: 'https://supabase.test', SUPABASE_ANON_KEY: 'teste',
-    SHARE_FILES: { get: async () => { consultasR2++; return { body: 'arquivo' } } },
+    SHARE_DB: { prepare: preparar, batch: async (statements) => Promise.all(statements.map((statement) => statement.run())) }, SUPABASE_URL: 'https://supabase.test', SUPABASE_ANON_KEY: 'teste',
+    SHARE_FILES: {
+      get: async () => { consultasR2++; return { body: 'arquivo' } },
+      put: async () => { if (depoisPutR2) await depoisPutR2() },
+      delete: async () => { if (falhaDeleteR2) throw new Error('R2 indisponível') },
+    },
   }
   const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
     usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName,
     CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio, notifyReportDecision: async () => {},
     log: { error: console.error, warn: console.warn } }
-  for (const nome of ['despesasRelatorioViagem', 'statusRelatorioViagem', 'garantirTabelaRelatorioDespesaViagem',
+  for (const nome of ['despesasRelatorioViagem', 'statusRelatorioViagem', 'buscarPosicaoTripulanteRelatorio', 'garantirTabelaRelatorioDespesaViagem',
     'buscarRelatorioViagemComNomes', 'pagadorDespesaRelatorio', 'despesaTripulanteRelatorio',
     'requerAprovacaoTripulanteRelatorio', 'parseRejectionAttachments', 'rejectionAttachments', 'parseAdjustmentAttachments']) {
     deps[nome] = funcao(nome, deps)
   }
+  deps.podeAlterarRelatorioViagem = funcao('podeAlterarRelatorioViagem', deps)
+  deps.resolverIndiceDespesaRelatorioViagem = funcao('resolverIndiceDespesaRelatorioViagem', deps)
+  deps.reindexarAnexosDespesasTripulante = funcao('reindexarAnexosDespesasTripulante', { ...deps, log: deps.log })
+  deps.salvarArquivoShareBrasil = salvarArquivoShareBrasil
+  deps.uuid = () => crypto.randomUUID()
   const app = new Hono()
   app.use('/api/financeiro/*', async (c, next) => {
     const acesso = await autorizarRequisicaoFinanceira(c, c.req.path, c.req.method)
@@ -112,12 +123,17 @@ function ambiente(t) {
     ['get', `${base}/:id/anexos-rejeicao/:anexoId/arquivo`], ['get', `${publico}/:token`],
     ['get', `${publico}/:token/pdf`], ['get', `${publico}/:token/comprovantes/:anexoId`],
     ['post', `${publico}/:token`], ['post', `${base}/:id/enviar-aprovacao`],
+    ['post', `${base}/:id/anexos-tripulante`], ['delete', `${base}/:id/anexos-tripulante/:anexoId`],
+    ['post', `${base}/:id/anexos`], ['delete', `${base}/:id/anexos/:anexoId`],
   ]) app[metodo](path, rota(metodo, path, deps))
   const originalFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = originalFetch })
   globalThis.fetch = async (_url, opts) => Response.json({ id: opts.headers.Authorization.replace('Bearer ', '') })
   return {
-    sql, report, deps, consultasR2: () => consultasR2,
+    sql, report, deps, env, consultasR2: () => consultasR2,
+    setFalhaDeleteR2: (valor) => { falhaDeleteR2 = valor },
+    setDepoisPutR2: (callback) => { depoisPutR2 = callback },
+    requestRaw: (path, user, init) => app.request(path, { ...init, headers: { ...(init?.headers || {}), ...(user ? { authorization: `Bearer ${user}` } : {}) } }, env),
     request: (path, user, body) => app.request(path, {
       method: body === undefined ? 'GET' : 'POST',
       headers: { ...(user ? { authorization: `Bearer ${user}` } : {}), ...(body ? { 'content-type': 'application/json' } : {}) },
@@ -225,4 +241,40 @@ test('serialização não altera os dados internos e normaliza anexos e históri
   assert.deepEqual(resposta.anexos_rejeicao, [])
   assert.equal(resposta.historico_ajustes[0].anexos[0].url_arquivo, `${base}/r1/anexos-rejeicao/a1/arquivo`)
   assert.equal(semSegredos(null), null)
+})
+
+test('upload do tripulante resolve pelo ID e rejeita a gravação se as despesas forem reordenadas durante o upload', async t => {
+  const a = ambiente(t)
+  a.sql.prepare("UPDATE relatorio_despesa_viagem SET status='rascunho' WHERE id='r1'").run()
+  a.setDepoisPutR2(() => a.sql.prepare("UPDATE relatorio_despesa_viagem SET despesas=? WHERE id='r1'")
+    .run(JSON.stringify([{ id: 'despesa-2', valor: 50, pago_por: 'tripulante_2' }, { id: 'despesa-1', valor: 100, pago_por: 'tripulante_1' }])))
+  const form = new FormData()
+  form.append('arquivo', new File(['nota'], 'nota.pdf', { type: 'application/pdf' }))
+  form.append('despesa_id', 'despesa-1')
+  form.append('indice_despesa', '0')
+  const response = await a.requestRaw(`${base}/r1/anexos-tripulante`, 'piloto1', { method: 'POST', body: form })
+  assert.equal(response.status, 409, await response.clone().text())
+  assert.equal(a.sql.prepare("SELECT COUNT(*) n FROM relatorio_despesa_viagem_anexos WHERE relatorio_despesa_viagem_id='r1'").get().n, 1)
+})
+
+test('tripulante e financeiro não podem excluir comprovante após aprovação', async t => {
+  const a = ambiente(t)
+  a.sql.prepare("UPDATE relatorio_despesa_viagem SET status='aprovado' WHERE id='r1'").run()
+  for (const [user, path] of [
+    ['piloto1', `${base}/r1/anexos-tripulante/anexo1`],
+    ['financeiro', `${base}/r1/anexos/anexo1`],
+  ]) {
+    const response = await a.requestRaw(path, user, { method: 'DELETE' })
+    assert.equal(response.status, 409, `${user}: ${await response.clone().text()}`)
+  }
+  assert.equal(a.sql.prepare("SELECT COUNT(*) n FROM relatorio_despesa_viagem_anexos WHERE id='anexo1'").get().n, 1)
+})
+
+test('falha no R2 após reindexação não restaura no D1 o comprovante de uma despesa removida', async t => {
+  const a = ambiente(t)
+  a.setFalhaDeleteR2(true)
+  await a.deps.reindexarAnexosDespesasTripulante({ env: a.env }, 'r1', [
+    { id: 'despesa-1' }, { id: 'despesa-2' },
+  ], [{ id: 'despesa-2' }])
+  assert.equal(a.sql.prepare("SELECT COUNT(*) n FROM relatorio_despesa_viagem_anexos WHERE id='anexo1'").get().n, 0)
 })

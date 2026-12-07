@@ -3898,6 +3898,23 @@ function statusRelatorioViagem(valor: unknown) {
   return validos.has(normalizado) ? normalizado : String(valor || 'rascunho')
 }
 
+function podeAlterarRelatorioViagem(status: unknown, ator: 'tripulante' | 'financeiro') {
+  const etapa = statusRelatorioViagem(status)
+  // Tripulante: rascunho ou correção solicitada. Financeiro também pode agir
+  // antes da aprovação enquanto finalizado. Aprovação e etapas seguintes são imutáveis.
+  return ator === 'tripulante'
+    ? ['rascunho', 'ajuste_necessario'].includes(etapa)
+    : ['rascunho', 'finalizado', 'ajuste_necessario'].includes(etapa)
+}
+
+function resolverIndiceDespesaRelatorioViagem(relatorioId: string, despesasValor: unknown, despesaId: unknown, indiceValor: unknown) {
+  const despesas = despesasRelatorioViagem(despesasValor)
+  const id = String(despesaId || '').trim()
+  if (id) return despesas.findIndex((despesa, indice) => String(despesa?.id || `${relatorioId}-despesa-${indice}`) === id)
+  const indice = Number(indiceValor)
+  return Number.isInteger(indice) && indice >= 0 && indice < despesas.length ? indice : -1
+}
+
 async function persistirMetadadosFinanceirosRelatorio(
   db: D1Database,
   relatorioId: string,
@@ -4139,7 +4156,7 @@ async function reindexarAnexosDespesasTripulante(
   }
   if (statements.length) await db.batch(statements)
   await Promise.all(arquivosRemovidos.map((caminho) => shareBrasilBucket(c).delete(caminho).catch((error) => {
-    log.warn('[relatorio-despesa-viagem:remover-anexo-orfa]', error?.message || error)
+    log.warn('[relatorio-despesa-viagem:limpeza-r2-apos-reindexacao]', error?.message || error)
   })))
 }
 
@@ -4792,7 +4809,7 @@ app.put('/api/financeiro/relatorios-despesa-viagem/:id/despesas-tripulante', asy
     if (!atual) return c.notFound()
     const posicao = await buscarPosicaoTripulanteRelatorio(db, id, user.id)
     if (!posicao) return c.json({ error: 'relatorio_nao_pertence_ao_tripulante' }, 403)
-    if (statusRelatorioViagem(atual.status) !== 'rascunho') return c.json({ error: 'relatorio_nao_editavel' }, 409)
+    if (!podeAlterarRelatorioViagem(atual.status, 'tripulante')) return c.json({ error: 'relatorio_nao_editavel' }, 409)
     const body = await c.req.json<{ despesas?: unknown }>().catch(() => null)
     if (!body || !Array.isArray(body.despesas)) return c.json({ error: 'despesas_obrigatorias' }, 400)
     const despesasComId = body.despesas.map((despesa, indice) => despesa && typeof despesa === 'object' && !Array.isArray(despesa)
@@ -4805,7 +4822,7 @@ app.put('/api/financeiro/relatorios-despesa-viagem/:id/despesas-tripulante', asy
         total_alimentacao = ?5, total_transporte = ?6, total_outros = ?7,
         total_tripulacao = ?8, total_tripulante_1 = ?9, total_tripulante_2 = ?10,
         total_cliente = ?11, total_sharebrasil = ?12, atualizado_em = CURRENT_TIMESTAMP
-      WHERE id = ?13 AND lower(COALESCE(status, 'rascunho')) = 'rascunho'
+      WHERE id = ?13 AND lower(COALESCE(status, 'rascunho')) IN ('rascunho', 'ajuste_necessario')
         AND EXISTS (SELECT 1 FROM relatorio_despesa_viagem r
           LEFT JOIN tripulacao t1 ON t1.id = r.tripulacao_id
           LEFT JOIN tripulacao t2 ON t2.id = r.tripulante_id_2
@@ -4835,12 +4852,12 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/anexos-tripulante', asyn
     const atual = await db.prepare('SELECT status, despesas FROM relatorio_despesa_viagem WHERE id = ?1').bind(idRelatorio).first<any>()
     if (!atual) return c.notFound()
     if (!await buscarPosicaoTripulanteRelatorio(db, idRelatorio, user.id)) return c.json({ error: 'relatorio_nao_pertence_ao_tripulante' }, 403)
-    if (statusRelatorioViagem(atual.status) !== 'rascunho') return c.json({ error: 'relatorio_nao_editavel' }, 409)
+    if (!podeAlterarRelatorioViagem(atual.status, 'tripulante')) return c.json({ error: 'relatorio_nao_editavel' }, 409)
     const form = await c.req.formData()
     const arquivo = form.get('arquivo') as unknown
-    const indiceDespesa = Number(form.get('indice_despesa'))
     const despesas = despesasRelatorioViagem(atual.despesas)
-    if (!Number.isInteger(indiceDespesa) || indiceDespesa < 0 || indiceDespesa >= despesas.length) return c.json({ error: 'indice_despesa_invalido' }, 400)
+    const indiceDespesa = resolverIndiceDespesaRelatorioViagem(idRelatorio, despesas, form.get('despesa_id'), form.get('indice_despesa'))
+    if (indiceDespesa < 0) return c.json({ error: 'despesa_nao_encontrada' }, 400)
     if (!(arquivo instanceof File) || !arquivo.size) return c.json({ error: 'arquivo_obrigatorio' }, 400)
     if (!arquivo.type.startsWith('image/') && arquivo.type !== 'application/pdf') return c.json({ error: 'somente_imagem_ou_pdf_permitido' }, 415)
     if (arquivo.size > 25 * 1024 * 1024) return c.json({ error: 'arquivo_excede_limite_de_25_mb' }, 413)
@@ -4848,11 +4865,24 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/anexos-tripulante', asyn
     const caminho = await salvarArquivoShareBrasil(c, user.id, arquivo, `share/relatorio_despesa_viagem/anexos_notas/${idRelatorio}/${anexoId}`)
     const urlArquivo = `/api/financeiro/relatorios-despesa-viagem/${encodeURIComponent(idRelatorio)}/anexos-tripulante/${encodeURIComponent(anexoId)}/arquivo`
     try {
-      await db.prepare(`INSERT INTO relatorio_despesa_viagem_anexos
+      const salvo = await db.prepare(`INSERT INTO relatorio_despesa_viagem_anexos
         (id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(anexoId, idRelatorio, indiceDespesa, arquivo.name, caminho, urlArquivo, arquivo.type || null, arquivo.size).run()
+        SELECT ?, id, ?, ?, ?, ?, ?, ? FROM relatorio_despesa_viagem
+        WHERE id = ? AND despesas IS ? AND status IS ?
+          AND lower(COALESCE(status, 'rascunho')) IN ('rascunho', 'ajuste_necessario')
+          AND EXISTS (SELECT 1 FROM relatorio_despesa_viagem r
+            LEFT JOIN tripulacao t1 ON t1.id = r.tripulacao_id
+            LEFT JOIN tripulacao t2 ON t2.id = r.tripulante_id_2
+            WHERE r.id = ? AND (t1.user_id = ? OR t2.user_id = ?))`).bind(
+        anexoId, indiceDespesa, arquivo.name, caminho, urlArquivo, arquivo.type || null, arquivo.size,
+        idRelatorio, atual.despesas, atual.status, idRelatorio, user.id, user.id,
+      ).run()
+      if (!salvo.meta.changes) {
+        await shareBrasilBucket(c).delete(caminho).catch((erro) => log.warn('[relatorio-despesa-viagem:limpar-upload-concorrente]', erro?.message || erro))
+        return c.json({ error: 'relatorio_alterado_concorrente' }, 409)
+      }
     } catch (erro) {
-      await shareBrasilBucket(c).delete(caminho).catch(() => undefined)
+      await shareBrasilBucket(c).delete(caminho).catch((falhaLimpeza) => log.warn('[relatorio-despesa-viagem:limpar-upload-falhou]', falhaLimpeza?.message || falhaLimpeza))
       throw erro
     }
     return c.json({ anexo: { id: anexoId, relatorio_despesa_viagem_id: idRelatorio, indice_despesa: indiceDespesa, nome_arquivo: arquivo.name, url_arquivo: urlArquivo, tipo_arquivo: arquivo.type || null, tamanho_arquivo: arquivo.size } }, 201)
@@ -4871,12 +4901,19 @@ app.delete('/api/financeiro/relatorios-despesa-viagem/:id/anexos-tripulante/:ane
     if (!await buscarPosicaoTripulanteRelatorio(db, idRelatorio, user.id)) return c.json({ error: 'relatorio_nao_pertence_ao_tripulante' }, 403)
     const relatorio = await db.prepare('SELECT status FROM relatorio_despesa_viagem WHERE id = ?1').bind(idRelatorio).first<{ status: string }>()
     if (!relatorio) return c.notFound()
-    if (statusRelatorioViagem(relatorio.status) !== 'rascunho') return c.json({ error: 'relatorio_nao_editavel' }, 409)
+    if (!podeAlterarRelatorioViagem(relatorio.status, 'tripulante')) return c.json({ error: 'relatorio_nao_editavel' }, 409)
     const anexo = await db.prepare(`SELECT id, caminho_arquivo FROM relatorio_despesa_viagem_anexos
       WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2`).bind(c.req.param('anexoId'), idRelatorio).first<{ id: string; caminho_arquivo: string }>()
     if (!anexo) return c.notFound()
-    await db.prepare('DELETE FROM relatorio_despesa_viagem_anexos WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2').bind(anexo.id, idRelatorio).run()
-    await shareBrasilBucket(c).delete(anexo.caminho_arquivo).catch(() => undefined)
+    const removido = await db.prepare(`DELETE FROM relatorio_despesa_viagem_anexos
+      WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2 AND EXISTS (
+        SELECT 1 FROM relatorio_despesa_viagem r
+        LEFT JOIN tripulacao t1 ON t1.id = r.tripulacao_id
+        LEFT JOIN tripulacao t2 ON t2.id = r.tripulante_id_2
+        WHERE r.id = ?2 AND r.status IS ?3 AND lower(COALESCE(r.status, 'rascunho')) IN ('rascunho', 'ajuste_necessario')
+          AND (t1.user_id = ?4 OR t2.user_id = ?4))`).bind(anexo.id, idRelatorio, relatorio.status, user.id).run()
+    if (!removido.meta.changes) return c.json({ error: 'relatorio_alterado_ou_finalizado' }, 409)
+    await shareBrasilBucket(c).delete(anexo.caminho_arquivo).catch((erro) => log.warn('[relatorio-despesa-viagem:excluir-arquivo-tripulante]', erro?.message || erro))
     return c.json({ success: true })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:excluir-anexo-tripulante]', error?.message || error)
@@ -5456,19 +5493,14 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/anexos', async c => {
     const relatorio = await db.prepare('SELECT status, despesas FROM relatorio_despesa_viagem WHERE id = ?1')
       .bind(idRelatorio).first<{ status: string; despesas: string }>()
     if (!relatorio) return c.notFound()
-    if (!['rascunho', 'finalizado', 'ajuste_necessario'].includes(statusRelatorioViagem(relatorio.status))) {
+    if (!podeAlterarRelatorioViagem(relatorio.status, 'financeiro')) {
       return c.json({ error: 'relatorio_nao_editavel_neste_estado' }, 409)
     }
     const form = await c.req.formData()
     const file = form.get('arquivo') as unknown
     const despesas = despesasRelatorioViagem(relatorio.despesas)
-    const despesaId = String(form.get('despesa_id') || '').trim()
-    const indiceDespesa = despesaId
-      ? despesas.findIndex((despesa) => despesa.id === despesaId)
-      : Number(form.get('indice_despesa') ?? 0)
-    if (!Number.isInteger(indiceDespesa) || indiceDespesa < 0 || indiceDespesa >= despesas.length) {
-      return c.json({ error: 'indice_despesa_invalido' }, 400)
-    }
+    const indiceDespesa = resolverIndiceDespesaRelatorioViagem(idRelatorio, despesas, form.get('despesa_id'), form.get('indice_despesa') ?? 0)
+    if (indiceDespesa < 0) return c.json({ error: 'despesa_nao_encontrada' }, 400)
     if (!(file instanceof File) || !file.size) return c.json({ error: 'arquivo_obrigatorio' }, 400)
     if (!file.type.startsWith('image/') && file.type !== 'application/pdf') return c.json({ error: 'somente_imagem_ou_pdf_permitido' }, 415)
     if (file.size > 25 * 1024 * 1024) return c.json({ error: 'arquivo_excede_limite_de_25_mb' }, 413)
@@ -5479,7 +5511,8 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/anexos', async c => {
       const salvo = await db.prepare(`INSERT INTO relatorio_despesa_viagem_anexos
         (id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo)
         SELECT ?, id, ?, ?, ?, ?, ?, ? FROM relatorio_despesa_viagem
-        WHERE id = ? AND despesas IS ? AND status IS ?`).bind(
+        WHERE id = ? AND despesas IS ? AND status IS ?
+          AND lower(COALESCE(status, 'rascunho')) IN ('rascunho', 'finalizado', 'ajuste_necessario')`).bind(
         anexoId, indiceDespesa, file.name, key, urlArquivo, file.type || null, file.size,
         idRelatorio, relatorio.despesas, relatorio.status,
       ).run()
@@ -5504,10 +5537,19 @@ app.delete('/api/financeiro/relatorios-despesa-viagem/:id/anexos/:anexoId', asyn
   try {
     await garantirTabelaRelatorioDespesaViagem(c)
     const db = c.env.SHARE_DB
+    const reportId = c.req.param('id')
+    const relatorio = await db.prepare('SELECT status FROM relatorio_despesa_viagem WHERE id = ?1').bind(reportId).first<{ status: string }>()
+    if (!relatorio) return c.notFound()
+    if (!podeAlterarRelatorioViagem(relatorio.status, 'financeiro')) return c.json({ error: 'relatorio_nao_editavel_neste_estado' }, 409)
     const anexo = await db.prepare('SELECT id, caminho_arquivo FROM relatorio_despesa_viagem_anexos WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2').bind(c.req.param('anexoId'), c.req.param('id')).first<{ id: string; caminho_arquivo: string }>()
     if (!anexo) return c.notFound()
-    await db.prepare('DELETE FROM relatorio_despesa_viagem_anexos WHERE id = ?1').bind(anexo.id).run()
-    await shareBrasilBucket(c).delete(anexo.caminho_arquivo).catch(() => undefined)
+    const removido = await db.prepare(`DELETE FROM relatorio_despesa_viagem_anexos
+      WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2 AND EXISTS (
+        SELECT 1 FROM relatorio_despesa_viagem r WHERE r.id = ?2 AND r.status IS ?3
+          AND lower(COALESCE(r.status, 'rascunho')) IN ('rascunho', 'finalizado', 'ajuste_necessario'))`)
+      .bind(anexo.id, reportId, relatorio.status).run()
+    if (!removido.meta.changes) return c.json({ error: 'relatorio_alterado_ou_finalizado' }, 409)
+    await shareBrasilBucket(c).delete(anexo.caminho_arquivo).catch((erro) => log.warn('[relatorio-despesa-viagem:excluir-arquivo-financeiro]', erro?.message || erro))
     return c.json({ success: true })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:excluir-anexo]', error?.message || error)
