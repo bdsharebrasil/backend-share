@@ -5,6 +5,7 @@ import { mensagemFinanceiraStatements } from "./financeiroNotifications"
 import { errorResponse } from "./errorResponse"
 import { listar, listarTodos } from "./repositories/d1"
 import { editarMovimentoHolding } from "./editarMovimentoHolding"
+import { usuarioPodeEditarLancamento, usuarioPodeEditarLancamentoPago } from "./financeiroAuth"
 import { parcelasDoRateio } from "./baixasRateio"
 import { insertStatement, loadSchema, chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from "./FinanceiroKernel"
 
@@ -221,8 +222,11 @@ movimentosHoldingRoutes.patch('/movimentos-holding/:id', async (c) => {
   try {
     const id = c.req.param('id')
     const db = c.env.SHARE_DB
-    const atual = await db.prepare("SELECT id FROM movimentos_holding WHERE id = ? AND tipo_caixa = 'HOLD'").bind(id).first()
+    const atual = await db.prepare("SELECT id, status FROM movimentos_holding WHERE id = ? AND tipo_caixa = 'HOLD'").bind(id).first<Row>()
     if (!atual) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
+    const usuario = c.get('userId') || ''
+    if (!await usuarioPodeEditarLancamento(db, usuario)) return c.json({error:'edicao_financeira_nao_autorizada'},403)
+    if (['PAGO','RECEBIDO','REEMBOLSADO'].includes(String(atual.status).toUpperCase()) && !await usuarioPodeEditarLancamentoPago(db, usuario)) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
     const body = await c.req.json<Row>()
     try { return c.json(await editarMovimentoHolding(db, id, body)) }
     catch (error) {
