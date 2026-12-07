@@ -157,7 +157,7 @@ recibosRoutes.get('/recibos', async (c) => {
   const contaProgramadaPorRecibo = new Map(contasProgramadas.map((row) => [String(row.recibo_id), String(row.conta_pagar_id)]))
   const rateioCriadoPorRecibo = new Set(rateiosCriados.map((row) => String(row.recibo_id)))
   const cotistas = cotistaIds.length
-    ? await listar(db, `SELECT ca.id, ca.cliente_id, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente) AS nome, COALESCE(cl.cnpj, hs.cpf) AS documento, COALESCE(cl.endereco, hs.endereco) AS endereco, COALESCE(cl.cidade, hs.cidade) AS cidade, COALESCE(cl.uf, hs.uf) AS uf FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${cotistaIds.map(() => '?').join(', ')}) OR ca.cliente_id IN (${cotistaIds.map(() => '?').join(', ')})`, ...cotistaIds, ...cotistaIds)
+    ? await listar(db, `SELECT ca.id, ca.cliente_id, ca.aeronave_id, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente) AS nome, COALESCE(cl.cnpj, hs.cpf) AS documento, COALESCE(cl.endereco, hs.endereco) AS endereco, COALESCE(cl.cidade, hs.cidade) AS cidade, COALESCE(cl.uf, hs.uf) AS uf FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id IN (${cotistaIds.map(() => '?').join(', ')}) OR ca.cliente_id IN (${cotistaIds.map(() => '?').join(', ')})`, ...cotistaIds, ...cotistaIds)
     : []
   const cotistaPorId = new Map<string, Record<string, unknown>>()
   cotistas.forEach((row) => {
@@ -212,6 +212,7 @@ recibosRoutes.get('/recibos', async (c) => {
         rateio_linhas: rateiosPorRecibo.get(String(recibo.id)) ?? [],
         conta_pagar_id: contaProgramadaPorRecibo.get(String(recibo.id)) ?? null,
         envio_email_registrado: holdingComEmailEnviado.has(String(recibo.id)),
+        elegivel_custo_emprestimo: recibo.pagador_tipo === 'cotista_aeronave' && Boolean(cotista?.aeronave_id && recibo.aeronave_id && cotista.aeronave_id !== recibo.aeronave_id) && Number(recibo.rateado) === 0 && !recibo.lancamento_id,
         custo_emprestimo_registrado: String(recibo.lancamento_id ?? '').startsWith('emprestimo:'),
         despesa_programada: contaProgramadaPorRecibo.has(String(recibo.id)) || rateioCriadoPorRecibo.has(String(recibo.id)),
       }
