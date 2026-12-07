@@ -3,7 +3,7 @@ import {
   inserirPerformanceAeronave, prepararVencimentos, validarFaixaCruzeiro, vencimentosDaAeronave,
 } from "./lib/cadastroAeronave"
 import { resumoHorasPerfil } from './lib/horasTripulante'
-import { parseNomesPassageiros, validarNomesPassageiros } from './lib/pesoBalanceamento'
+import { parseNomesPassageiros, validarPassageirosAgendamento } from './lib/pesoBalanceamento'
 import { importarAvatarLegado } from './lib/avatarLegado'
 import { tripAuthRoutes } from './routes/tripAuthRoutes'
 import { carregarCredenciaisTripulante } from './lib/credenciaisTripulante'
@@ -1829,9 +1829,9 @@ app.post('/api/interno/agendamento', async c => {
     const eligibility = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
     if (eligibility) return c.json({ error: eligibility, tripulante_id: assigned }, 409)
   }
-  const quantidade=Math.max(1,Number(body?.numero_passageiros||1))
-  const lista=body?.passageiros==null?{ok:true as const,nomes:[]}:validarNomesPassageiros(body.passageiros,quantidade)
-  if (!lista.ok) return c.json({error:lista.error},400)
+  const quantidade = Number(body?.numero_passageiros ?? 1)
+  const lista = validarPassageirosAgendamento(body?.passageiros ?? [], quantidade)
+  if (!lista.ok) return c.json({ error: lista.error }, 400)
   const id = uuid()
   await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, passageiros_json, status, observacoes, piloto_id, copiloto_id, numero_voo, aprovado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .bind(id, clienteId, socio?.id || null, clienteEmprestimoId, socioEmprestimoId, aeronaveId, vooEmprestado, origem, destino, dataAgendada, horarioPrevisto, diasDuracao, quantidade,JSON.stringify(lista.nomes), 'pendente', body?.observacoes?.trim() || null, piloto?.id || null, copiloto?.id || null, null, null).run()
@@ -1888,18 +1888,13 @@ app.patch('/api/interno/agendamento/:id', async c => {
     if (!horarioPrevisto) return c.json({ error: 'horario_previsto_invalido' }, 400)
     set('horario_previsto_agendamento', horarioPrevisto)
   }
-  if (has('numero_passageiros')) {
-    const numeroPassageiros = Number(body.numero_passageiros)
-    if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1) return c.json({ error: 'numero_passageiros_invalido' }, 400)
-    set('numero_passageiros', numeroPassageiros)
-  }
-  if (has('passageiros')) {
-    const numeroPassageiros = has('numero_passageiros') ? Number(body.numero_passageiros) : Number(atual.numero_passageiros || 1)
-    const passageiros = body.passageiros
-    if (!Array.isArray(passageiros) || (passageiros.length && !validarNomesPassageiros(passageiros, numeroPassageiros).ok)) {
-      return c.json({ error: 'Confira a quantidade e os nomes dos passageiros.' }, 400)
-    }
-    set('passageiros_json', JSON.stringify(passageiros))
+  if (has('numero_passageiros') || has('passageiros')) {
+    const quantidade = has('numero_passageiros') ? Number(body.numero_passageiros) : Number(atual.numero_passageiros || 1)
+    const nomes = has('passageiros') ? body.passageiros : parseNomesPassageiros(atual.passageiros_json)
+    const lista = validarPassageirosAgendamento(nomes, quantidade)
+    if (!lista.ok) return c.json({ error: lista.error }, 400)
+    if (has('numero_passageiros')) set('numero_passageiros', quantidade)
+    if (has('passageiros')) set('passageiros_json', JSON.stringify(lista.nomes))
   }
   const pilotoId = has('piloto_id') ? String(body.piloto_id || '').trim() || null : atual.piloto_id
   const copilotoId = has('copiloto_id') ? String(body.copiloto_id || '').trim() || null : atual.copiloto_id
@@ -1995,7 +1990,10 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   const diasDuracao = calcularDiasPeriodoAgendamento(dataAgendada, dataFim)
   if (!diasDuracao) return c.json({ error: 'periodo_invalido' }, 400)
   const numeroPassageiros = body.numero_passageiros === undefined ? Number(reservation.numero_passageiros || 1) : Number(body.numero_passageiros)
-  if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1) return c.json({ error: 'numero_passageiros_invalido' }, 400)
+  if (body.numero_passageiros !== undefined) {
+    const lista = validarPassageirosAgendamento(parseNomesPassageiros(reservation.passageiros_json), numeroPassageiros)
+    if (!lista.ok) return c.json({ error: lista.error }, 400)
+  }
   const horarioEnviado = body.horario_previsto_agendamento !== undefined ? body.horario_previsto_agendamento : reservation.horario_previsto_agendamento
   const horarioPrevisto = !horarioEnviado ? null :
     body.horario_previsto_agendamento === undefined
@@ -5435,19 +5433,45 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/anexos', async c => {
   try {
     await garantirTabelaRelatorioDespesaViagem(c)
     const idRelatorio = c.req.param('id')
-    const relatorio = await c.env.SHARE_DB.prepare('SELECT id FROM relatorio_despesa_viagem WHERE id = ?1').bind(idRelatorio).first<{ id: string }>()
+    const db = c.env.SHARE_DB
+    const relatorio = await db.prepare('SELECT status, despesas FROM relatorio_despesa_viagem WHERE id = ?1')
+      .bind(idRelatorio).first<{ status: string; despesas: string }>()
     if (!relatorio) return c.notFound()
+    if (!['rascunho', 'finalizado', 'ajuste_necessario'].includes(statusRelatorioViagem(relatorio.status))) {
+      return c.json({ error: 'relatorio_nao_editavel_neste_estado' }, 409)
+    }
     const form = await c.req.formData()
     const file = form.get('arquivo') as unknown
-    const indiceDespesa = Math.max(0, Number(form.get('indice_despesa') || 0))
+    const despesas = despesasRelatorioViagem(relatorio.despesas)
+    const despesaId = String(form.get('despesa_id') || '').trim()
+    const indiceDespesa = despesaId
+      ? despesas.findIndex((despesa) => despesa.id === despesaId)
+      : Number(form.get('indice_despesa') ?? 0)
+    if (!Number.isInteger(indiceDespesa) || indiceDespesa < 0 || indiceDespesa >= despesas.length) {
+      return c.json({ error: 'indice_despesa_invalido' }, 400)
+    }
     if (!(file instanceof File) || !file.size) return c.json({ error: 'arquivo_obrigatorio' }, 400)
     if (!file.type.startsWith('image/') && file.type !== 'application/pdf') return c.json({ error: 'somente_imagem_ou_pdf_permitido' }, 415)
+    if (file.size > 25 * 1024 * 1024) return c.json({ error: 'arquivo_excede_limite_de_25_mb' }, 413)
     const anexoId = uuid()
     const key = await salvarArquivoShareBrasil(c, user.id, file, `share/relatorio_despesa_viagem/anexos_notas/${idRelatorio}/${anexoId}`)
     const urlArquivo = `/api/financeiro/relatorios-despesa-viagem/${encodeURIComponent(idRelatorio)}/anexos/${encodeURIComponent(anexoId)}/arquivo`
-    await c.env.SHARE_DB.prepare(`INSERT INTO relatorio_despesa_viagem_anexos
-      (id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(anexoId, idRelatorio, indiceDespesa, file.name, key, urlArquivo, file.type || null, file.size).run()
+    try {
+      const salvo = await db.prepare(`INSERT INTO relatorio_despesa_viagem_anexos
+        (id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo)
+        SELECT ?, id, ?, ?, ?, ?, ?, ? FROM relatorio_despesa_viagem
+        WHERE id = ? AND despesas IS ? AND status IS ?`).bind(
+        anexoId, indiceDespesa, file.name, key, urlArquivo, file.type || null, file.size,
+        idRelatorio, relatorio.despesas, relatorio.status,
+      ).run()
+      if (!salvo.meta.changes) {
+        await shareBrasilBucket(c).delete(key).catch(() => undefined)
+        return c.json({ error: 'relatorio_alterado_concorrente' }, 409)
+      }
+    } catch (erro) {
+      await shareBrasilBucket(c).delete(key).catch(() => undefined)
+      throw erro
+    }
     return c.json({ anexo: { id: anexoId, relatorio_despesa_viagem_id: idRelatorio, indice_despesa: indiceDespesa, nome_arquivo: file.name, caminho_arquivo: key, url_arquivo: urlArquivo, tipo_arquivo: file.type || null, tamanho_arquivo: file.size } }, 201)
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:anexo]', error?.message || error)
@@ -5648,6 +5672,14 @@ app.get('/api/sharebrasil/aeronaves', async c => {
   const filtro = status === 'inativa' ? " WHERE lower(COALESCE(a.status, 'ativa')) IN ('inativa', 'cancelada')" : status === 'todas' ? '' : " WHERE lower(COALESCE(a.status, 'ativa')) NOT IN ('inativa', 'cancelada')"
   const rows = await c.env.SHARE_DB.prepare(`SELECT a.*, p.categoria AS performance_categoria, p.teto_servico_ft AS performance_teto_servico_ft, p.nivel_cruzeiro_min_ft AS performance_nivel_cruzeiro_min_ft, p.nivel_cruzeiro_max_ft AS performance_nivel_cruzeiro_max_ft, p.aprovado_rvsm AS performance_aprovado_rvsm, p.velocidade_cruzeiro_kt AS performance_velocidade_cruzeiro_kt, p.taxa_subida_fpm AS performance_taxa_subida_fpm, p.taxa_descida_fpm AS performance_taxa_descida_fpm FROM aeronave a LEFT JOIN performance_aeronave p ON p.id = COALESCE(a.performance_aeronave_id, (SELECT p2.id FROM performance_aeronave p2 WHERE lower(p2.modelo) = lower(a.modelo) ORDER BY p2.atualizado_em DESC LIMIT 1))${filtro} ORDER BY a.matricula_registro`).all()
   return c.json({ aeronaves: rows.results || [] })
+})
+app.get('/api/sharebrasil/aeronaves/categorias-performance', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const { results } = await c.env.SHARE_DB.prepare(
+    "SELECT DISTINCT TRIM(categoria) AS valor FROM performance_aeronave WHERE TRIM(COALESCE(categoria, '')) <> '' ORDER BY valor COLLATE NOCASE",
+  ).all<{ valor: string }>()
+  return c.json({ categorias: results.map(({ valor }) => valor) })
 })
 app.get('/api/sharebrasil/aeronaves/:id', async c => {
   const user = await shareBrasilUser(c)

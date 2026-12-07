@@ -6,6 +6,7 @@ import {
   parseEnvelope,
   pontoDentroEnvelope,
   validarNomesPassageiros,
+  validarPassageirosAgendamento,
 } from '../src/lib/pesoBalanceamento.ts'
 
 const config = (envelope = [
@@ -33,6 +34,14 @@ test('valida nomes não vazios e exatamente a quantidade solicitada', () => {
   assert.equal(validarNomesPassageiros(['Ana', 'Bia'], 1).error, 'passageiros_quantidade_invalida')
   assert.equal(validarNomesPassageiros(['Ana'], 2).error, 'passageiros_quantidade_invalida')
   assert.equal(validarNomesPassageiros(['   '], 1).error, 'passageiros_nome_obrigatorio')
+})
+
+test('agendamento aceita lista vazia ou parcial e preserva apenas nomes preenchidos', () => {
+  assert.deepEqual(validarPassageirosAgendamento([], 3), { ok: true, nomes: [] })
+  assert.deepEqual(validarPassageirosAgendamento([' Ana ', '', '   '], 3), { ok: true, nomes: ['Ana'] })
+  assert.deepEqual(validarPassageirosAgendamento(['Ana', 'Bia'], 1), { ok: false, error: 'passageiros_quantidade_invalida' })
+  assert.deepEqual(validarPassageirosAgendamento(['Ana', 2], 2), { ok: false, error: 'passageiros_nome_invalido' })
+  assert.deepEqual(validarPassageirosAgendamento([], 1.5), { ok: false, error: 'numero_passageiros_invalido' })
 })
 
 test('point-in-polygon avalia (peso kg, estação), incluindo borda', () => {
