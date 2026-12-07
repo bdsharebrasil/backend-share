@@ -182,7 +182,7 @@ test("envio ao cliente só grava cliente_id se existir na tabela de cadastro", (
   assert.match(worker, /import \{ ensureRelatorioContaAReceber, repairRelatorioContaReceberLinkStatements \} from '\.\/financeiro\/relatorioContaReceber'/);
   assert.match(rotaEnvioCliente, /const clienteIdLancamentoFk = await findLancamentoClientId\(db, report\.cliente_id\)/);
   assert.match(rotaEnvioCliente, /cotista\.id, clienteIdLancamentoFk, hoje, body\.data_vencimento/);
-  assert.match(rotaEnvioCliente, /clienteIdLancamentoFk, periodicidade, tipoRateio, 'SHARE BRASIL'/);
+  assert.doesNotMatch(rotaEnvioCliente, /SET cotista_aeronave_id = .*pago_por = NULL/);
 });
 
 test("programação de reembolso pré-preenche vencimento, periodicidade e tipo de rateio", () => {

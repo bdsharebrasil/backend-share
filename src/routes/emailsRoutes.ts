@@ -445,6 +445,27 @@ emailRoutes.post('/api/interno/emails', async c => {
   if (!c.env.RESEND_API_KEY || !emailFrom) return c.json({ error: 'email_nao_configurado' }, 503)
   await garantirTabelaEmails(c).catch(error => { log.error('[interno/emails] schema de histórico indisponível', error) })
   const db = c.env.SHARE_DB; const anexos: any[] = []; let erroAnexo: string | null = null
+  const relatorioEnvioId = referencias.find(ref => ref.startsWith('envio_relatorio_viagem:'))?.split(':')[1]
+  if (!relatorioEnvioId && (chaveIdempotencia.startsWith('relatorio-viagem:') || ids.some(anexo => anexo.startsWith('relatorio_pdf:')))) {
+    return c.json({ error: 'prepare_envio_pelo_relatorio_viagem', message: 'Registre o envio na tela do relatório de viagem.' }, 409)
+  }
+  if (relatorioEnvioId) {
+    if (chaveIdempotencia !== `relatorio-viagem:${relatorioEnvioId}`
+      || !ids.includes(`relatorio_pdf:${relatorioEnvioId}`)
+      || ids.some(anexo => anexo.startsWith('relatorio_pdf:') && anexo !== `relatorio_pdf:${relatorioEnvioId}`)) {
+      return c.json({ error: 'envio_relatorio_viagem_invalido' }, 400)
+    }
+    const operacao = await db.prepare(`SELECT r.status, r.programado_pagamento_em,
+        (SELECT e.id FROM emails_enviados e WHERE e.referencia_tipo = 'envio_relatorio_viagem'
+          AND e.referencia_id = r.id AND e.status = 'enviado' LIMIT 1) AS email_id
+      FROM relatorio_despesa_viagem r WHERE r.id = ?`).bind(relatorioEnvioId)
+      .first<{ status: string; programado_pagamento_em: string | null; email_id: string | null }>()
+    if (operacao?.email_id) return c.json({ success: true, id: operacao.email_id, idempotent: true })
+    if (operacao?.status !== 'aprovado' || !operacao.programado_pagamento_em) {
+      return c.json({ error: 'lancamento_relatorio_viagem_nao_confirmado' }, 409)
+    }
+  }
+
   let idempotenciaDestinatario: { id: string; status: string; email_id: string | null } | null = null
   const referenciasEnvioPagamento = referencias
     .filter((referencia) => referencia.startsWith('envio_despesa:'))
@@ -590,16 +611,55 @@ emailRoutes.post('/api/interno/emails', async c => {
   const logoRemota = /^https?:\/\//i.test(String(assinaturaAtual.logo_url || '').trim())
   const logoInline = logoRemota ? [] : [{ filename: 'share-brasil-logo.png', content: SIGNATURE_LOGO_BASE64, content_type: 'image/png', content_id: SIGNATURE_LOGO_CID }]
   if (!erroAnexo) {
+    if (relatorioEnvioId) {
+      // Brigas entre abas não disparam dois e-mails. Uma tentativa com resultado
+      // desconhecido só pode ser repetida enquanto a chave do provedor é válida.
+      const tentativa = await db.prepare(`INSERT INTO relatorio_viagem_email (relatorio_id, status, tentativa_id)
+          VALUES (?, 'PROCESSANDO', ?) ON CONFLICT(relatorio_id) DO UPDATE SET
+            status = 'PROCESSANDO', tentativa_id = excluded.tentativa_id,
+            iniciado_em = CASE WHEN status IN ('PREPARADO', 'FALHOU') THEN CURRENT_TIMESTAMP ELSE iniciado_em END,
+            atualizado_em = CURRENT_TIMESTAMP
+          WHERE status IN ('PREPARADO', 'FALHOU') OR (status = 'PROCESSANDO' AND atualizado_em < datetime('now', '-2 minutes')
+            AND iniciado_em > datetime('now', '-12 hours'))`).bind(relatorioEnvioId, id).run()
+      if (!tentativa.meta.changes) return c.json({
+        error: 'envio_relatorio_em_processamento_ou_pendente_de_conferencia',
+        message: 'O envio já foi iniciado. Aguarde a confirmação antes de tentar novamente.',
+      }, 409)
+    }
     const response = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${c.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', ...(chaveIdempotencia ? { 'Idempotency-Key': chaveIdempotencia } : {}) }, body: JSON.stringify({ from: emailFrom, reply_to: emailFromDepartamento || user.email, to: destinatarios, ...(copias.length ? { cc: copias } : {}), subject: assunto, html: `<p>${escapeHtml(mensagem).replace(/\n/g, '<br>')}</p>${assinaturaHtml(assinaturaAtual)}`, attachments: [...logoInline, ...anexos] }) })
-    if (!response.ok) { status = 'erro'; erro = await response.text().catch(() => 'falha_ao_enviar_email') }
+    if (!response.ok) {
+      status = 'erro'
+      erro = await response.text().catch(() => 'falha_ao_enviar_email')
+      if (relatorioEnvioId && [400, 401, 403, 422, 429].includes(response.status)) {
+        await db.prepare(`UPDATE relatorio_viagem_email SET status = 'FALHOU', atualizado_em = CURRENT_TIMESTAMP
+          WHERE relatorio_id = ? AND tentativa_id = ?`).bind(relatorioEnvioId, id).run()
+      }
+    }
   }
   const [primeiroPrefix, primeiroRawId] = (origens[0] || '').includes(':') ? origens[0].split(':', 2) : [null, null]
   const emailEnviadoEm = status === 'enviado' ? new Date().toISOString() : null
-  await db.prepare('INSERT INTO emails_enviados (id, destinatarios, assunto, mensagem, anexos, anexos_detalhes, quantidade_anexos, status, erro_mensagem, enviado_por, referencia_tipo, referencia_id, email_enviado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, JSON.stringify(destinatarios), assunto, mensagem, JSON.stringify(ids), JSON.stringify(anexosDetalhes), anexos.length, status, erro, user.id, primeiroPrefix, primeiroRawId, emailEnviadoEm).run()
+  const registrarEmail = db.prepare('INSERT INTO emails_enviados (id, destinatarios, assunto, mensagem, anexos, anexos_detalhes, quantidade_anexos, status, erro_mensagem, enviado_por, referencia_tipo, referencia_id, email_enviado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, JSON.stringify(destinatarios), assunto, mensagem, JSON.stringify(ids), JSON.stringify(anexosDetalhes), anexos.length, status, erro, user.id, relatorioEnvioId ? 'envio_relatorio_viagem' : primeiroPrefix, relatorioEnvioId || primeiroRawId, emailEnviadoEm)
+  if (relatorioEnvioId && status === 'enviado') {
+    await db.batch([
+      registrarEmail,
+      db.prepare(`UPDATE relatorio_viagem_email SET status = 'ENVIADO', email_id = ?, atualizado_em = CURRENT_TIMESTAMP
+        WHERE relatorio_id = ? AND tentativa_id = ?`).bind(id, relatorioEnvioId, id),
+      db.prepare(`UPDATE rateio_despesas SET email_enviado_em = COALESCE(email_enviado_em, ?)
+        WHERE lancamento_id IN (SELECT id FROM lancamentos WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM'
+          AND origem_id = ? AND tipo_caixa = 'CLIENTE')`).bind(emailEnviadoEm, relatorioEnvioId),
+      db.prepare(`UPDATE relatorio_despesa_viagem SET status = 'enviado_cliente',
+        enviado_para_cliente_em = COALESCE(enviado_para_cliente_em, ?), atualizado_em = CURRENT_TIMESTAMP
+        WHERE id = ? AND status = 'aprovado' AND programado_pagamento_em IS NOT NULL`).bind(emailEnviadoEm, relatorioEnvioId),
+      db.prepare(`UPDATE lancamentos SET email_enviado_id = COALESCE(email_enviado_id, ?),
+        email_enviado_em = COALESCE(email_enviado_em, ?)
+        WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ? AND fluxo IN ('ENTRADA', 'SAIDA')
+          AND (tipo_caixa = 'CLIENTE' OR fluxo = 'ENTRADA')`).bind(id, emailEnviadoEm, relatorioEnvioId),
+    ])
+  } else await registrarEmail.run()
   if (status === 'enviado') {
     // A FK de lancamentos.email_enviado_id exige que o registro pai exista
     // antes da atualização do lançamento.
-    await marcarEmailEnviadoParaOrigens(c, origens, id).catch(error => { log.error('[interno/emails] origem não atualizada após envio', error) })
+    await marcarEmailEnviadoParaOrigens(c, relatorioEnvioId ? origens.filter(ref => !ref.startsWith('relatorio_pdf:')) : origens, id).catch(error => { log.error('[interno/emails] origem não atualizada após envio', error) })
   }
   if (idempotenciaDestinatario) {
     await db.prepare(`UPDATE envio_pagamento_email_destinatarios SET status = ?, email_id = ?, erro = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`)

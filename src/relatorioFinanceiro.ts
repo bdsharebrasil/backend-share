@@ -86,6 +86,59 @@ function expensesFromReport(report: ReportRow): Array<Record<string, any>> {
     .filter((expense) => expense.valor > 0)
 }
 
+export function resumoFinanceiroRelatorio(report: ReportRow) {
+  const centavos = { tripulante_1: 0, tripulante_2: 0, cliente: 0, sharebrasil: 0 }
+  for (const item of expensesFromReport(report)) {
+    centavos[normalizePayer(item.pago_por ?? item.paid_by)] += Math.round(item.valor * 100)
+  }
+  const modoDireto = report.reembolso_caixa_share === 0
+  const linhas = [
+    { favorecido: text(report.nome_tripulante) || 'Tripulante 1', centavos: centavos.tripulante_1 },
+    { favorecido: text(report.nome_tripulante_2) || 'Tripulante 2', centavos: centavos.tripulante_2 },
+  ]
+  return {
+    custoCentavos: Object.values(centavos).reduce((a, b) => a + b, 0),
+    pagoPeloCotistaCentavos: centavos.cliente,
+    adiantadoPelaShareCentavos: centavos.sharebrasil,
+    aPagarCentavos: centavos.tripulante_1 + centavos.tripulante_2 + centavos.sharebrasil,
+    favorecidos: (modoDireto
+      ? [...linhas, { favorecido: 'Share Brasil', centavos: centavos.sharebrasil }]
+      : [{ favorecido: 'Share Brasil', centavos: centavos.tripulante_1 + centavos.tripulante_2 + centavos.sharebrasil }]
+    ).filter(linha => linha.centavos > 0),
+  }
+}
+
+export async function cotistasElegiveisRelatorio(db: D1Database, aeronaveId: string) {
+  const result = await db.prepare(`SELECT ca.id, ca.socio_id, NULL AS holding_id, ca.percentual_sociedade,
+      COALESCE(cl.razao_social, ca.codigo_cliente) AS nome
+    FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id = ca.cliente_id
+    WHERE ca.aeronave_id = ? AND ca.socio_id IS NULL AND lower(coalesce(ca.status, 'ativo')) = 'ativo'
+    ORDER BY ca.id`).bind(aeronaveId).all<CotistaRow>()
+  return result.results || []
+}
+
+export function calcularRateioDiretoRelatorio(
+  total: number,
+  titular: CotistaRow,
+  elegiveis: CotistaRow[],
+  tipo: string,
+  exclusivo: boolean,
+  bases: Record<string, number>,
+): Allocation[] {
+  if (exclusivo) {
+    if (tipo === 'FIXO') throw new Error('rateio_fixo_exige_cotas_da_aeronave')
+    return [{ ...titular, percentual_uso: 100, valor_rateado_centavos: total }]
+  }
+  if (Object.keys(bases).some(id => !elegiveis.some(row => row.id === id))) throw new Error('cotista_inelegivel_para_rateio')
+  const pesos = elegiveis.map(row => ({ row, base: tipo === 'FIXO' ? Number(row.percentual_sociedade) : Number(bases[row.id] ?? 0) }))
+  if (pesos.some(({ base }) => !Number.isFinite(base) || base < 0) || !pesos.length) throw new Error('base_rateio_invalida')
+  if (tipo === 'VARIAVEL_POR_VOO' && pesos.some(({ base }) => !Number.isInteger(base))) throw new Error('base_rateio_voos_deve_ser_inteira')
+  const soma = pesos.reduce((valor, item) => valor + item.base, 0)
+  if (soma <= 0 || (['FIXO', 'EXTRA'].includes(tipo) && Math.abs(soma - 100) > 0.05)) throw new Error('base_rateio_incompleta')
+  return allocate(total, pesos.map(({ row, base }) => ({ ...row, percentual_sociedade: base })).filter(row => row.percentual_sociedade > 0))
+    .map(linha => ({ ...linha, percentual_sociedade: elegiveis.find(row => row.id === linha.id)?.percentual_sociedade ?? null }))
+}
+
 function payerDescription(report: ReportRow, payer: Payer): string {
   const matricula = text(report.matricula_aeronave) || text(report.aeronave_matricula)
   const nomeTripulante = payer === 'tripulante_2'
@@ -114,7 +167,7 @@ export async function selectCotistas(db: D1Database, report: ReportRow): Promise
     : clienteId
       ? await db.prepare('SELECT id AS holding_id FROM holdings WHERE id = ?1 LIMIT 1').bind(clienteId).first<{ holding_id: string }>()
       : null
-  const holdingId = text(selected?.holding_id)
+  const holdingId = text(selected?.holding_id) || text(report.holding_id)
   if (socioId && !holdingId) throw new Error('holding_do_socio_nao_encontrada')
 
   const kind: OwnerKind = holdingId ? 'HOLDING' : 'CLIENTE'
@@ -302,6 +355,9 @@ type EnvioDireto = {
   periodicidade: string
   tipoRateio: string
   emailId: string | null
+  rateio?: { exclusivo: boolean; bases: Record<string, number> }
+  prepararEmail?: boolean
+  cotistaPagadorId?: string
 }
 
 async function addRateiosCliente(
@@ -343,7 +399,7 @@ async function addRateiosCliente(
     const status = ['PAGO', 'RECEBIDO', 'REEMBOLSADO', 'CANCELADO', 'PAGO_DIRETAMENTE'].includes(currentStatus)
       ? currentStatus
       : fullyPaidDirectly ? 'PAGO_DIRETAMENTE' : currentStatus || 'EM_ABERTO'
-    const paidBy = text(existing?.pago_por) || (reportedDirect > 0 ? allocation.id : null)
+    const paidBy = text(existing?.pago_por) || (reportedDirect > 0 ? envioDireto?.cotistaPagadorId || allocation.id : null)
     const common = {
       aeronave_id: text(report.aeronave_id),
       cotista_id: allocation.id,
@@ -475,6 +531,11 @@ async function ensureLancamentoCustoIntegral(
   return id
 }
 
+export function reservarProgramacaoEmailRelatorio(db: D1Database, id: string) {
+  return db.prepare(`INSERT INTO relatorio_viagem_email (relatorio_id, status, tentativa_id)
+    VALUES (?, 'PREPARADO', ?)`).bind(id, id)
+}
+
 export async function registrarDespesaDiretaRelatorioViagem(
   db: D1Database,
   report: ReportRow,
@@ -482,14 +543,19 @@ export async function registrarDespesaDiretaRelatorioViagem(
   envio: EnvioDireto,
 ): Promise<void> {
   const reportId = text(report.id)
-  const expenses = expensesFromReport(report)
-  const total = Math.round(expenses.reduce((sum, expense) => sum + expense.valor, 0) * 100)
+  const resumo = resumoFinanceiroRelatorio(report)
+  const total = resumo.custoCentavos
   if (total <= 0) throw new Error('relatorio_sem_despesas')
 
   const { kind, rows } = await selectCotistas(db, report)
   if (!rows.length) throw new Error('cotista_aeronave_nao_encontrado_para_o_relatorio')
   if (kind === 'HOLDING') throw new Error('pagamento_pelo_caixa_holding')
-  const allocations = allocate(total, rows)
+  const allocations = envio.rateio
+    ? calcularRateioDiretoRelatorio(total, rows[0],
+        envio.rateio.exclusivo ? [] : await cotistasElegiveisRelatorio(db, text(report.aeronave_id)),
+        envio.tipoRateio, envio.rateio.exclusivo, envio.rateio.bases)
+    : allocate(total, rows)
+  envio = { ...envio, cotistaPagadorId: rows[0].id }
   const description = payerDescription(report, 'cliente')
   const statements: D1PreparedStatement[] = []
   const categoria = await resolveCategoriaClienteRelatorio(db, report)
@@ -501,23 +567,32 @@ export async function registrarDespesaDiretaRelatorioViagem(
   const lancamentoId = await ensureLancamentoCustoIntegral(
     db, statements, report, allocations, total, description, envio.vencimento, numeroVooId, clienteId, userId, categoria, envio,
   )
-  const valorPagoPeloCliente = Math.round(expenses
-    .filter((expense) => normalizePayer(expense.pago_por ?? expense.paid_by) === 'cliente')
-    .reduce((sum, expense) => sum + expense.valor, 0) * 100)
-  await addRateiosCliente(db, statements, report, allocations, total, description, lancamentoId, valorPagoPeloCliente, categoria, envio)
+  await addRateiosCliente(db, statements, report, allocations, total, description, lancamentoId, resumo.pagoPeloCotistaCentavos, categoria, envio)
+  const formatar = (centavos: number) => (centavos / 100).toFixed(2)
+  const detalhamento = [
+    `Custo total: R$ ${formatar(total)}`,
+    `Pago pelo cotista: R$ ${formatar(resumo.pagoPeloCotistaCentavos)}`,
+    ...resumo.favorecidos.map(linha => `A pagar a ${linha.favorecido}: R$ ${formatar(linha.centavos)}`),
+  ].join(' · ')
+  statements.push(db.prepare('UPDATE lancamentos SET observacoes = ? WHERE id = ?').bind(detalhamento, lancamentoId))
   statements.push(db.prepare(`UPDATE lancamentos SET tipo_rateio = ?, email_enviado_id = COALESCE(?, email_enviado_id),
     email_enviado_em = CASE WHEN ? IS NOT NULL THEN COALESCE(email_enviado_em, CURRENT_TIMESTAMP) ELSE email_enviado_em END
     WHERE id = ?`).bind(envio.tipoRateio, envio.emailId, envio.emailId, lancamentoId))
-  statements.push(db.prepare(`UPDATE relatorio_despesa_viagem SET status = 'enviado_cliente',
+  if (envio.prepararEmail) {
+    statements.unshift(reservarProgramacaoEmailRelatorio(db, reportId))
+    statements.push(db.prepare(`UPDATE relatorio_despesa_viagem SET data_vencimento_reembolso = ?,
+      programado_pagamento_em = COALESCE(programado_pagamento_em, CURRENT_TIMESTAMP), atualizado_em = CURRENT_TIMESTAMP
+      WHERE id = ? AND status = 'aprovado' AND reembolso_caixa_share = 0`).bind(envio.vencimento, reportId))
+  } else statements.push(db.prepare(`UPDATE relatorio_despesa_viagem SET status = 'enviado_cliente',
       data_vencimento_reembolso = ?, enviado_para_cliente_em = COALESCE(enviado_para_cliente_em, CURRENT_TIMESTAMP),
       programado_pagamento_em = COALESCE(programado_pagamento_em, CURRENT_TIMESTAMP), atualizado_em = CURRENT_TIMESTAMP
     WHERE id = ? AND status = 'aprovado' AND reembolso_caixa_share = 0`).bind(envio.vencimento, reportId))
   try {
     await db.batch(statements)
   } catch (error) {
-    const atual = await db.prepare('SELECT status FROM relatorio_despesa_viagem WHERE id = ?')
-      .bind(reportId).first<{ status: string }>()
-    if (atual?.status !== 'enviado_cliente') throw error
+    const atual = await db.prepare('SELECT status, programado_pagamento_em FROM relatorio_despesa_viagem WHERE id = ?')
+      .bind(reportId).first<{ status: string; programado_pagamento_em: string | null }>()
+    if (atual?.status !== 'enviado_cliente' && !(envio.prepararEmail && atual?.programado_pagamento_em)) throw error
   }
 }
 
@@ -565,7 +640,7 @@ export async function sincronizarRelatorioViagemFinanceiro(
 ): Promise<{ idempotent: boolean; destinos: Array<{ tipo: string; id: string }> }> {
   const { kind, rows } = await selectCotistas(db, report)
   if (kind === 'HOLDING') return reembolsarTripulantesPelaHolding(db, report, rows.find(row => row.socio_id === report.socio_id) || rows[0], userId)
-  if (report.reembolso_caixa_share === 0) return { idempotent: true, destinos: [] }
+  if (report.reembolso_caixa_share !== 1) return { idempotent: true, destinos: [] }
   const numeroVooId = text(report.numero_voo)
     ? (await db.prepare('SELECT id FROM solicitacoes_reserva_voo WHERE numero_voo = ?1 AND solicitacao_origem_id IS NULL LIMIT 1').bind(text(report.numero_voo)).first<{ id: string }>())?.id || null
     : null
