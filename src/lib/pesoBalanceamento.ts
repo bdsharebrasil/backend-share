@@ -29,7 +29,7 @@ export type WeightConfiguration = Record<string, unknown> & {
 }
 
 export type WeightCalculationInput = {
-  passageiros: string[]
+  numero_passageiros: number
   itens_carregamento: LoadItem[]
   fuel_kg: unknown
   fuel_litros: unknown
@@ -51,16 +51,14 @@ export type WeightCalculation = {
   envelope_zero_combustivel_ok: boolean
 }
 
-export function validarNomesPassageiros(value: unknown, numeroPassageiros: number): { ok: true; nomes: string[] } | { ok: false; error: string } {
-  if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 0) return { ok: false, error: 'numero_passageiros_invalido' }
-  if (!Array.isArray(value) || value.length !== numeroPassageiros) return { ok: false, error: 'passageiros_quantidade_invalida' }
-  const nomes = value.map((nome) => typeof nome === 'string' ? nome.trim() : '')
-  if (nomes.some((nome) => !nome)) return { ok: false, error: 'passageiros_nome_obrigatorio' }
-  return { ok: true, nomes }
+export function quantidadePassageirosFicha(valor: unknown): number | null {
+  if (typeof valor !== 'number' && (typeof valor !== 'string' || !valor.trim())) return null
+  const quantidade = Number(valor)
+  return Number.isInteger(quantidade) && quantidade >= 0 && quantidade <= 50 ? quantidade : null
 }
 
 export function validarPassageirosAgendamento(value: unknown, quantidade: number): { ok: true; nomes: string[] } | { ok: false; error: string } {
-  if (!Number.isInteger(quantidade) || quantidade < 1 || quantidade > 50) return { ok: false, error: 'numero_passageiros_invalido' }
+  if (quantidadePassageirosFicha(quantidade) === null) return { ok: false, error: 'numero_passageiros_invalido' }
   if (!Array.isArray(value) || value.some(nome => typeof nome !== 'string' || nome.trim().length > 120)) {
     return { ok: false, error: 'passageiros_nome_invalido' }
   }
@@ -151,20 +149,22 @@ export function calcularPesoBalanceamento(config: WeightConfiguration, input: We
   const envelope = parseEnvelope(config.envelope_pontos_json)
   if (!envelope) return { ok: false, error: 'envelope_peso_nao_configurado', detail: 'A configuração aprovada precisa conter um envelope com pelo menos três pontos em peso_kg × cg_estacao.' }
 
+  const ehPassageiro = (item: LoadItem) => String(item?.categoria ?? "").trim().toLowerCase() === "passageiro"
+  let indicePassageiro = 0
   const itens = input.itens_carregamento.filter((item) => String(item?.categoria ?? '').trim().toLowerCase() !== 'combustivel' && String(item?.descricao ?? '').trim().toLocaleLowerCase('pt-BR') !== 'combustível')
+    .map(item => {
+      if (!ehPassageiro(item)) return item
+      indicePassageiro++
+      return { ...item, descricao: String(item.descricao ?? '').trim() || `Passageiro ${indicePassageiro}` }
+    })
   if (!itens.length) return { ok: false, error: 'itens_carregamento_invalidos', detail: 'Informe um item de carga para cada passageiro, com peso positivo e braço válido.' }
   if (itens.some((item) => !String(item?.descricao ?? '').trim() || !numeroPositivo(item?.peso_kg ?? item?.peso) || numeroEstacao(item?.braco) === null)) {
     return { ok: false, error: 'itens_carregamento_invalidos', detail: 'Cada passageiro e item carregado precisa de descrição, peso positivo e braço/estação válido.' }
   }
 
-  const cargasPassageiros = itens.filter((item) => String(item?.categoria ?? '').trim().toLocaleLowerCase('pt-BR') === 'passageiro')
-  const passageirosPendentes = [...input.passageiros]
-  for (const item of cargasPassageiros) {
-    const index = passageirosPendentes.findIndex((nome) => nome.toLocaleLowerCase('pt-BR') === String(item.descricao ?? '').trim().toLocaleLowerCase('pt-BR'))
-    if (index < 0) return { ok: false, error: 'carga_passageiros_incompativel', detail: 'Cada item da categoria passageiro deve corresponder a um nome da solicitação.' }
-    passageirosPendentes.splice(index, 1)
+  if (quantidadePassageirosFicha(input.numero_passageiros) !== itens.filter(ehPassageiro).length) {
+    return { ok: false, error: 'carga_passageiros_incompleta', detail: 'Informe exatamente um item de carga por passageiro informado no agendamento.' }
   }
-  if (passageirosPendentes.length || cargasPassageiros.length !== input.passageiros.length) return { ok: false, error: 'carga_passageiros_incompleta', detail: 'Informe exatamente um item de carga da categoria passageiro para cada nome da solicitação.' }
 
   const pesoVazio = numeroPositivo(config.peso_vazio_padrao)
   const bracoVazio = numeroEstacao(config.braco_cg_padrao)

@@ -95,7 +95,8 @@ test('aeronave compartilhada não duplica o mesmo sinal entre dois agendamentos'
   assert.deepEqual(selecionarAgendamentosParaRastreio(itens, t0).map(i => i.id), ['atual', 'outra'])
 })
 
-test('o cron grava o trecho de hoje no voo original sem consultar os aeródromos do mapa', async () => {
+test('o cron grava o trecho de hoje no voo original sem consultar os aeródromos do mapa', async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-12T01:30:00Z") })
   const { db, sqlite } = banco()
   sqlite.exec(`
     CREATE TABLE solicitacoes_reserva_voo (id TEXT, numero_voo TEXT, status TEXT, excluida_em TEXT, aeronave_id TEXT,
@@ -108,8 +109,8 @@ test('o cron grava o trecho de hoje no voo original sem consultar os aeródromos
     CREATE TABLE tripulacao_freelancer (id TEXT, nome_completo TEXT);
     INSERT INTO aeronave VALUES ('a', 'PT-ZZA', 'Cheyenne II');
     INSERT INTO solicitacoes_reserva_voo (id, status, aeronave_id, origem, destino, data_agendada, dias_duracao, solicitacao_origem_id)
-    VALUES ('operacao', 'aprovada', 'a', 'SBBH', 'SBSP', date('now', '-3 hours', '-2 days'), 1, NULL),
-      ('novo-trecho', 'aprovada', 'a', 'SBSP', 'SBBH', date('now', '-3 hours'), 1, 'operacao');
+    VALUES ('operacao', 'aprovada', 'a', 'SBBH', 'SBSP', '2026-11-09', 1, NULL),
+      ('novo-trecho', 'aprovada', 'a', 'SBSP', 'SBBH', '2026-11-11', 1, 'operacao');
   `)
   const fetchAnterior = globalThis.fetch
   globalThis.fetch = async () => Response.json({ ac: [{ hex: 'ABC921', r: 'PT-ZZA', lat: -15, lon: -56, alt_baro: 8000, seen_pos: 5 }] })
@@ -130,7 +131,8 @@ test('operação com horários registrados tem prioridade mesmo com outra reserv
   assert.deepEqual(selecionarAgendamentosParaRastreio(ativos, t0).map(i => i.id), ['em-voo'])
 })
 
-test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e mantém histórico depois de encerrado', async () => {
+test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e mantém histórico depois de encerrado', async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-12T01:30:00Z") })
   const { db, sqlite } = banco()
   sqlite.exec(`
     CREATE TABLE solicitacoes_reserva_voo (id TEXT, numero_voo TEXT, status TEXT, excluida_em TEXT, status_antes_exclusao TEXT, aeronave_id TEXT, origem TEXT, destino TEXT, data_agendada TEXT, horario_previsto_agendamento TEXT, dias_duracao INTEGER, socio_id TEXT, cliente_id TEXT, piloto_id TEXT, copiloto_id TEXT, criado_em TEXT, solicitacao_origem_id TEXT);
@@ -141,9 +143,9 @@ test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e
     CREATE TABLE tripulacao_freelancer (id TEXT, nome_completo TEXT);
     CREATE TABLE aerodromo (designativo_icao TEXT, coordenadas TEXT);
     INSERT INTO aeronave VALUES ('a', 'PT-ZXY', 'Cheyenne II');
-    INSERT INTO solicitacoes_reserva_voo (id, status, aeronave_id, data_agendada, dias_duracao) VALUES ('sem-horarios', 'aprovada', 'a', date('now'), 1);
+    INSERT INTO solicitacoes_reserva_voo (id, status, aeronave_id, data_agendada, dias_duracao) VALUES ('sem-horarios', 'aprovada', 'a', '2026-11-11', 1);
     INSERT INTO solicitacoes_reserva_voo (id, status, aeronave_id, data_agendada, dias_duracao, solicitacao_origem_id)
-      VALUES ('trecho-confirmado', 'aprovada', 'a', date('now'), 1, 'sem-horarios');
+      VALUES ('trecho-confirmado', 'aprovada', 'a', '2026-11-11', 1, 'sem-horarios');
   `)
   const fetchAnterior = globalThis.fetch
   const igualdadeAnterior = crypto.subtle.timingSafeEqual
@@ -166,7 +168,7 @@ test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e
     const live = await mobile.json()
     assert.equal(live.rastreio_status, 'ao_vivo')
     assert.equal(live.rastreio.matricula, 'PTZXY')
-    assert.ok(Date.now() - Date.parse(live.observado_em) < 30000)
+    assert.equal(live.observado_em, "2026-11-12T01:29:55.000Z")
     sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'encerrada'")
     const ended = await rastreioRoutes.request('/api/colaborador/meus-voos/sem-horarios/acompanhamento', { headers: { 'x-internal-token': 'teste-rastreio' } }, env)
     assert.equal((await ended.json()).rastreio, null, 'voo encerrado hoje não recebe sinal de outra operação')
@@ -182,7 +184,7 @@ test('agendamento aprovado sem jornada e sem hex entra ao vivo pela matrícula e
     const detectadoSemReserva = await carregarVoosRastreio(env)
     assert.equal(detectadoSemReserva.length, 1)
     assert.equal(detectadoSemReserva[0].sem_agendamento, true, 'a posição ADS-B mantém a aeronave visível mesmo após o voo ser encerrado')
-    sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'excluida', status_antes_exclusao = 'encerrada', excluida_em = CURRENT_TIMESTAMP, data_agendada = date('now')")
+    sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'excluida', status_antes_exclusao = 'encerrada', excluida_em = '2026-11-12T01:20:00Z', data_agendada = '2026-11-11'")
     const detectadoAposExclusao = await carregarVoosRastreio(env)
     assert.equal(detectadoAposExclusao.length, 1, 'a exclusão da reserva não esconde uma aeronave que o radar ainda detecta')
     assert.equal(detectadoAposExclusao[0].sem_agendamento, true)
@@ -208,7 +210,8 @@ test('somente o corte da última perna encerra o acompanhamento no painel', () =
   assert.equal(vooFinalizadoPorCorte([{ horario_corte: null, status: 'cortado' }]), true)
 })
 
-test('painel resolve nome dos autores e deixa de exibir voo cortado, mantendo o histórico', async () => {
+test('painel resolve nome dos autores e deixa de exibir voo cortado, mantendo o histórico', async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-11-12T01:30:00Z") })
   const { db, sqlite } = banco()
   sqlite.exec(`
     CREATE TABLE solicitacoes_reserva_voo (
@@ -236,13 +239,13 @@ test('painel resolve nome dos autores e deixa de exibir voo cortado, mantendo o 
     INSERT INTO user_profiles VALUES ('u1', 'Carlos', 'Carlos Silva'), ('u2', ' ', 'Maria Souza');
     INSERT INTO solicitacoes_reserva_voo
       (id, numero_voo, status, aeronave_id, data_agendada, dias_duracao, origem, destino)
-      VALUES ('voo-com-pernas', 'V-001', 'decolado', 'a', date('now'), 1, 'SIAQ', 'SJ39');
-    INSERT INTO jornadas_voo VALUES ('j1', 'voo-com-pernas', NULL, 1, CURRENT_TIMESTAMP, NULL, NULL, 'em_solo');
+      VALUES ('voo-com-pernas', 'V-001', 'decolado', 'a', '2026-11-11', 1, 'SIAQ', 'SJ39');
+    INSERT INTO jornadas_voo VALUES ('j1', 'voo-com-pernas', NULL, 1, '2026-11-12T01:20:00Z', NULL, NULL, 'em_solo');
     INSERT INTO pernas_jornada_voo
       (id, jornada_id, numero, origem, destino, status, horario_ac, horario_dep, horario_pouso, horario_corte, horario_ac_user_id, horario_dep_user_id, horario_pouso_user_id, horario_corte_user_id)
       VALUES
-      ('p1', 'j1', 1, 'SIAQ', 'SJ39', 'cortado', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, 'u1', 'u1', 'u1', 'u1'),
-      ('p2', 'j1', 2, 'SJ39', 'SIAQ', 'em_solo', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, 'u1', 'u2', 'u2', NULL);
+      ('p1', 'j1', 1, 'SIAQ', 'SJ39', 'cortado', '2026-11-12T01:20:00Z', '2026-11-12T01:20:00Z', '2026-11-12T01:20:00Z', '2026-11-12T01:20:00Z', 'u1', 'u1', 'u1', 'u1'),
+      ('p2', 'j1', 2, 'SJ39', 'SIAQ', 'em_solo', '2026-11-12T01:20:00Z', '2026-11-12T01:20:00Z', '2026-11-12T01:20:00Z', NULL, 'u1', 'u2', 'u2', NULL);
   `)
   const fetchAnterior = globalThis.fetch
   const igualdadeAnterior = crypto.subtle.timingSafeEqual
@@ -261,15 +264,22 @@ test('painel resolve nome dos autores e deixa de exibir voo cortado, mantendo o 
     assert.equal(voos[0].pernas[1].horario_dep_usuario_nome, 'Maria Souza')
     assert.equal(voos[0].pernas[1].horario_pouso_usuario_nome, 'Maria Souza')
 
-    sqlite.exec("UPDATE pernas_jornada_voo SET horario_corte = CURRENT_TIMESTAMP, horario_corte_user_id = 'u2', status = 'cortado' WHERE id = 'p2'")
+    sqlite.exec("UPDATE pernas_jornada_voo SET horario_corte = '2026-11-12T01:20:00Z', horario_corte_user_id = 'u2', status = 'cortado' WHERE id = 'p2'")
     const terminado = await rastreioRoutes.request('/api/interno/voos-em-operacao', { headers: { 'x-internal-token': 'teste-rastreio' } }, env)
     assert.equal(terminado.status, 200)
     assert.equal((await terminado.json()).voos.length, 0, 'o voo cortado não fica no acompanhamento')
 
+    sqlite.exec(`
+      UPDATE jornadas_voo SET status = 'encerrada' WHERE id = 'j1';
+      INSERT INTO jornadas_voo VALUES ('j2', 'voo-com-pernas', NULL, 2, '2026-11-13T13:00:00Z', NULL, NULL, 'encerrada');
+      INSERT INTO pernas_jornada_voo (id, jornada_id, numero, origem, destino, status, horario_ac, horario_dep, horario_pouso, horario_corte)
+        VALUES ('p3', 'j2', 1, 'SIAQ', 'SBBR', 'cortado', '2026-11-13T13:10:00Z', '2026-11-13T13:20:00Z', '2026-11-13T14:10:00Z', '2026-11-13T14:20:00Z');
+      UPDATE solicitacoes_reserva_voo SET status = 'encerrada' WHERE id = 'voo-com-pernas';
+    `)
     const historico = await rastreioRoutes.request('/api/interno/solicitacoes/voo-com-pernas/rastreio', { headers: { 'x-internal-token': 'teste-rastreio' } }, env)
     assert.equal(historico.status, 200)
     const concluido = await historico.json()
-    assert.equal(concluido.pernas.length, 2, 'o histórico preserva as duas pernas')
+    assert.deepEqual(concluido.pernas.map(p => [p.id, p.jornada_numero, p.numero]), [['p1', 1, 1], ['p2', 1, 2], ['p3', 2, 1]])
     assert.ok(concluido.pernas[1].horario_corte)
     assert.equal(concluido.pernas[1].horario_corte_usuario_nome, 'Maria Souza')
   } finally {

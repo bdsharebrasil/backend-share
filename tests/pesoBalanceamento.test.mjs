@@ -5,7 +5,7 @@ import {
   erroConfiguracaoPeso,
   parseEnvelope,
   pontoDentroEnvelope,
-  validarNomesPassageiros,
+  quantidadePassageirosFicha,
   validarPassageirosAgendamento,
 } from '../src/lib/pesoBalanceamento.ts'
 
@@ -22,18 +22,16 @@ const config = (envelope = [
   numero_relatorio_pesagem: 'PES-001', responsavel_tecnico: 'Responsável técnico',
 })
 const input = (overrides = {}) => ({
-  passageiros: ['Ana'],
+  numero_passageiros: 1,
   itens_carregamento: [{ descricao: 'Ana', categoria: 'passageiro', peso_kg: 100, braco: 4 }],
   fuel_kg: 200, fuel_litros: 250, fuel_braco: 3,
   consumo_estimado_combustivel_kg: 100,
   ...overrides,
 })
 
-test('valida nomes não vazios e exatamente a quantidade solicitada', () => {
-  assert.deepEqual(validarNomesPassageiros([' Ana '], 1), { ok: true, nomes: ['Ana'] })
-  assert.equal(validarNomesPassageiros(['Ana', 'Bia'], 1).error, 'passageiros_quantidade_invalida')
-  assert.equal(validarNomesPassageiros(['Ana'], 2).error, 'passageiros_quantidade_invalida')
-  assert.equal(validarNomesPassageiros(['   '], 1).error, 'passageiros_nome_obrigatorio')
+test('aceita zero explícito e rejeita quantidade ausente ou inválida', () => {
+  assert.equal(quantidadePassageirosFicha(0), 0)
+  for (const valor of [null, undefined, '', -1, 1.5, 51]) assert.equal(quantidadePassageirosFicha(valor), null)
 })
 
 test('agendamento aceita lista vazia ou parcial e preserva apenas nomes preenchidos', () => {
@@ -117,4 +115,16 @@ test('bloqueia configuração validada sem MAC, LEMAC e limites CG coerentes', (
   const incompleta = config()
   delete incompleta.mac_comprimento
   assert.equal(erroConfiguracaoPeso(incompleta), 'limites_cg_nao_configurados')
+})
+
+test('inclui o peso quando os nomes estão ausentes ou são parciais', () => {
+  const dados = input()
+  const resultado = calcularPesoBalanceamento(config(), input({
+    numero_passageiros: 2,
+    itens_carregamento: [...dados.itens_carregamento, { categoria: 'passageiro', peso_kg: 70, braco: 4 }],
+  }))
+  assert.equal(resultado.ok, true)
+  assert.equal(resultado.itens[1].descricao, 'Passageiro 2')
+  assert.equal(resultado.resultado.peso_sem_combustivel_kg, Number(config().peso_vazio_padrao) + 170)
+  assert.equal(calcularPesoBalanceamento(config(), input({ numero_passageiros: 2 })).error, 'carga_passageiros_incompleta')
 })

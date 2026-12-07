@@ -1,5 +1,5 @@
 import { coordenacao, ativo, podeEditar } from './ctmCoordenacao'
-import { calcularPesoBalanceamento, erroConfiguracaoPeso, parseEnvelope, parseNomesPassageiros, validarNomesPassageiros } from '../lib/pesoBalanceamento'
+import { calcularPesoBalanceamento, erroConfiguracaoPeso, parseEnvelope, parseNomesPassageiros, quantidadePassageirosFicha } from '../lib/pesoBalanceamento'
 import { Context, Hono } from 'hono'
 import { extractSupabaseUserId, requireFlightCrewOrOperationsWriteAccess, requireFlightOperationAccess, requireShareInternal, shareBrasilUser } from '../lib/auth'
 import { validateWorkerSchema } from '../lib/schema'
@@ -360,15 +360,15 @@ ctmRoutes.post('/api/interno/agendamento/:id/peso-balanceamento', async c => {
   const configuracao = await db.prepare('SELECT * FROM ctm_peso_balanceamento WHERE aeronave_id = ?1 ORDER BY atualizado_em DESC LIMIT 1').bind(reserva.aeronave_id).first<any>()
   let finalizacao: { configuracao: any; pesoVazio: number; momentoVazio: number; fuelKg: number; fuelLitros: number | null; fuelArm: number; fuelMomento: number; resultado: any; itens: any[] } | null = null
   if (status === 'FINALIZADA') {
-    const passageirosResultado = validarNomesPassageiros(parseNomesPassageiros(reserva.passageiros_json), Number(reserva.numero_passageiros || 0))
-    if (!passageirosResultado.ok) return c.json({ error: 'passageiros_solicitacao_invalidos', detail: 'A solicitação deve conter exatamente um nome não vazio para cada passageiro.' }, 409)
+    const quantidade = quantidadePassageirosFicha(reserva.numero_passageiros)
+    if (quantidade === null) return c.json({ error: 'numero_passageiros_invalido', detail: 'Informe a quantidade de passageiros na edição do agendamento.' }, 409)
     const erroConfig = erroConfiguracaoPeso(configuracao)
     if (erroConfig) return c.json({ error: erroConfig, detail: 'A aeronave precisa de configuração validada com limites positivos, envelope AFM/manual de ao menos três pontos e evidências de pesagem, relatório e responsável técnico.' }, 409)
     if (body.peso_balanceamento_id && body.peso_balanceamento_id !== configuracao.id) return c.json({ error: 'configuracao_aeronave_invalida' }, 400)
     const rawPlannedFuelBurn = body.snapshot_limites?.consumo_estimado_combustivel_kg
     if (rawPlannedFuelBurn === null || rawPlannedFuelBurn === undefined || String(rawPlannedFuelBurn).trim() === '') return c.json({ error: 'consumo_previsto_obrigatorio', detail: 'Informe o consumo estimado de combustível até o pouso.' }, 400)
     const calculation = calcularPesoBalanceamento(configuracao, {
-      passageiros: passageirosResultado.nomes,
+      numero_passageiros: quantidade,
       itens_carregamento: itens,
       fuel_kg: body.fuel_kg,
       fuel_litros: body.fuel_litros,

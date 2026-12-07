@@ -214,7 +214,8 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
   const jornadaDisponivel = await jornadaOperacionalDisponivel(db)
   const statusSql = statusAgendamentoComJornadaSql(jornadaDisponivel)
 
-  const hoje = "date('now', '-3 hours')"
+  const agora = Date.now()
+  const hoje = "date(?1, '-3 hours')"
   const naData = (alias: 's' | 'v') => `date(${alias}.data_agendada) <= ${hoje}
     AND date(${alias}.data_agendada, '+' || (max(COALESCE(${alias}.dias_duracao, 1), 1) - 1) || ' days') >= ${hoje}`
   const pernasAindaEmOperacao = jornadaDisponivel ? `OR EXISTS (
@@ -223,13 +224,13 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     WHERE j.solicitacao_id = s.id AND j.jornada_principal_id IS NULL
       AND lower(trim(j.status)) NOT IN ('encerrada', 'cancelada')
       AND p.horario_corte IS NULL AND lower(trim(p.status)) NOT IN ('cortado', 'cancelada')
-      AND datetime(COALESCE(p.horario_pouso, p.horario_dep, p.horario_ac)) >= datetime('now', '-36 hours')
+      AND datetime(COALESCE(p.horario_pouso, p.horario_dep, p.horario_ac)) >= datetime(?1, '-36 hours')
   )` : ''
   const rows = await db.prepare(`
     WITH base AS (
       SELECT s.*, ${statusSql} AS status_calc
       FROM solicitacoes_reserva_voo s
-      WHERE ${solicitacaoId ? 's.id = ?1' : 's.solicitacao_origem_id IS NULL AND s.excluida_em IS NULL'}
+      WHERE ${solicitacaoId ? 's.id = ?2' : 's.solicitacao_origem_id IS NULL AND s.excluida_em IS NULL'}
     )
     SELECT s.id, s.numero_voo, s.solicitacao_origem_id, v.id AS vinculado_hoje, CASE WHEN ${naData('s')} THEN 1 ELSE 0 END AS agendamento_hoje,
       v.origem AS origem_vinculada, v.destino AS destino_vinculado, v.horario_previsto_agendamento AS horario_vinculado,
@@ -254,7 +255,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     LEFT JOIN tripulacao_freelancer fc ON fc.id = s.copiloto_id
     ${solicitacaoId ? '' : `WHERE s.status_calc IN ('aprovada', 'decolado', 'acionado', 'em_solo', 'em solo', 'pousado')
       AND ((${naData('s')}) OR v.id IS NOT NULL ${pernasAindaEmOperacao})`}
-    ORDER BY s.criado_em DESC`).bind(...(solicitacaoId ? [solicitacaoId] : [])).all<any>()
+    ORDER BY s.criado_em DESC`).bind(new Date(agora).toISOString(), ...(solicitacaoId ? [solicitacaoId] : [])).all<any>()
 
   const itens = rows.results || []
   const idsOperacao = itens.map((item) => item.solicitacao_origem_id || item.id)
@@ -284,7 +285,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       return { ...item, status_bruto: 'aprovada', horario_previsto_agendamento: item.horario_vinculado }
     }
     return item
-  }))
+  }), agora)
   const alvosRastreio = solicitacaoId ? emVoo : [...emVoo, ...aeronavesRegistradas]
   const { posicoes, disponivel } = await buscarResultadoPosicoes({
     hex: [...new Set(alvosRastreio.map((item) => item.icao_hex).filter(Boolean))],
@@ -325,7 +326,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     const destino = pernaAtual?.destino || icao(rotaVinculada ? item.destino_vinculado : item.destino) || null
 
     return {
-      id: item.id as string, sem_agendamento: false, data_agendada: item.data_agendada, status_agendamento: item.status_bruto, numero_voo: item.numero_voo || null, status, aeronave_id: item.aeronave_id || null,
+      id: item.id as string, sem_agendamento: false, agendamento_hoje: item.agendamento_hoje === 1, data_agendada: item.data_agendada, status_agendamento: item.status_bruto, numero_voo: item.numero_voo || null, status, aeronave_id: item.aeronave_id || null,
       matricula_registro: item.matricula_registro || null, modelo: item.modelo || null, icao_hex: item.icao_hex || null,
       // rota da PERNA ATUAL (a da solicitação só entra se ainda não há perna)
       origem, destino,
@@ -349,7 +350,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     if (!rastreio || rastreio.visto_ha_s === null || rastreio.visto_ha_s < 0 || rastreio.visto_ha_s > LIMITE_SINAL_S) return []
     const status = rastreio.no_solo ? 'em_solo' : rastreio.visto_ha_s <= 30 ? 'em_voo' : 'aguardando'
     return [{
-      id: `adsb:${aeronave.id}`, sem_agendamento: true, data_agendada: null, status_agendamento: null,
+      id: `adsb:${aeronave.id}`, sem_agendamento: true, agendamento_hoje: false, data_agendada: null, status_agendamento: null,
       numero_voo: rastreio.callsign || null, status, aeronave_id: aeronave.id,
       matricula_registro: aeronave.matricula_registro, modelo: aeronave.modelo || null, icao_hex: aeronave.icao_hex || null,
       origem: null, destino: null, origem_coord: null, destino_coord: null,
@@ -421,7 +422,7 @@ rastreioRoutes.get('/api/colaborador/meus-voos/:id/acompanhamento', async c => {
   if (!voo) return c.json({ error: 'Voo não encontrado.' }, 404)
   const agora = Date.now(), dep = Date.parse(voo.perna_atual?.horario_dep || '')
   const atual = !['encerrada','concluida','concluido','cancelada','cancelado','excluida'].includes(String(voo.status_agendamento || '').toLowerCase()) && !vooFinalizadoPorCorte(voo.pernas) && (
-    String(voo.data_agendada).slice(0, 10) === new Date(agora).toISOString().slice(0,10)
+    voo.agendamento_hoje
     || (Number.isFinite(dep) && dep <= agora && agora - dep < 36 * 3600_000))
   let posicao: PosicaoAeronave | null = null
   let indisponivel = false
