@@ -19,16 +19,17 @@ const settleReceivable = kernel.slice(
 test("NF de saída persiste número, URL e fornecedor no lançamento Share e usa fluxo RECEITA", () => {
   assert.match(notas, /numero_nf: numero/);
   assert.match(notas, /url_nf: dadosNota\.arquivoPdfUrl/);
-  assert.match(issueRevenue, /fornecedor_nome: notaFiscalSaida \? 'SHARE BRASIL'/);
-  assert.match(issueRevenue, /fluxo: notaFiscalSaida \? 'RECEITA' : 'ENTRADA'/);
-  assert.match(issueRevenue, /escopo_financeiro: notaFiscalSaida \? 'FINANCEIRO' : escopo/);
+  assert.match(issueRevenue, /fornecedor_nome: documentoSaida \? 'SHARE BRASIL'/);
+  assert.match(issueRevenue, /fluxo: documentoSaida \? 'RECEITA' : 'ENTRADA'/);
+  assert.match(issueRevenue, /const escopo = escopoFinanceiro\(command\)/);
+  assert.match(issueRevenue, /escopo_financeiro: escopo/);
   assert.match(issueRevenue, /numero_nf: nullableText\(command\.numero_nf\)/);
   assert.match(issueRevenue, /url_nf: nullableText\(command\.url_nf\)/);
 });
 
 test("espelho e rateio de despesa da NF ficam EM_ABERTO com percentual societário do cotista", () => {
-  assert.match(issueRevenue, /percentual_sociedade: notaFiscalSaida \? \(context\?\.percentualSociedade \?\? 100\) : 100/);
-  assert.match(issueRevenue, /status: notaFiscalSaida \? 'EM_ABERTO'/);
+  assert.match(issueRevenue, /percentual_sociedade: context\?\.percentualSociedade \?\? 100/);
+  assert.match(issueRevenue, /status: reciboSaida \? 'EM_ABERTO' : 'PAGO_DIRETAMENTE'/);
   assert.match(issueRevenue, /email_enviado_em: null/);
 });
 
@@ -46,7 +47,7 @@ test("baixa da conta a receber atualiza rateio_hold e movimento Holding", () => 
   assert.match(settleReceivable, /updateStatement\(db, schema, rateioTable/);
   assert.match(settleReceivable, /updateStatement\(db, schema, 'movimentos_holding'/);
   assert.match(settleReceivable, /status: allPaid \? 'PAGO' : 'EM_ABERTO'/);
-  assert.match(settleReceivable, /origem_id = \?\) AND tipo_caixa = 'CLIENTE'/);
+  assert.match(settleReceivable, /const client = rateioLancamentoId && rateioLancamentoId !== shareId \? \{ id: rateioLancamentoId \} : null/);
 });
 
 test("baixa de holding valida a saída e marca pagamento direto somente para CONTA_COTISTA", () => {
@@ -60,9 +61,11 @@ test("baixa de holding valida a saída e marca pagamento direto somente para CON
 test("baixa de NF/recibo encontra rateio CLIENTE e grava pagamento direto", () => {
   assert.match(settleReceivable, /const documentoSaida = \['NF_SAIDA', 'RECIBO_SAIDA'\]/);
   assert.match(settleReceivable, /SELECT id FROM lancamentos WHERE origem_id = \? AND tipo_caixa = 'CLIENTE'/);
-  assert.match(settleReceivable, /nullableText\(lancamentoClienteSaida\?\.id\) \?\? shareId/);
-  assert.match(settleReceivable, /pago_diretamente: 1/);
-  assert.match(settleReceivable, /url_doc: nullableText\(lastPayment\.comprovante_url/);
+  assert.match(settleReceivable, /const rateioLancamentoId = reimbursement[\s\S]*?: resolved\.lancamentoId/);
+  assert.match(settleReceivable, /const shareId = resolved\.shareLancamentoId \?\? nullableText\(row\.lancamentos_id \?\? row\.lancamento_id\)/);
+  assert.match(settleReceivable, /const client = rateioLancamentoId && rateioLancamentoId !== shareId/);
+  assert.match(settleReceivable, /pago_diretamente: holdingSaida \? \(paymentForRateio\.saida_pagamento === 'CONTA_COTISTA' \? 1 : 0\) : 1/);
+  assert.match(settleReceivable, /url_doc: nullableText\(paymentForRateio\.comprovante_url/);
   assert.match(settleReceivable, /status: 'PAGO'/);
   assert.match(settleReceivable, /status: 'PAGO',\s*data_pagamento: lastDate/);
 });

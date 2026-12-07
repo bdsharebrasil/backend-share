@@ -62,7 +62,7 @@ function banco() {
       data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, categoria_id TEXT REFERENCES categoria_movimentacao_cliente(id), categoria_nome TEXT,
       subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT,
       periodicidade TEXT CHECK(periodicidade IN ('ÚNICO','EVENTUAL','MENSAL','BIMESTRAL','TRIMESTRAL','SEMESTRAL','ANUAL','A CADA 50 H','A CADA 100 H')),
-      tipo_rateio TEXT NOT NULL CHECK(tipo_rateio IN ('FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','EXTRA')),
+      tipo_rateio TEXT NOT NULL CHECK(tipo_rateio IN ('FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','EXTRA')),
       percentual_sociedade REAL, percentual_uso REAL, valor_total_centavos INTEGER NOT NULL CHECK(valor_total_centavos > 0),
       valor_rateado_centavos INTEGER NOT NULL CHECK(valor_rateado_centavos > 0), valor_pago_real_centavos INTEGER NOT NULL DEFAULT 0 CHECK(valor_pago_real_centavos >= 0),
       pago_por TEXT, pago_diretamente INTEGER DEFAULT 0 CHECK(pago_diretamente IN (0,1)),

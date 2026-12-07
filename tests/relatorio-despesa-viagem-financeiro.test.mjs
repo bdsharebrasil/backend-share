@@ -301,9 +301,11 @@ test("rateio por voo e por hora usam as bases confirmadas, com centavos exatos",
   assert.deepEqual(valores("FIXO", {}), [50001, 50000]);
   assert.deepEqual(valores("VARIAVEL_POR_VOO", { a: 6, b: 4 }), [60001, 40000]);
   assert.deepEqual(valores("VARIAVEL_POR_HORA", { a: 1.5, b: 2.5 }), [37500, 62501]);
+  assert.deepEqual(valores("VARIAVEL_POR_USO", { a: 50, b: 50 }), [50001, 50000]);
   assert.deepEqual(valores("EXTRA", { a: 80, b: 20 }), [80001, 20000]);
   assert.deepEqual(valores("VARIAVEL_POR_VOO", {}, true), [100001]);
   assert.throws(() => valores("VARIAVEL_POR_VOO", {}), /base_rateio_incompleta/);
   assert.throws(() => valores("EXTRA", { a: 60 }), /base_rateio_incompleta/);
+  assert.throws(() => valores("VARIAVEL_POR_USO", { a: 50, b: 49 }), /base_rateio_incompleta/);
   assert.throws(() => valores("VARIAVEL_POR_HORA", { terceiro: 4 }), /cotista_inelegivel/);
 });

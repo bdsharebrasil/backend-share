@@ -5271,7 +5271,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
     const periodicidade = String(body.periodicidade || 'EVENTUAL').trim().toUpperCase()
     if (!PERIODICIDADES_RATEIO.includes(periodicidade as typeof PERIODICIDADES_RATEIO[number])) return c.json({ error: 'periodicidade_invalida' }, 400)
     const tipoRateio = String(body.tipo_rateio || 'VARIAVEL POR VOO').trim().toUpperCase().replace(/[\s-]+/g, '_')
-    if (!['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'EXTRA'].includes(tipoRateio)) return c.json({ error: 'tipo_rateio_invalido' }, 400)
+    if (!['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'VARIAVEL_POR_USO', 'EXTRA'].includes(tipoRateio)) return c.json({ error: 'tipo_rateio_invalido' }, 400)
     const report = await c.env.SHARE_DB.prepare('SELECT * FROM relatorio_despesa_viagem WHERE id = ?').bind(id).first<any>()
     if (!report) return c.notFound()
     if (!['aprovado', 'enviado_cliente'].includes(statusRelatorioViagem(report.status))) return c.json({ error: 'aguarde_aprovacao_de_todos_os_tripulantes' }, 409)

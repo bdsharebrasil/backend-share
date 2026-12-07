@@ -113,7 +113,7 @@ function escopoFinanceiro(command: Row): EscopoFinanceiro {
 }
 
 // Valores aceitos pelo CHECK de tipo_rateio em rateio_despesas e rateio_hold.
-const RATEIO_TYPES: readonly string[] = ['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'EXTRA']
+const RATEIO_TYPES: readonly string[] = ['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'VARIAVEL_POR_USO', 'EXTRA']
 // Nomes usados pelo frontend para "dividir igualmente"; no banco viram FIXO.
 const RATEIO_EQUAL_ALIASES: readonly string[] = [
   'TODOS', 'TODOS_COTISTAS', 'TODOS_OS_COTISTAS', 'IGUAL', 'IGUALMENTE',

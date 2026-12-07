@@ -134,7 +134,7 @@ export function calcularRateioDiretoRelatorio(
   if (pesos.some(({ base }) => !Number.isFinite(base) || base < 0) || !pesos.length) throw new Error('base_rateio_invalida')
   if (tipo === 'VARIAVEL_POR_VOO' && pesos.some(({ base }) => !Number.isInteger(base))) throw new Error('base_rateio_voos_deve_ser_inteira')
   const soma = pesos.reduce((valor, item) => valor + item.base, 0)
-  if (soma <= 0 || (['FIXO', 'EXTRA'].includes(tipo) && Math.abs(soma - 100) > 0.05)) throw new Error('base_rateio_incompleta')
+  if (soma <= 0 || (['FIXO', 'VARIAVEL_POR_USO', 'EXTRA'].includes(tipo) && Math.abs(soma - 100) > 0.05)) throw new Error('base_rateio_incompleta')
   return allocate(total, pesos.map(({ row, base }) => ({ ...row, percentual_sociedade: base })).filter(row => row.percentual_sociedade > 0))
     .map(linha => ({ ...linha, percentual_sociedade: elegiveis.find(row => row.id === linha.id)?.percentual_sociedade ?? null }))
 }

@@ -32,7 +32,7 @@ export function obterClassificacaoNatureza(registro: Record<string, unknown>): C
   if (informada !== undefined) {
     const natureza = normalizar(informada);
     if (["FIXO", "CUSTO FIXO"].includes(natureza)) return { grupo: "fixos", origem: "informada" };
-    if (["VARIAVEL", "VARIAVEL POR HORA", "VARIAVEL POR VOO"].includes(natureza)) return { grupo: "variaveis", origem: "informada" };
+    if (["VARIAVEL", "VARIAVEL POR HORA", "VARIAVEL POR VOO", "VARIAVEL POR USO"].includes(natureza)) return { grupo: "variaveis", origem: "informada" };
     if (["EXTRA", "CUSTO EXTRA"].includes(natureza)) return { grupo: "extras", origem: "informada" };
     return { grupo: "naoClassificados", origem: "nao_informada" };
   }
@@ -78,4 +78,3 @@ export function projetarCustoPeriodo(total: CustoPeriodo, horasRegistradas: numb
     custoHora: fixoHora + variavelHora + extraHora,
     custoMensal: fixoMensal + (total.variaveis + total.extras) / horasRegistradas * horasProjetadas };
 }
-

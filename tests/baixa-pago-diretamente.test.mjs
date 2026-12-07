@@ -22,8 +22,8 @@ const settleCotista = kernel.slice(
 
 test("baixa conciliada identifica receita do caixa Share e marca os rateios como pagos diretamente", () => {
   assert.match(settleReceivable, /const isShareRevenue = upper\(shareLancamento\?\.tipo_caixa\) === 'SHARE'\s*&& \['ENTRADA', 'RECEITA'\]\.includes\(upper\(shareLancamento\?\.fluxo\)\)/);
-  assert.match(settleReceivable, /isShareRevenue && rateioColumns\?\.has\('pago_diretamente'\) \? \{ pago_diretamente: 1 \} : \{\}/);
-  assert.match(settleReceivable, /isShareRevenue \? \{ pago_diretamente: 1 \} : \{\}/);
+  assert.match(settleReceivable, /rateioColumns\?\.has\('pago_diretamente'\) && \(holdingSaida \|\| isShareRevenue\)[\s\S]*pago_diretamente: holdingSaida \? \(paymentForRateio\.saida_pagamento === 'CONTA_COTISTA' \? 1 : 0\) : 1/);
+  assert.match(settleReceivable, /isShareRevenue \? \{ pago_diretamente: holdingSaida \? \(lastPayment\.saida_pagamento === 'CONTA_COTISTA' \? 1 : 0\) : 1 \} : \{\}/);
 });
 
 test("baixa simples marca pago_diretamente apenas para lançamento de receita no caixa Share", () => {

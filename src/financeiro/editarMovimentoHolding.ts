@@ -49,7 +49,7 @@ export async function editarMovimentoHolding(db: D1Database, id: string, body: R
   const rateios = (await db.prepare("SELECT * FROM rateio_hold WHERE movimento_id = ? AND status <> 'CANCELADO' ORDER BY id").bind(id).all<Row>()).results ?? []
   const linhasRateio = Array.isArray(body.rateios) ? body.rateios as Row[] : null
   const tipoRateio = body.tipo_rateio === undefined ? null : String(body.tipo_rateio ?? '').trim().toUpperCase()
-  if (tipoRateio && !['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'EXTRA'].includes(tipoRateio)) return falhar('Tipo de rateio inválido.')
+  if (tipoRateio && !['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'VARIAVEL_POR_USO', 'EXTRA'].includes(tipoRateio)) return falhar('Tipo de rateio inválido.')
   if (linhasRateio) {
     if (baixado || rateios.some(r => Number(r.valor_pago_real_centavos ?? 0) > 0)) return falhar('Não é possível alterar o rateio depois de qualquer pagamento confirmado.')
     if (!rateios.length || linhasRateio.length !== rateios.length) return falhar('A lista de sócios do rateio não corresponde ao lançamento.')
