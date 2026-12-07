@@ -1176,7 +1176,8 @@ app.get('/api/colaborador/folha-pagamento', async c => {
   if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
   try {
     const result = await c.env.SHARE_DB.prepare(`SELECT id, user_id, competencia_ano, competencia_mes, rotulo, tipo_pagamento,
-      valor_centavos, data_prevista, data_pagamento, status, comprovante_url, holerite_url, observacoes, criado_em
+      valor_centavos, data_prevista, data_pagamento, status, comprovante_url, holerite_url, observacoes, criado_em,
+      (SELECT json_group_array(json_object('id', c.id, 'url', c.url)) FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = pagamentos_folha.id) AS comprovantes_json
       FROM pagamentos_folha WHERE user_id = ?1 AND status <> 'CANCELADO'
       ORDER BY competencia_ano DESC, competencia_mes DESC, rotulo`).bind(colaborador.id).all<Record<string, any>>()
     const pagamentos = (result.results || []).map(row => {
@@ -1187,7 +1188,13 @@ app.get('/api/colaborador/folha-pagamento', async c => {
           return key ? `/api/colaborador/folha-pagamento/anexos?key=${encodeURIComponent(key)}` : null
         } catch { return null }
       }
-      return { ...row, holerite_url: arquivo(row.holerite_url), comprovante_url: arquivo(row.comprovante_url) }
+      let comprovantes: Array<{ id: string; url: string }> = []
+      try {
+        const parsed = row.comprovantes_json ? JSON.parse(String(row.comprovantes_json)) : []
+        if (Array.isArray(parsed)) comprovantes = parsed.filter(item => item && typeof item.id === 'string' && typeof item.url === 'string')
+      } catch { /* registros legados podem não ter coleção */ }
+      if (!comprovantes.length && row.comprovante_url) comprovantes = [{ id: `legado-${row.id}`, url: String(row.comprovante_url) }]
+      return { ...row, holerite_url: arquivo(row.holerite_url), comprovante_url: arquivo(row.comprovante_url), comprovantes: comprovantes.map(item => ({ ...item, url: arquivo(item.url) })).filter(item => item.url) }
     })
     return c.json({ pagamentos })
   } catch (error) {
@@ -1201,11 +1208,20 @@ app.get('/api/colaborador/folha-pagamento/anexos', async c => {
   const key = String(c.req.query('key') || '')
   const match = /^financeiro\/pagamentos-folha\/([A-Za-z0-9_-]+)\/(\d{4})\/(\d{2})\/([A-Za-z0-9_-]+)\/(?:holerite|comprovante)\/[A-Za-z0-9-]+\.(?:pdf|jpg|png|webp)$/.exec(key)
   if (!match || match[4] !== colaborador.id) return c.notFound()
-  const result = await c.env.SHARE_DB.prepare('SELECT holerite_url, comprovante_url FROM pagamentos_folha WHERE user_id = ?1 AND status <> \'CANCELADO\'').bind(colaborador.id).all<{ holerite_url: string | null; comprovante_url: string | null }>()
-  const pertenceAoPagamento = (result.results || []).some(row => [row.holerite_url, row.comprovante_url].some(value => {
+  const result = await c.env.SHARE_DB.prepare(`SELECT p.holerite_url, p.comprovante_url,
+    (SELECT json_group_array(json_object('url', c.url)) FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = p.id) AS comprovantes_json
+    FROM pagamentos_folha p WHERE p.user_id = ?1 AND p.status <> 'CANCELADO'`).bind(colaborador.id).all<{ holerite_url: string | null; comprovante_url: string | null; comprovantes_json: string | null }>()
+  const pertenceAoPagamento = (result.results || []).some(row => {
+    let urls: string[] = [row.holerite_url || '', row.comprovante_url || '']
+    try {
+      const docs = row.comprovantes_json ? JSON.parse(row.comprovantes_json) : []
+      if (Array.isArray(docs)) urls.push(...docs.map(doc => typeof doc?.url === 'string' ? doc.url : ''))
+    } catch { /* coleção ausente ou inválida */ }
+    return urls.some(value => {
     if (!value) return false
     try { return new URL(value, 'https://share-brasil.invalid').searchParams.get('key') === key } catch { return false }
-  }))
+    })
+  })
   if (!pertenceAoPagamento) return c.notFound()
   const bucket = c.env.SHARE_FILES || c.env.FILES
   if (!bucket) return c.json({ error: 'armazenamento_indisponivel' }, 503)

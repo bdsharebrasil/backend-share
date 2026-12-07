@@ -32,6 +32,7 @@ type PagamentoAtual = {
   conta_pagamento_id: string | null
   holerite_url: string | null
   comprovante_url: string | null
+  comprovantes_json: string | null
   holerite_dados_json: string | null
   observacoes: string | null
   idempotency_key: string | null
@@ -108,7 +109,9 @@ async function empresaDoHoleriteCorresponde(db: D1Database, empresaId: string, c
 }
 
 function queryPagamentos(empresaId: string, ano: number, mes: number) {
-  return `SELECT p.*, l.id AS lancamento_rh_id
+  return `SELECT p.*, l.id AS lancamento_rh_id,
+      (SELECT json_group_array(json_object('id', c.id, 'url', c.url))
+         FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = p.id) AS comprovantes_json
     FROM pagamentos_folha p
     LEFT JOIN lancamentos_financeiros_rh l ON l.origem_tipo = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id
     WHERE p.empresa_id = ? AND p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO'
@@ -152,7 +155,9 @@ function assinaturaDeArquivoValida(tipo: string, bytes: ArrayBuffer): boolean {
 
 async function carregarAtuais(db: D1Database, empresaId: string, payload: Pick<RegistrarPagamentoFolha, 'user_id' | 'ano' | 'mes'>): Promise<PagamentoAtual[]> {
   const result = await db.prepare(`
-    SELECT p.*, l.status AS lancamento_status
+    SELECT p.*, l.status AS lancamento_status,
+      (SELECT json_group_array(json_object('id', c.id, 'url', c.url))
+         FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = p.id) AS comprovantes_json
       FROM pagamentos_folha p
       LEFT JOIN lancamentos_financeiros_rh l ON l.origem_tipo = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id
      WHERE p.empresa_id = ? AND p.user_id = ? AND p.competencia_ano = ? AND p.competencia_mes = ?
@@ -184,6 +189,13 @@ function validarUrlAnexo(url: string | null, tipo: 'holerite' | 'comprovante', c
   return esperado.test(key)
 }
 
+function urlsComprovantes(json: string | null): string[] {
+  try {
+    const dados = json ? JSON.parse(json) : []
+    return Array.isArray(dados) ? dados.map(item => typeof item?.url === 'string' ? item.url : '').filter(Boolean).sort() : []
+  } catch { return [] }
+}
+
 pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
   const acesso = await autorizar(c)
   if ('resposta' in acesso) return acesso.resposta
@@ -200,7 +212,9 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
     if (empresaSolicitada && !opcoes.results?.some(e => e.id === empresaSolicitada)) return erro(c, 'empresa_folha_nao_autorizada', 403)
     const empresaId = empresaSolicitada || (opcoes.results?.length === 1 ? opcoes.results[0].id : null)
     const result = await db.prepare(`
-      SELECT p.*, l.id AS lancamento_rh_id
+      SELECT p.*, l.id AS lancamento_rh_id,
+        (SELECT json_group_array(json_object('id', c.id, 'url', c.url))
+           FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = p.id) AS comprovantes_json
         FROM pagamentos_folha p
         LEFT JOIN lancamentos_financeiros_rh l ON l.origem_tipo = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id
        WHERE p.competencia_ano = ? AND p.competencia_mes = ? AND p.status <> 'CANCELADO' AND p.empresa_id = ?
@@ -231,7 +245,9 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     const contexto = await validarColaboradorAtivo(db, payload.user_id, acesso.userId, payload.empresa_id)
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
     if (!(await verificarContaPagamento(db, payload.conta_pagamento_id))) return erro(c, 'conta_pagamento_invalida', 400)
-    if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload) || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)) return erro(c, 'url_de_anexo_invalida', 400)
+    if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload)
+      || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)
+      || (payload.comprovantes ?? []).some(item => !validarUrlAnexo(item.url, 'comprovante', contexto, payload))) return erro(c, 'url_de_anexo_invalida', 400)
     if (payload.holerite_dados && !identidadeHoleriteCorresponde(payload.holerite_dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
     if (payload.holerite_dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
 
@@ -245,6 +261,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         && row.data_prevista===(payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano,payload.mes))
         && row.conta_pagamento_id===payload.conta_pagamento_id && row.holerite_url===payload.holerite_url
         && row.comprovante_url===payload.comprovante_url && row.observacoes===payload.observacoes
+        && (payload.comprovantes === null || JSON.stringify(urlsComprovantes(row.comprovantes_json)) === JSON.stringify(payload.comprovantes.filter(doc => doc.rotulo === row.rotulo).map(doc => doc.url).sort()))
         && row.holerite_dados_json===(payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null)))
       if (replay) return c.json({ ok:true, pagamentos: (await db.prepare(queryPagamentos(contexto.empresaId,payload.ano,payload.mes)).bind(contexto.empresaId,payload.ano,payload.mes).all()).results ?? [], idempotent:true })
       return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
@@ -317,6 +334,14 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null,
         payload.status_pagamento === 'PAGO' ? acesso.userId : null, payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null,
       ))
+
+      if (payload.comprovantes !== null) {
+        statements.push(db.prepare('DELETE FROM pagamentos_folha_comprovantes WHERE pagamento_id = ?').bind(pagamentoId))
+        for (const comprovante of payload.comprovantes.filter(doc => doc.rotulo === item.rotulo)) {
+          statements.push(db.prepare(`INSERT INTO pagamentos_folha_comprovantes (id, pagamento_id, url, criado_por)
+            VALUES (?, ?, ?, ?)`).bind(crypto.randomUUID(), pagamentoId, comprovante.url, acesso.userId))
+        }
+      }
 
       const lancamentoId = await idDeterministicoPagamentoFolha(`rh|pagamento-folha|${pagamentoId}`)
       statements.push(db.prepare(`

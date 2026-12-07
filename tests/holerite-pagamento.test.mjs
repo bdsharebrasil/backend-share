@@ -48,6 +48,7 @@ function banco() {
       UNIQUE(empresa_id,user_id,ano,parcela));`)
   sqlite.exec('ALTER TABLE user_profiles ADD COLUMN cpf TEXT')
   sqlite.exec(readFileSync(new URL('../migrations/20261204_holerite_dados_folha.sql',import.meta.url),'utf8'))
+  sqlite.exec(readFileSync(new URL('../migrations/20261207_pagamentos_folha_comprovantes.sql',import.meta.url),'utf8'))
   const db={prepare(sql){let args=[];return {bind(...a){args=a;return this},async first(){return sqlite.prepare(sql).get(...args)||null},
     async all(){return {results:sqlite.prepare(sql).all(...args)}},async run(){return {meta:sqlite.prepare(sql).run(...args)}}}},
     async batch(statements){sqlite.exec('BEGIN');try{const result=[];for(const s of statements)result.push(await s.run());sqlite.exec('COMMIT');return result}catch(e){sqlite.exec('ROLLBACK');throw e}}}
@@ -125,6 +126,34 @@ test('RH prepara pendente e Financeiro autorizado dá baixa preservando autoria 
 test('dados de leitura precisam coincidir com competência, destino e líquido registrado',()=>{
   assert.equal(validarRegistroPagamentoFolha(payload({mes:11})).erro,'holerite_competencia_incompativel')
   assert.equal(validarRegistroPagamentoFolha(payload({itens:[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:500000}]})).erro,'liquido_ou_destino_divergente_do_holerite')
+  assert.equal(validarRegistroPagamentoFolha(payload({comprovantes:[{rotulo:'FERIAS',url:anexo.replace('/holerite/','/comprovante/')}]})).erro,'comprovante_sem_pagamento')
+})
+test('múltiplos comprovantes ficam vinculados às rubricas corretas e são substituídos sem duplicação',async()=>{
+  const {sqlite,post}=banco();try{
+    const comprovantes=[
+      {rotulo:'HORAS_VOO',url:anexo.replace('holerite/abc.pdf','comprovante/voo.pdf')},
+      {rotulo:'13_P2',url:anexo.replace('holerite/abc.pdf','comprovante/decimo.pdf')},
+      {rotulo:'FERIAS',url:anexo.replace('holerite/abc.pdf','comprovante/ferias.pdf')},
+      {rotulo:'FERIAS',url:anexo.replace('holerite/abc.pdf','comprovante/ferias-extra.pdf')},
+    ]
+    const itens=[
+      {rotulo:'HORAS_VOO',tipo_pagamento:'OUTRO',valor_centavos:10000},
+      {rotulo:'13_P2',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:20000},
+      {rotulo:'FERIAS',tipo_pagamento:'FERIAS',valor_centavos:30000},
+    ]
+    const primeira=await post(payload({holerite_url:null,holerite_dados:null,itens,comprovante_url:comprovantes[0].url,comprovantes}))
+    assert.equal(primeira.status,200,await primeira.text())
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha_comprovantes').get().n,4)
+    assert.deepEqual(sqlite.prepare(`SELECT p.rotulo, COUNT(c.id) AS total FROM pagamentos_folha p
+      LEFT JOIN pagamentos_folha_comprovantes c ON c.pagamento_id=p.id GROUP BY p.rotulo ORDER BY p.rotulo`).all().map(row=>({rotulo:row.rotulo,total:row.total})),[
+      {rotulo:'13_P2',total:1},{rotulo:'FERIAS',total:2},{rotulo:'HORAS_VOO',total:1},
+    ])
+    const alterada=comprovantes.filter(item=>item.rotulo!=='FERIAS').concat({rotulo:'FERIAS',url:anexo.replace('holerite/abc.pdf','comprovante/ferias-nova.pdf')})
+    const segunda=await post(payload({holerite_url:null,holerite_dados:null,itens,comprovante_url:alterada[0].url,comprovantes:alterada,idempotency_key:'nova-chave'}))
+    assert.equal(segunda.status,200,await segunda.text())
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha_comprovantes').get().n,3)
+    assert.equal(sqlite.prepare("SELECT COUNT(*) n FROM pagamentos_folha_comprovantes WHERE url LIKE '%ferias-nova.pdf'").get().n,1)
+  }finally{sqlite.close()}
 })
 test('13º quitado atualiza a parcela e bloqueia mudança posterior; novos rótulos seguem os tipos corretos',async()=>{
   const {sqlite,post}=banco();try{

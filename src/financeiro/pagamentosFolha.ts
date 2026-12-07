@@ -8,6 +8,8 @@ export type ItemPagamentoFolha = {
   valor_centavos: number
 }
 
+export type ComprovantePagamentoFolha = { rotulo: RotuloPagamentoFolha; url: string }
+
 export type RegistrarPagamentoFolha = {
   user_id: string
   empresa_id: string | null
@@ -18,6 +20,7 @@ export type RegistrarPagamentoFolha = {
   conta_pagamento_id: string | null
   observacoes: string | null
   comprovante_url: string | null
+  comprovantes: ComprovantePagamentoFolha[] | null
   holerite_url: string | null
   itens: ItemPagamentoFolha[]
   idempotency_key: string
@@ -86,6 +89,23 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     const observacoes = textoOpcional(body.observacoes, 2000)
     const comprovanteUrl = textoOpcional(body.comprovante_url, 2048)
     const holeriteUrl = textoOpcional(body.holerite_url, 2048)
+    let comprovantes: ComprovantePagamentoFolha[] | null = null
+    if (Object.prototype.hasOwnProperty.call(body, 'comprovantes')) {
+      if (!Array.isArray(body.comprovantes) || body.comprovantes.length > 50) return { erro: 'comprovantes_invalidos' }
+      comprovantes = []
+      const unicos = new Set<string>()
+      for (const raw of body.comprovantes) {
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return { erro: 'comprovante_invalido' }
+        const item = raw as Record<string, unknown>
+        if (typeof item.rotulo !== 'string' || !ROTULOS.includes(item.rotulo as RotuloPagamentoFolha)) return { erro: 'rotulo_comprovante_invalido' }
+        const url = textoOpcional(item.url, 2048)
+        if (!url || !itens.some(pagamento => pagamento.rotulo === item.rotulo)) return { erro: 'comprovante_sem_pagamento' }
+        const chave = `${item.rotulo}:${url}`
+        if (unicos.has(chave)) return { erro: 'comprovante_duplicado' }
+        unicos.add(chave)
+        comprovantes.push({ rotulo: item.rotulo as RotuloPagamentoFolha, url })
+      }
+    }
     const status = body.status_pagamento === 'PAGO' ? 'PAGO' : 'PENDENTE'
     if (status === 'PAGO' && (!body.data_pagamento || !contaId)) return { erro: 'data_e_conta_obrigatorias_para_pagamento' }
     const holerite = body.holerite_dados == null ? null : validarHolerite(body.holerite_dados)
@@ -102,6 +122,7 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
         conta_pagamento_id: contaId,
         observacoes,
         comprovante_url: comprovanteUrl,
+        comprovantes,
         holerite_url: holeriteUrl,
         itens,
         idempotency_key: key,

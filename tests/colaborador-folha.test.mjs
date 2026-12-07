@@ -14,11 +14,14 @@ test('folha do colaborador usa sessão autenticada e retorna somente linhas do p
   assert.match(listRoute, /authenticatedColaborador\(c\)/);
   assert.match(listRoute, /FROM pagamentos_folha WHERE user_id = \?1/);
   assert.match(listRoute, /holerite_url: arquivo\(row\.holerite_url\)/);
+  assert.match(listRoute, /comprovantes_json/);
+  assert.match(listRoute, /comprovantes: comprovantes\.map/);
 });
 
 test('anexos de folha exigem que o arquivo pertença ao colaborador autenticado', () => {
   assert.notEqual(fileStart, -1);
   assert.match(fileRoute, /match\[4\] !== colaborador\.id/);
-  assert.match(fileRoute, /WHERE user_id = \?1/);
+  assert.match(fileRoute, /WHERE p\.user_id = \?1/);
   assert.match(fileRoute, /pertenceAoPagamento/);
+  assert.match(fileRoute, /comprovantes_json/);
 });
