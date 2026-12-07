@@ -73,7 +73,8 @@ test('HTTP 429 na fonte primária não impede a outra fonte, nem confunde posiç
   } finally { globalThis.fetch = anterior }
 })
 
-test('idade negativa no provedor primário não suprime fallback com posição válida', async () => {
+test('idade negativa no provedor primário não suprime fallback com posição válida', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-11T12:00:00Z') })
   configurarProvedor('airplanes_live')
   const anterior = globalThis.fetch
   globalThis.fetch = async (url) => Response.json({

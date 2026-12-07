@@ -160,3 +160,40 @@ test('checklist anterior não libera o novo agendamento com jornada aberta nem e
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pernas_jornada_voo').get().n, 1)
   assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM jornadas_voo').get().n, 1)
 })
+
+test('mantém segunda perna no mesmo dia e nova jornada no histórico da operação original', async t => {
+  const { sqlite, request } = await setup(t)
+  const jornadaInicial = 'defa1cf1-6043-4aa9-8245-9f6cf7def701'
+  sqlite.exec("UPDATE jornadas_voo SET status = 'em_solo'")
+
+  const segundaPerna = await (await request('POST', root + '/pernas-planejadas', {
+    ...plano, data_prevista: '2026-11-19',
+  })).json()
+  concluirChecklist(sqlite, segundaPerna.id)
+  const iniciada = await request('POST', '/api/interno/jornadas/' + jornadaInicial + '/pernas', {
+    perna_planejada_id: segundaPerna.id, horario_ac: '2026-11-19T19:00:00Z',
+  })
+  assert.equal(iniciada.status, 201, await iniciada.clone().text())
+  assert.equal((await iniciada.json()).numero, 2)
+
+  sqlite.prepare("UPDATE pernas_jornada_voo SET status = 'cortado', horario_corte = '2026-11-19T20:00:00Z' WHERE jornada_id = ?").run(jornadaInicial)
+  sqlite.prepare("UPDATE jornadas_voo SET status = 'encerrada', horario_corte = '2026-11-19T20:00:00Z' WHERE id = ?").run(jornadaInicial)
+
+  const outroDia = await (await request('POST', root + '/pernas-planejadas', {
+    ...plano, data_prevista: '2026-11-20', chave_reenvio: 'dia-seguinte',
+  })).json()
+  concluirChecklist(sqlite, outroDia.id)
+  const novaJornada = await request('POST', root + '/jornada', {
+    ...ac, data: '2026-11-20', horario_acionamento: '2026-11-20T10:00:00Z',
+    horario_apresentacao: '2026-11-20T09:30:00Z', perna_planejada_id: outroDia.id,
+  })
+  assert.equal(novaJornada.status, 201, await novaJornada.clone().text())
+  const { id, numero_jornada, pernas } = await novaJornada.json()
+  assert.notEqual(id, jornadaInicial)
+  assert.equal(numero_jornada, 2)
+  assert.equal(pernas[0].id, outroDia.id)
+  const historico = await (await request('GET', root + '/jornada')).json()
+  const jornadas = historico.historico ?? [historico]
+  assert.ok(jornadas.some(j => j.id === jornadaInicial && j.pernas.some(p => p.id === segundaPerna.id)))
+  assert.ok(jornadas.some(j => j.id === id && j.pernas.some(p => p.id === outroDia.id)))
+})
