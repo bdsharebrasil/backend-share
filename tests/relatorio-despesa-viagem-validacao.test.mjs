@@ -173,14 +173,10 @@ test("migração normaliza vínculos e protege unicidade ativa por relatório e 
   assert.doesNotMatch(migrationContaReceber, /DELETE FROM contas_areceber/);
 });
 
-test("holding compartilha reconciliação e vincula recebível ao movimento, não a lançamento", () => {
-  assert.match(rotaEnvioCliente, /if \(destino\.kind === 'HOLDING'\)/);
-  assert.match(rotaEnvioCliente, /movimentos_id: movimentoId,[\s\S]*?lancamentos_id: null/);
-  assert.match(rotaEnvioCliente, /communicated: true/);
-  assert.match(rotaEnvioCliente, /reconciliation_required/);
-  assert.match(moduloContaReceber, /status: 'reconciliation_required'/);
+test("envio da holding não entra no fluxo de contas a receber", () => {
+  const bloqueio = rotaEnvioCliente.indexOf("error: 'pagamento_pelo_caixa_holding'");
+  assert.ok(bloqueio >= 0 && bloqueio < rotaEnvioCliente.indexOf("ensureRelatorioContaAReceber(db, {"));
 });
-
 test("envio ao cliente só grava cliente_id se existir na tabela de cadastro", () => {
   assert.match(worker, /import \{[^}]*\bfindLancamentoClientId\b[^}]*\} from '\.\/relatorioFinanceiro'/);
   assert.match(worker, /import \{ ensureRelatorioContaAReceber, repairRelatorioContaReceberLinkStatements \} from '\.\/financeiro\/relatorioContaReceber'/);

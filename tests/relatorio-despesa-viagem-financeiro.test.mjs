@@ -8,7 +8,7 @@ const columns = [
   "cliente_id", "categoria_share_id", "categoria_cliente_id", "categoria_nome", "grupo_categoria", "subcategoria_1", "subcategoria_2", "subcategoria_3", "subcategoria_4", "status", "fluxo", "tipo_caixa", "valor_centavos", "pago_por",
   "pago_diretamente", "reembolsavel", "reembolso_quitado", "forma_pagamento", "observacoes", "criado_por", "origem_tipo",
   "origem_id", "idempotency_key", "lancamento_id", "lancamentos_id", "cotista_id", "movimentos_id", "movimento_id",
-  "movimento_holding_id", "tripulante_id", "categoria_id", "percentual_sociedade", "percentual_uso", "valor_total_centavos",
+  "movimento_holding_id", "favorecido", "tripulante_id", "categoria_id", "percentual_sociedade", "percentual_uso", "valor_total_centavos",
   "valor_rateado_centavos", "valor_pago_real_centavos", "tipo_rateio", "periodicidade", "escopo_financeiro", "documento_numero",
 ];
 
@@ -238,58 +238,41 @@ test("repetir a sincronização atualiza custo e rateios sem trocar suas identid
   assert.equal(insertedRows(db, "lancamentos").length, 0);
 });
 
-test("relatório de sócio de holding cria um movimento total e um rateio_hold por sócio, conforme o uso igualitário", async () => {
-  const db = fakeDb("HOLDING");
-  await sincronizarRelatorioViagemFinanceiro(db, report({ socio_id: "socio-1", cliente_id: "holding-1" }), "usuario-1");
-
-  const movimentos = insertedRows(db, "movimentos_holding");
-  assert.equal(movimentos.length, 1);
-  assert.equal(movimentos[0].valor_centavos, 8500);
-  assert.equal(movimentos[0].categoria_nome, "DESPESAS DE VIAGEM");
-
-  assert.equal(insertedRows(db, "rateio_despesas").length, 0);
-  const rateios = insertedRows(db, "rateio_hold");
-  assert.equal(rateios.length, 2);
-  assert.deepEqual(rateios.map((rateio) => rateio.socio_id), ["socio-1", "socio-2"]);
-  assert.deepEqual(rateios.map((rateio) => rateio.valor_total_centavos), [8500, 8500]);
-  assert.deepEqual(rateios.map((rateio) => rateio.percentual_uso), [50, 50]);
-  assert.deepEqual(rateios.map((rateio) => rateio.valor_rateado_centavos), [4250, 4250]);
-  assert.deepEqual(rateios.map((rateio) => rateio.percentual_sociedade), [60, 40]);
-  assert.ok(rateios.every((rateio) => rateio.movimento_holding_id === movimentos[0].id));
-});
-
-for (const kind of ["CLIENTE", "HOLDING"]) {
-  test(`relatório sem reembolso de ${kind} gera somente a despesa no envio ao cliente`, async () => {
-    const db = fakeDb(kind);
-    const relatorio = report({
-      reembolso_caixa_share: 0,
-      ...(kind === "HOLDING" ? { socio_id: "socio-1", cliente_id: "holding-1" } : {}),
+test("aprovação de holding gera somente o saldo a pagar a cada tripulante no Caixa Holding", async () => {
+  for (const reembolso of [0, 1]) {
+    const db = fakeDb("HOLDING");
+    const relatorio = report({ socio_id: "socio-1", cliente_id: "holding-1", reembolso_caixa_share: reembolso,
+      tripulante_id_2: "tripulante-2", nome_tripulante_2: "Copiloto",
+      despesas: [...report().despesas, { valor: 12.50, pago_por: "tripulante_2" }],
     });
     await sincronizarRelatorioViagemFinanceiro(db, relatorio, "usuario-1");
-    assert.equal(db.batched.length, 0);
+    const movimentos = insertedRows(db, "movimentos_holding");
+    assert.deepEqual(movimentos.map(m => [m.holding_id, m.tipo_caixa, m.fluxo, m.status, m.valor_centavos, m.fornecedor_nome]), [
+      ["holding-1", "HOLD", "SAIDA", "EM_ABERTO", 2500, "Tripulante 1"],
+      ["holding-1", "HOLD", "SAIDA", "EM_ABERTO", 1250, "Copiloto"],
+    ]);
+    for (const tabela of ["rateio_hold", "lancamentos", "contas_apagar", "contas_areceber"]) assert.deepEqual(insertedRows(db, tabela), []);
+    assert.ok(db.batched.filter(s => s.sql.startsWith("INSERT INTO movimentos_holding")).every(s => s.sql.endsWith("ON CONFLICT(id) DO NOTHING")));
+  }
+});
 
-    await registrarDespesaDiretaRelatorioViagem(db, relatorio, "usuario-1", {
-      vencimento: "2026-11-30", periodicidade: "EVENTUAL", tipoRateio: "VARIAVEL_POR_VOO", emailId: "email-1",
-    });
-    const despesas = insertedRows(db, kind === "CLIENTE" ? "lancamentos" : "movimentos_holding");
-    assert.equal(despesas.length, 1);
-    assert.equal(despesas[0].tipo_caixa, kind === "CLIENTE" ? "CLIENTE" : "HOLD");
-    assert.equal(despesas[0].valor_centavos, 8500);
-    assert.equal(despesas[0].data_vencimento, "2026-11-30");
-    assert.equal(insertedRows(db, "contas_apagar").length, 0);
-    assert.equal(insertedRows(db, "contas_areceber").length, 0);
-    assert.match(db.batched.at(-1).sql, /status = 'enviado_cliente'/);
-    if (kind === "CLIENTE") {
-      assert.equal(insertedRows(db, "rateio_despesas")[0].valor_pago_real_centavos, 1000);
-    }
-  });
-}
-
-test("o relatório da holding selecionada sem sócio também divide a despesa em partes iguais", async () => {
+test("holding inteira sem desembolso do tripulante não gera movimentos", async () => {
   const db = fakeDb("HOLDING");
   await sincronizarRelatorioViagemFinanceiro(db, report({ cliente_id: "holding-1", despesas: [{ valor: 10.01, pago_por: "sharebrasil" }] }), "usuario-1");
-  const [movimento] = insertedRows(db, "movimentos_holding");
-  const rateios = insertedRows(db, "rateio_hold");
-  assert.deepEqual(rateios.map((rateio) => rateio.valor_rateado_centavos), [501, 500]);
-  assert.ok(rateios.every((rateio) => rateio.movimento_id === movimento.id));
+  assert.deepEqual(db.batched, []);
+});
+
+test("cliente direto mantém despesa no envio", async () => {
+  const db = fakeDb();
+  const relatorio = report({ reembolso_caixa_share: 0 });
+  await sincronizarRelatorioViagemFinanceiro(db, relatorio, "usuario-1");
+  assert.equal(db.batched.length, 0);
+  await registrarDespesaDiretaRelatorioViagem(db, relatorio, "usuario-1", {
+    vencimento: "2026-11-30", periodicidade: "EVENTUAL", tipoRateio: "VARIAVEL_POR_VOO", emailId: "email-1",
+  });
+  const [despesa] = insertedRows(db, "lancamentos");
+  assert.equal(despesa.valor_centavos, 8500);
+  assert.equal(despesa.tipo_caixa, "CLIENTE");
+  assert.equal(insertedRows(db, "contas_apagar").length, 0);
+  assert.equal(insertedRows(db, "contas_areceber").length, 0);
 });

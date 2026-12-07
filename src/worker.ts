@@ -1,4 +1,4 @@
-import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, executarSincronizacaoReembolso } from './lib/sincronizacaoReembolsoViagem'
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, executarSincronizacaoReembolso } from './lib/sincronizacaoReembolsoViagem'
 import {
   CadastroAeronaveInvalido, camposDaPerformance, conferirVencimentos, consultarVencimentos, dadosIcaoAeronave, dadosPerformanceAeronave,
   inserirPerformanceAeronave, prepararVencimentos, validarFaixaCruzeiro, vencimentosDaAeronave,
@@ -4062,7 +4062,7 @@ async function gerarNumeroRelatorioViagem(
 async function buscarRelatorioViagemComNomes(c: Context<{ Bindings: Bindings }>, id: string): Promise<(Record<string, any> & { despesas: any[] }) | null> {
   const db = c.env.SHARE_DB
   const row = await db.prepare(`SELECT r.*,
-      ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL},
+      ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL}, ${REEMBOLSO_HOLDING_SQL} AS reembolso_holding,
       CASE WHEN r.socio_id IS NOT NULL
         THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente)
         ELSE COALESCE(NULLIF(c.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), NULLIF(h_socio.nome, ''), NULLIF(h_relacao.nome, ''), NULLIF(cc.razao_social, ''), ca.codigo_cliente)
@@ -5026,14 +5026,14 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-aprovacao', async
     if (statusRelatorioViagem(relatorio.status) === 'rascunho') return c.json({ error: 'relatorio_precisa_ser_finalizado' }, 409)
     const tripulanteId = pos === 1 ? relatorio.tripulacao_id : relatorio.tripulante_id_2
     if (!tripulanteId) return c.json({ error: 'tripulante_nao_informado' }, 400)
-    const escolha = body?.reembolso_caixa_share
+    const escolha = relatorio.reembolso_holding ? false : body?.reembolso_caixa_share
     if (relatorio.reembolso_caixa_share == null && escolha === undefined) {
       return c.json({ error: 'reembolso_caixa_share_obrigatorio' }, 400)
     }
     const classificacao = escolha === undefined ? relatorio.reembolso_caixa_share : Number(escolha)
     const tokenAtual = String(relatorio[tokenColumn] || '').trim()
     const novoToken = tokenAtual || crypto.randomUUID()
-    const envio = await c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET reembolso_caixa_share = COALESCE(reembolso_caixa_share, ?), ${tokenColumn} = COALESCE(NULLIF(trim(${tokenColumn}), ''), ?), ${sentColumn} = COALESCE(NULLIF(trim(${sentColumn}), ''), CURRENT_TIMESTAMP), status = CASE WHEN status IN ('finalizado', 'ajuste_concluido') THEN 'aguardando_aprovacao' ELSE status END, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND (reembolso_caixa_share IS NULL OR reembolso_caixa_share = ?) AND lower(COALESCE(status, '')) IN ('finalizado', 'ajuste_concluido', 'aguardando_aprovacao')`).bind(classificacao, novoToken, id, classificacao).run()
+    const envio = await c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET reembolso_caixa_share = CASE WHEN ? THEN 0 ELSE COALESCE(reembolso_caixa_share, ?) END, ${tokenColumn} = COALESCE(NULLIF(trim(${tokenColumn}), ''), ?), ${sentColumn} = COALESCE(NULLIF(trim(${sentColumn}), ''), CURRENT_TIMESTAMP), status = CASE WHEN status IN ('finalizado', 'ajuste_concluido') THEN 'aguardando_aprovacao' ELSE status END, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND (? OR reembolso_caixa_share IS NULL OR reembolso_caixa_share = ?) AND lower(COALESCE(status, '')) IN ('finalizado', 'ajuste_concluido', 'aguardando_aprovacao')`).bind(Boolean(relatorio.reembolso_holding), classificacao, novoToken, id, Boolean(relatorio.reembolso_holding), classificacao).run()
     if (!envio.meta.changes) return c.json({ error: 'relatorio_nao_pode_ser_enviado_para_aprovacao' }, 409)
     const dadosEnvio = await c.env.SHARE_DB.prepare(`SELECT numero_relatorio, ${tokenColumn} AS token FROM relatorio_despesa_viagem WHERE id = ?1`).bind(id).first<{ numero_relatorio: string; token: string }>()
     if (!dadosEnvio?.token) return c.json({ error: 'token_de_aprovacao_nao_persistido' }, 500)
@@ -5051,7 +5051,7 @@ app.get('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
   try {
     await garantirTabelaRelatorioDespesaViagem(c)
     const token = c.req.param('token')
-    const row = await c.env.SHARE_DB.prepare(`SELECT r.*, ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL}, a.matricula_registro AS aeronave_matricula,
+    const row = await c.env.SHARE_DB.prepare(`SELECT r.*, ${ESTADO_SINCRONIZACAO_REEMBOLSO_SQL}, ${REEMBOLSO_HOLDING_SQL} AS reembolso_holding, a.matricula_registro AS aeronave_matricula,
       CASE WHEN r.token_aprovacao_tripulante_1 = ?1 THEN 1 ELSE 2 END AS tripulante_pos
       FROM relatorio_despesa_viagem r LEFT JOIN aeronave a ON a.id = r.aeronave_id
       WHERE r.token_aprovacao_tripulante_1 = ?1 OR r.token_aprovacao_tripulante_2 = ?1 LIMIT 1`).bind(token).first<any>()
@@ -5196,7 +5196,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/sincronizar-reembolso', 
   const id = c.req.param('id')
   const relatorio = await buscarRelatorioViagemComNomes(c, id)
   if (!relatorio) return c.notFound()
-  if (relatorio.status !== 'aprovado' || relatorio.reembolso_caixa_share === 0) {
+  if (relatorio.status !== 'aprovado' || (relatorio.reembolso_caixa_share === 0 && !relatorio.reembolso_holding)) {
     return c.json({ error: 'relatorio_sem_reembolso_aprovado' }, 409)
   }
   await sincronizarReembolsoAprovado(c, relatorio, user.id, 'financeiro')
@@ -5206,10 +5206,13 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/sincronizar-reembolso', 
 app.get('/api/financeiro/relatorios-despesa-viagem/:id/programacao-reembolso', async c => {
   const user = await authenticatedColaborador(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
-  const row = await c.env.SHARE_DB.prepare(`SELECT r.id, r.numero_relatorio, r.total_valor, r.total_cliente, r.despesas, r.aeronave_id,
+  const row = await c.env.SHARE_DB.prepare(`SELECT ${REEMBOLSO_HOLDING_SQL} AS reembolso_holding, r.id, r.numero_relatorio, r.total_valor, r.total_cliente, r.despesas, r.aeronave_id,
     a.matricula_registro AS aeronave_matricula, r.cliente_id, r.socio_id, r.data_vencimento_reembolso, r.pdf_url, r.pdf_path, r.status, r.status_aprovacao_tripulante, r.reembolso_caixa_share
     FROM relatorio_despesa_viagem r LEFT JOIN aeronave a ON a.id = r.aeronave_id WHERE r.id = ?`).bind(c.req.param('id')).first<any>()
   if (!row) return c.notFound()
+  if (row.reembolso_holding) {
+    return c.json({ error: 'pagamento_pelo_caixa_holding', message: 'O reembolso do tripulante é pago no Caixa Holding.' }, 409)
+  }
   const statusAtual = statusRelatorioViagem(row.status)
   const segundoAplicavel = requerAprovacaoTripulanteRelatorio(row.despesas, 2)
   if (statusAtual !== 'aprovado') {
@@ -5246,6 +5249,10 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
     if (!['aprovado', 'enviado_cliente'].includes(statusRelatorioViagem(report.status))) return c.json({ error: 'aguarde_aprovacao_de_todos_os_tripulantes' }, 409)
     if (!report.pdf_path) return c.json({ error: 'pdf_obrigatorio_antes_do_envio' }, 409)
     const db = c.env.SHARE_DB
+    const destino = await selectCotistas(db, report)
+    if (destino.kind === 'HOLDING') {
+      return c.json({ error: 'pagamento_pelo_caixa_holding', message: 'O reembolso do tripulante é pago no Caixa Holding.' }, 409)
+    }
     if (report.reembolso_caixa_share === 0) {
       if (statusRelatorioViagem(report.status) === 'aprovado') {
         await registrarDespesaDiretaRelatorioViagem(db, report, user.id, {
@@ -5266,7 +5273,6 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
         return c.json({ error: 'reembolso_sincronizacao_pendente', message: 'Aguarde a sincronização do reembolso antes de enviar ao cliente.' }, 409)
       }
     }
-    const destino = await selectCotistas(db, report)
     const cotista = destino.rows.find((row) => row.socio_id && row.socio_id === report.socio_id) || destino.rows[0]
     if (!cotista?.id) return c.json({ error: 'cotista_aeronave_nao_encontrado_para_o_relatorio' }, 409)
     const clienteIdLancamentoFk = await findLancamentoClientId(db, report.cliente_id)
@@ -5292,52 +5298,6 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente', async c
     const descricao = `Relatório Despesa de Viagem - ${report.numero_relatorio}`
     const shareLancamentoId = crypto.randomUUID(); const clienteLancamentoId = crypto.randomUUID(); const contaId = crypto.randomUUID()
     const idempotencyBase = `RELATORIO_DESPESA_VIAGEM:${id}:REEMBOLSO_CLIENTE`
-    if (destino.kind === 'HOLDING') {
-      if (report.status === 'enviado_cliente') await sincronizarRelatorioViagemFinanceiro(db, report, user.id)
-      const movimento = await db.prepare(`SELECT fv.destino_id AS id
-        FROM financeiro_vinculos fv INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
-        WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
-          AND fv.destino_tipo = 'MOVIMENTO_HOLDING' LIMIT 1`).bind(id).first<{ id: string }>()
-      if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 409)
-      const movimentoId = movimento.id
-      const statements: D1PreparedStatement[] = []
-      if (body.email_enviado_id) {
-        statements.push(db.prepare(`UPDATE movimentos_holding
-          SET email_enviado_id = ?, email_enviado_em = COALESCE(email_enviado_em, CURRENT_TIMESTAMP)
-          WHERE id = ?`).bind(body.email_enviado_id, movimentoId))
-      }
-      const holdingReceivable = await ensureRelatorioContaAReceber(db, {
-        reportId: id,
-        cotistaId: cotista.id,
-        values: {
-          id: contaId,
-          data_vencimento: body.data_vencimento,
-          valor_centavos: valorCentavos,
-          categoria_id: categoriaReceitaShare.id,
-          categoria_nome: categoriaReceitaShare.nome,
-          descricao,
-          aeronave_id: report.aeronave_id,
-          movimentos_id: movimentoId,
-          lancamentos_id: null,
-          status: 'EM_ABERTO',
-          criado_por: user.id,
-        },
-        communicated: true,
-      })
-      if (holdingReceivable.status === 'reconciliation_required') return c.json({ error: 'conciliacao_conta_receber_necessaria', conta_receber_ids: holdingReceivable.ids }, 409)
-      if (holdingReceivable.status === 'cancelled') return c.json({ error: 'conta_receber_cancelada', conta_receber_ids: holdingReceivable.ids }, 409)
-      const contaIdHolding = holdingReceivable.id
-      statements.push(holdingReceivable.statement)
-      statements.push(...repairRelatorioContaReceberLinkStatements(db, id, cotista.id))
-      statements.push(db.prepare("UPDATE relatorio_despesa_viagem SET status = 'enviado_cliente', data_vencimento_reembolso = ?, enviado_para_cliente_em = COALESCE(enviado_para_cliente_em, CURRENT_TIMESTAMP), programado_pagamento_em = COALESCE(programado_pagamento_em, CURRENT_TIMESTAMP), atualizado_em = CURRENT_TIMESTAMP WHERE id = ?").bind(body.data_vencimento, id))
-      await db.batch(statements)
-      const contaHoldingPersistida = await db.prepare(`SELECT id FROM contas_areceber
-        WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ? AND cotista_id = ?
-          AND UPPER(COALESCE(status, '')) <> 'CANCELADO' LIMIT 1`).bind(id, cotista.id).first<{ id: string }>()
-      const recebivelHoldingCriado = holdingReceivable.status === 'created' && contaHoldingPersistida?.id === holdingReceivable.id
-      await persistirMetadadosFinanceirosRelatorio(db, id, user.id, body.email_enviado_id || null, true, body.data_vencimento)
-      return c.json({ success: true, status: 'enviado_cliente', conta_receber_id: contaHoldingPersistida?.id || contaIdHolding, movimento_holding_id: movimentoId, relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), message: recebivelHoldingCriado ? 'Reembolso programado ao cliente.' : 'Reembolso já enviado ao cliente.' })
-    }
     const clienteKey = `${idempotencyBase}:LANCAMENTO_CLIENTE`
     const shareKey = `${idempotencyBase}:LANCAMENTO_SHARE`
     const existingClientLancamento = await db.prepare('SELECT id FROM lancamentos WHERE idempotency_key = ? LIMIT 1').bind(clienteKey).first<{ id: string }>()

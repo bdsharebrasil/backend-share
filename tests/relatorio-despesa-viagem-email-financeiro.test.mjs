@@ -9,10 +9,10 @@ const routeEnd = worker.indexOf("app.post('/api/public/relatorios-despesa-viagem
 const reportEmailRoute = worker.slice(routeStart, routeEnd);
 const reportEmailAssociation = emailRoutes.slice(emailRoutes.indexOf("} else if (prefix === 'relatorio_pdf')"), emailRoutes.indexOf("} else if (prefix === 'envio_despesa')"));
 
-test("programação idempotente do relatório repara os metadados de email nos lançamentos do cliente e holding", () => {
+test("programação idempotente do relatório repara os metadados de email nos lançamentos do cliente", () => {
   assert.match(reportEmailRoute, /\['aprovado', 'enviado_cliente'\]/);
   assert.match(reportEmailRoute, /SET email_enviado_id = \?, email_enviado_em = COALESCE\(email_enviado_em, CURRENT_TIMESTAMP\)[\s\S]*?idempotency_key IN/);
-  assert.match(reportEmailRoute, /UPDATE movimentos_holding[\s\S]*?SET email_enviado_id = \?, email_enviado_em = COALESCE/);
+  assert.doesNotMatch(reportEmailRoute, /UPDATE movimentos_holding/);
 });
 
 test("envio do PDF do relatório também associa emails a lançamentos quando não existe financeiro_vinculos", () => {

@@ -4,7 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import ts from 'typescript'
 import { Hono } from 'hono'
-import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL } from '../src/lib/sincronizacaoReembolsoViagem.ts'
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL } from '../src/lib/sincronizacaoReembolsoViagem.ts'
 import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL } from '../src/financeiro/financeiroAuth.ts'
 import { authenticatedColaborador, getAuthenticatedUserId } from '../src/lib/auth.ts'
@@ -97,7 +97,7 @@ function ambiente(t) {
       delete: async () => { if (falhaDeleteR2) throw new Error('R2 indisponível') },
     },
   }
-  const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
+  const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
     usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName,
     CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio, notifyReportDecision: async () => {},
     log: { error: console.error, warn: console.warn } }
