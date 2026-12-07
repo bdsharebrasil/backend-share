@@ -363,6 +363,7 @@ export async function loadSchema(db: Database): Promise<SchemaCache> {
     'auditoria_financeira',
     'financeiro_vinculos',
     'financeiro_fila',
+    'financeiro_baixa_revisoes',
     'envio_despesas',
     'recibos',
     'recibos_saida',
