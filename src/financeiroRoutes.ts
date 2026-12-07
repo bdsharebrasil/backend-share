@@ -684,6 +684,7 @@ financeiroRoutes.post('/lancamentos/:id/conciliar-baixa-direta', async c => {
 financeiroRoutes.patch('/lancamentos/:id', async (c) => {
   try {
     const db = c.env.SHARE_DB
+    if (c.req.param('id').startsWith('emprestimo:')) return c.json({error:'custo_emprestimo_edite_ou_cancele_recibo_origem'},409)
     const id = c.req.param('id')
     const body = await c.req.json<Record<string, unknown>>()
     const entidade = await entidadeLancamentoFinanceiro(db, id)
@@ -827,6 +828,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
 financeiroRoutes.delete('/lancamentos/:id', async (c) => {
   try {
     const db = c.env.SHARE_DB
+    if (c.req.param('id').startsWith('emprestimo:')) return c.json({error:'custo_emprestimo_edite_ou_cancele_recibo_origem'},409)
     const id = c.req.param('id')
     const entidade = await entidadeLancamentoFinanceiro(db, id)
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
@@ -989,6 +991,7 @@ financeiroRoutes.post('/lancamentos/:id/baixa', async (c) => {
 financeiroRoutes.post('/lancamentos/:id/duplicar', async (c) => {
   try {
     const db = c.env.SHARE_DB
+    if (c.req.param('id').startsWith('emprestimo:')) return c.json({error:'custo_emprestimo_edite_ou_cancele_recibo_origem'},409)
     const source = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(c.req.param('id')).first<Record<string, unknown>>()
     if (!source) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>))
