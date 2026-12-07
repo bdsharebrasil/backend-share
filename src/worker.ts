@@ -4620,8 +4620,9 @@ app.post('/api/financeiro/relatorios-despesa-viagem', async c => {
       rota = rotaCalculada.rota_nome
     }
     if (!rota) return c.json({ error: 'trecho_obrigatorio' }, 400)
-    const numero = await gerarNumeroRelatorioViagem(db, clienteId, socioId, aeronaveId, dataInicio)
     const status = statusRelatorioViagem(body.status || 'rascunho')
+    if (!['rascunho', 'finalizado'].includes(status)) return c.json({ error: 'estado_inicial_relatorio_invalido' }, 400)
+    const numero = await gerarNumeroRelatorioViagem(db, clienteId, socioId, aeronaveId, dataInicio)
     await db.prepare(`
       INSERT INTO relatorio_despesa_viagem (
         id, numero_relatorio, numero_voo, cliente_id, socio_id, aeronave_id, matricula_aeronave,
@@ -4641,12 +4642,11 @@ app.post('/api/financeiro/relatorios-despesa-viagem', async c => {
       Number(body.total_alimentacao || 0), Number(body.total_transporte || 0), Number(body.total_outros || 0),
       Number(body.total_tripulacao || 0), Number(body.total_tripulante_1 || 0), Number(body.total_tripulante_2 || 0),
       Number(body.total_cliente || 0), Number(body.total_sharebrasil || 0), user.id, user.id,
-      ['finalizado', 'enviado_cliente'].includes(status) ? 1 : null,
+      null,
     ).run()
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.json({ error: 'falha_ao_carregar_relatorio_criado' }, 500)
-    if (['finalizado', 'enviado_cliente'].includes(status)) await sincronizarRelatorioViagemFinanceiro(db, relatorio, user.id)
-    return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)) }, 201)
+    return c.json({ relatorio: semSegredos(relatorio) }, 201)
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:criar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_criar_relatorio' }, 500)
