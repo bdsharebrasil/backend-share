@@ -119,3 +119,30 @@ test('CORS rejeita origens parecidas com sharebrasil.app e origens fora do padrÃ
     assert.equal(response.headers.get('Access-Control-Allow-Origin'), null, origin)
   }
 })
+
+test('Pages financeiro permite raiz, previews de branch e de deployment', async () => {
+  for (const origin of [
+    'https://share-brasil-financeiro.pages.dev',
+    'https://preview.share-brasil-financeiro.pages.dev',
+    'https://a1b2c3d4.share-brasil-financeiro.pages.dev',
+  ]) {
+    const options = await preflight(origin)
+    assert.equal(options.status, 204)
+    assert.equal(options.headers.get('Access-Control-Allow-Origin'), origin)
+    const response = await app.request('https://api.share-brasil.com/api/interno/agendamento', { headers: { Origin: origin } })
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin)
+  }
+})
+
+test('Pages financeiro nÃ£o libera outros projetos, sufixos falsos ou HTTP', async () => {
+  for (const origin of [
+    'https://outro-projeto.pages.dev',
+    'https://share-brasil-financeiro.pages.dev.evil.example',
+    'https://evilshare-brasil-financeiro.pages.dev',
+    'http://preview.share-brasil-financeiro.pages.dev',
+    'https://preview.share-brasil-financeiro.pages.dev:8443',
+  ]) {
+    const response = await preflight(origin)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), null, origin)
+  }
+})
