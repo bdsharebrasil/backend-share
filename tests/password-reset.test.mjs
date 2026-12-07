@@ -34,10 +34,10 @@ function makeEnv(profile = { id: 'user-123', email: 'demo@share-brasil.com', cpf
   }
 }
 
-const resetRequest = (cpf = '529.982.247-25', dataNascimento = '1980-01-02') => ({
+const resetRequest = (cpf = '529.982.247-25', dataNascimento = '1980-01-02', novaSenha = 'senha6') => ({
   method: 'POST',
   headers: { 'Content-Type': 'application/json', 'cf-connecting-ip': '192.0.2.10' },
-  body: JSON.stringify({ cpf, data_nascimento: dataNascimento, nova_senha: 'senha nova segura 123' }),
+  body: JSON.stringify({ cpf, data_nascimento: dataNascimento, nova_senha: novaSenha }),
 })
 
 test('normaliza e valida CPF com dígitos verificadores', () => {
@@ -60,7 +60,7 @@ test('redefine senha com CPF e nascimento corretos sem expor o e-mail', async ()
     assert.deepEqual(await response.json(), { sucesso: true })
     assert.equal(supabaseRequest.init.method, 'PUT')
     assert.match(supabaseRequest.url, /\/auth\/v1\/admin\/users\/user-123$/)
-    assert.equal(JSON.parse(supabaseRequest.init.body).password, 'senha nova segura 123')
+    assert.equal(JSON.parse(supabaseRequest.init.body).password, 'senha6')
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -96,6 +96,23 @@ test('não altera senha quando mais de um perfil está cadastrado para o CPF', a
       { id: 'user-456', cpf: '52998224725', data_nascimento: '1980-01-02', status: 'ativo' },
     ]
     const response = await passwordResetRoutes.request('/api/auth/password-reset', resetRequest(), makeEnv(duplicate))
+    assert.equal(response.status, 400)
+    assert.deepEqual(await response.json(), { error: 'dados_nao_conferem' })
+    assert.equal(called, false)
+  } finally {
+    globalThis.fetch = originalFetch
+  }
+})
+
+test('rejeita senha com menos de seis caracteres', async () => {
+  const originalFetch = globalThis.fetch
+  let called = false
+  globalThis.fetch = async () => {
+    called = true
+    return Response.json({ id: 'user-123' })
+  }
+  try {
+    const response = await passwordResetRoutes.request('/api/auth/password-reset', resetRequest('529.982.247-25', '1980-01-02', '12345'), makeEnv())
     assert.equal(response.status, 400)
     assert.deepEqual(await response.json(), { error: 'dados_nao_conferem' })
     assert.equal(called, false)

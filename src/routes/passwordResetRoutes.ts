@@ -81,7 +81,7 @@ passwordResetRoutes.post('/api/auth/password-reset', async c => {
   const cpf = normalizeCpf(body.cpf)
   const nascimento = normalizeBirthDate(body.data_nascimento)
   const senha = typeof body.nova_senha === 'string' ? body.nova_senha : ''
-  if (!isValidCpf(cpf) || !nascimento || senha.length < 12 || senha.length > 128) {
+  if (!isValidCpf(cpf) || !nascimento || senha.length < 6 || senha.length > 128) {
     return c.json(INVALID_DATA, 400)
   }
 
