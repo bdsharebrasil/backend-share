@@ -52,7 +52,7 @@ function ambiente(t) {
     CREATE TABLE cotista_aeronave(id TEXT, aeronave_id TEXT, socio_id TEXT, cliente_id TEXT, codigo_cliente TEXT);
     CREATE TABLE relatorio_despesa_viagem(id TEXT PRIMARY KEY, numero_relatorio TEXT, status TEXT, despesas TEXT,
       token_aprovacao_tripulante_1 TEXT, token_aprovacao_tripulante_2 TEXT, pdf_path TEXT, pdf_url TEXT, anexos_rejeicao TEXT,
-      tripulacao_id TEXT, tripulante_id_2 TEXT, criado_por TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT,
+      tripulacao_id TEXT, tripulante_id_2 TEXT, criado_por TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, holding_id TEXT,
       nome_tripulante TEXT, nome_tripulante_2 TEXT, data_inicio TEXT, criado_em TEXT, atualizado_em TEXT,
       origem_criacao TEXT, reembolso_caixa_share INTEGER, status_aprovacao_tripulante TEXT, status_aprovacao_tripulante_2 TEXT,
       enviado_para_tripulante_em TEXT, enviado_para_tripulante_2_em TEXT, aprovado_tripulante_em TEXT,

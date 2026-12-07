@@ -40,7 +40,7 @@ export type PaymentRequest = {
   data_vencimento: string | null
   aeronave_id: string | null
   numero_voo: string | null
-  rateio_linhas: Array<{ cotista_id: string; percentual: number; percentual_sociedade: number; valor_centavos: number }>
+  rateio_linhas: Array<{ cotista_id: string; percentual: number; percentual_sociedade: number; percentual_uso?: number; valor_centavos: number }>
   anexos: Array<{ id: string; tipo: string; numero: string; url: string | null; cotista_id?: string }>
   periodicidade: string | null
   tipo_rateio: string | null
@@ -70,6 +70,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   const totalInformado = body.valor_total_despesa_centavos == null || body.valor_total_despesa_centavos === ''
     ? null
     : Number(body.valor_total_despesa_centavos)
+  const tipoRateio = String(body.tipo_rateio ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_')
   if (!['share', 'cliente', 'reembolso'].includes(tipo)) throw new Error('tipo de solicitação inválido')
   if (!String(body.descricao ?? '').trim() || !Number.isInteger(valor) || valor <= 0) throw new Error('descrição e valor_centavos são obrigatórios')
   if (!String(body.data_despesa ?? '').match(/^\d{4}-\d{2}-\d{2}/)) throw new Error('data_despesa inválida')
@@ -77,7 +78,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   if (totalInformado !== null && (!Number.isInteger(totalInformado) || totalInformado < valor)) {
     throw new Error('valor_total_despesa_centavos deve ser um inteiro maior ou igual ao valor')
   }
-  const rateioLinhas = linhas.map((linha) => ({ cotista_id: String(linha.cotista_id ?? ''), percentual: Number(linha.percentual), valor_centavos: Number(linha.valor_centavos), percentual_sociedade: Number(linha.percentual_sociedade ?? linha.percentual) }))
+  const rateioLinhas = linhas.map((linha) => ({ cotista_id: String(linha.cotista_id ?? ''), percentual: Number(linha.percentual), valor_centavos: Number(linha.valor_centavos), percentual_sociedade: Number(linha.percentual_sociedade ?? linha.percentual), ...(linha.percentual_uso == null ? {} : { percentual_uso: Number(linha.percentual_uso) }) }))
   if (tipo !== 'share') {
     const percentualTotal = rateioLinhas.reduce((total, linha) => total + linha.percentual, 0)
     const valorTotal = rateioLinhas.reduce((total, linha) => total + linha.valor_centavos, 0)
@@ -96,6 +97,11 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     }
     if (parteDeUmCotista) {
       if (rateioLinhas.length !== 1) throw new Error('Quando o valor é menor que o total da despesa, informe uma única linha de rateio')
+    } else if (tipoRateio === 'FIXO' && rateioLinhas.length === 1) {
+      const linha = rateioLinhas[0]
+      if (Math.abs(linha.percentual - 100) > 0.01 && Math.abs(linha.percentual - linha.percentual_sociedade) > 0.01) {
+        throw new Error('rateio_fixo_deve_seguir_percentual_sociedade')
+      }
     } else if (Math.abs(percentualTotal - 100) > 0.01) {
       throw new Error('rateio_linhas inválido')
     }
@@ -132,11 +138,11 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
   const cotistaIds = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id))]
   const titulares = input.tipo !== 'share' && cotistaIds.length
     ? (await db.prepare(`
-        SELECT ca.id, ca.aeronave_id, ca.cliente_id, ca.socio_id, hs.holding_id
+        SELECT ca.id, ca.aeronave_id, ca.cliente_id, ca.socio_id, ca.percentual_sociedade, hs.holding_id
           FROM cotista_aeronave ca
           LEFT JOIN hold_socios hs ON hs.id = ca.socio_id
          WHERE ca.id IN (${cotistaIds.map(() => '?').join(', ')})
-      `).bind(...cotistaIds).all<{ id: string; aeronave_id: string; cliente_id: string | null; socio_id: string | null; holding_id: string | null }>()).results ?? []
+      `).bind(...cotistaIds).all<{ id: string; aeronave_id: string; cliente_id: string | null; socio_id: string | null; percentual_sociedade: number | null; holding_id: string | null }>()).results ?? []
     : []
   if (input.tipo !== 'share' && titulares.length !== cotistaIds.length) throw new Error('cotista_da_aeronave_nao_encontrado')
   const titular = titulares.find((item) => item.id === cotistaId) ?? null
@@ -144,6 +150,16 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
   const aeronaveId = input.aeronave_id || titular?.aeronave_id || null
   if (input.tipo !== 'share' && titulares.some((item) => item.aeronave_id !== aeronaveId)) {
     throw new Error('cotista_nao_vinculado_a_aeronave_informada')
+  }
+  if (input.tipo !== 'share' && String(input.tipo_rateio ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_') === 'FIXO') {
+    const percentualFixoValido = input.rateio_linhas.every((linha) => {
+      const titularDaLinha = titulares.find((item) => item.id === linha.cotista_id)
+      const sociedade = Number(titularDaLinha?.percentual_sociedade ?? 0)
+      const percentualUso = Number(linha.percentual_uso ?? linha.percentual)
+      return Math.abs(percentualUso - sociedade) <= 0.01
+        || (input.rateio_linhas.length === 1 && Math.abs(percentualUso - 100) <= 0.01)
+    })
+    if (!percentualFixoValido) throw new Error('rateio_fixo_deve_seguir_percentual_sociedade')
   }
   const ehHolding = Boolean(titular?.socio_id)
   if (ehHolding && (!titular?.holding_id || titulares.some((item) => item.holding_id !== titular.holding_id))) {

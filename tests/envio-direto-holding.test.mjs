@@ -128,6 +128,27 @@ test('envio direto Holding grava somente obrigação Holding e rateios em aberto
   assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM rateio_hold').get().n, 2);
 });
 
+test('FIXO aceita percentual_uso societário e rejeita percentual diferente da cota registrada', async (t) => {
+  const { sql, db } = ambiente(t);
+  const linhaFixa = {
+    ...payload,
+    tipo_rateio: 'FIXO',
+    rateio_linhas: [{ cotista_id: 'c1', percentual: 100, percentual_uso: 60, percentual_sociedade: 60, valor_centavos: 100001 }],
+  };
+  const envio = await createPaymentRequest(db, validatePaymentRequest(linhaFixa), 'funcionaria');
+  const linhasSalvas = JSON.parse(sql.prepare('SELECT rateio_linhas_json FROM envio_despesas WHERE id = ?').get(envio.id).rateio_linhas_json);
+  assert.equal(linhasSalvas[0].percentual_uso, 60);
+
+  await assert.rejects(
+    () => createPaymentRequest(db, validatePaymentRequest({
+      ...linhaFixa,
+      idempotency_key: 'fixed-share-mismatch',
+      rateio_linhas: [{ ...linhaFixa.rateio_linhas[0], percentual_uso: 55 }],
+    }), 'funcionaria'),
+    /rateio_fixo_deve_seguir_percentual_sociedade/,
+  );
+});
+
 test('opções carregam categorias Share sem subcategorias inexistentes e preservam as categorias cliente', async (t) => {
   const { env } = ambiente(t);
   const response = await enviosPagamentoRoutes.request('/envios-pagamento/opcoes', {}, env);

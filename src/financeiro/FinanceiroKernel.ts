@@ -772,6 +772,7 @@ type AllocationLine = {
   socioId: string | null
   holdingId: string | null
   percentual: number
+  percentualUso?: number
   percentualSociedade: number
   valorCentavos: number
   pagoPor: string | null
@@ -798,6 +799,7 @@ function allocationLines(body: Row): AllocationLine[] {
         socioId: nullableText(body.socio_id),
         holdingId: nullableText(body.holding_id),
         percentual: 100,
+        percentualUso: 100,
         percentualSociedade: 100,
         valorCentavos: asPositiveCents(body.valor_centavos),
         pagoPor: nullableText(body.pago_por),
@@ -817,6 +819,7 @@ function allocationLines(body: Row): AllocationLine[] {
     socioId: nullableText(line.socio_id),
     holdingId: nullableText(line.holding_id),
     percentual: Number(line.percentual ?? line.percentual_sociedade ?? 0),
+    percentualUso: Number(line.percentual_uso ?? line.percentual ?? line.percentual_sociedade ?? 0),
     percentualSociedade: Number(line.percentual_sociedade ?? line.percentual ?? 0),
     valorCentavos: line.valor_centavos != null ? asPositiveCents(line.valor_centavos) : 0,
     pagoPor: nullableText(line.pago_por ?? line.pagoPor),
@@ -1020,7 +1023,7 @@ function clientAllocationStatements(
       fornecedor_id: nullableText(command.fornecedor_id),
       tipo_rateio: normalizeRateioType(command.tipo_rateio),
       percentual_sociedade: line.percentualSociedade,
-      percentual_uso: line.percentual,
+      percentual_uso: line.percentualUso ?? line.percentual,
       valor_total_centavos: totalDespesa,
       valor_rateado_centavos: line.valorCentavos,
       valor_pago_real_centavos: line.valorPagoRealCentavos ?? (line.pagoDiretamente ? line.valorCentavos : 0),
@@ -1148,7 +1151,7 @@ function holdingAllocationStatements(
       subcategoria_4: nullableText(command.subcategoria_4),
       tipo_rateio: normalizeRateioType(command.tipo_rateio),
       percentual_sociedade: line.percentualSociedade,
-      percentual_uso: line.percentual,
+      percentual_uso: line.percentualUso ?? line.percentual,
       valor_total_centavos: totalDespesa,
       valor_rateado_centavos: line.valorCentavos,
       valor_pago_real_centavos:
