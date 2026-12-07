@@ -7,6 +7,7 @@ import { resumoHorasPerfil } from './lib/horasTripulante'
 import { parseNomesPassageiros, validarPassageirosAgendamento } from './lib/pesoBalanceamento'
 import { importarAvatarLegado } from './lib/avatarLegado'
 import { tripAuthRoutes } from './routes/tripAuthRoutes'
+import { passwordResetRoutes } from './routes/passwordResetRoutes'
 import { carregarCredenciaisTripulante } from './lib/credenciaisTripulante'
 import { codigoAerodromoValido } from "./lib/aerodromo"
 import { notifyChecklistAbastecimento } from './preparacao/notificacoes'
@@ -139,6 +140,7 @@ app.use('*', async (c, next) => {
   await next()
 })
 app.route('/', tripAuthRoutes)
+app.route('/', passwordResetRoutes)
 app.route('/', abastecimentosRoutes)
 app.route('/api/gestor/contratos', gestorContratosRoutes)
 app.route('/', diarioBordoRoutes)
