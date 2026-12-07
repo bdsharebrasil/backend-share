@@ -34,6 +34,7 @@ import { portalRoutes } from './routes/portalRoutes'
 import { portalClienteExtrasRoutes } from './routes/portalClienteExtrasRoutes'
 import { emailRoutes } from './routes/emailsRoutes'
 import { mensagensRoutes } from './routes/mensagensRoutes'
+import { centralEmailRoutes } from './routes/centralEmailRoutes'
 import { tripulacaoRoutes } from './routes/tripulacaoRoutes'
 import { colaboradorVoosRoutes } from './routes/colaboradorVoosRoutes'
 import { ctmRoutes } from './routes/ctmRoutes'
@@ -79,7 +80,7 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS'>
+type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS'> & { RESEND_WEBHOOK_SECRET?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
 
 interface ReservationRequest {
   hotelId: string
@@ -152,6 +153,7 @@ app.route('/', portalClienteExtrasRoutes)
 app.route('/', portalRoutes)
 app.route('/', emailRoutes)
 app.route('/', mensagensRoutes)
+app.route('/', centralEmailRoutes)
 app.route('/', tripulacaoRoutes)
 app.route('/', colaboradorVoosRoutes)
 app.route('/', ctmRoutes)
