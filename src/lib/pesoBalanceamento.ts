@@ -59,6 +59,17 @@ export function validarNomesPassageiros(value: unknown, numeroPassageiros: numbe
   return { ok: true, nomes }
 }
 
+export function validarPassageirosAgendamento(value: unknown, quantidade: number): { ok: true; nomes: string[] } | { ok: false; error: string } {
+  if (!Number.isInteger(quantidade) || quantidade < 1 || quantidade > 50) return { ok: false, error: 'numero_passageiros_invalido' }
+  if (!Array.isArray(value) || value.some(nome => typeof nome !== 'string' || nome.trim().length > 120)) {
+    return { ok: false, error: 'passageiros_nome_invalido' }
+  }
+  const nomes = value.map((nome: string) => nome.trim()).filter(Boolean)
+  return nomes.length > quantidade
+    ? { ok: false, error: 'passageiros_quantidade_invalida' }
+    : { ok: true, nomes }
+}
+
 export function parseNomesPassageiros(value: unknown): string[] {
   try {
     const parsed = Array.isArray(value) ? value : JSON.parse(String(value ?? '[]'))
