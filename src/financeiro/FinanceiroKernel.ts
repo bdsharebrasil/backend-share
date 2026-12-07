@@ -363,6 +363,7 @@ export async function loadSchema(db: Database): Promise<SchemaCache> {
     'auditoria_financeira',
     'financeiro_vinculos',
     'financeiro_fila',
+    'financeiro_baixa_revisoes',
     'envio_despesas',
     'recibos',
     'recibos_saida',
@@ -4504,6 +4505,20 @@ export async function settleCotista(
   }
   const rows = context.rateios as Row[]
   const schema = await loadSchema(db)
+  // A baixa individual também precisa validar o grupo completo, não somente
+  // o saldo da parcela selecionada. Impede pagar duas vezes uma despesa cujo
+  // rateio legado atribuiu 100% do valor a cada participante.
+  if (lancamentoId || movimentoId) {
+    const pai = movimentoId
+      ? await db.prepare('SELECT valor_centavos FROM movimentos_holding WHERE id = ?').bind(movimentoId).first<Row>()
+      : await db.prepare('SELECT valor_centavos FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
+    const coluna = movimentoId ? holdingMovementColumn(schema) : 'lancamento_id'
+    const totalRateado = await db.prepare(`SELECT SUM(valor_rateado_centavos) AS total, COUNT(*) AS quantidade
+      FROM ${tabela} WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO'`).bind(movimentoId ?? lancamentoId).first<Row>()
+    if (pai && Number(totalRateado?.quantidade || 0) > 0 && Number(totalRateado?.total) !== Number(pai.valor_centavos)) {
+      throw new FinanceError('A soma das parcelas diverge do valor da despesa. Concilie o rateio antes de registrar a baixa.', 'rateio_total_divergente', 409)
+    }
+  }
   const payments = Array.isArray(body.pagamentos) ? body.pagamentos as RealPayment[] : []
   if (payments.length !== 1 || !payments[0] || typeof payments[0] !== 'object') {
     throw new FinanceError('Informe um pagamento direto por confirmação', 'pagamento_direto_unico')

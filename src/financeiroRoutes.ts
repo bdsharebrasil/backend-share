@@ -27,7 +27,7 @@ import {
 import { pagamentosFolhaRoutes } from './financeiro/pagamentosFolhaRoutes'
 import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
-import { listar } from './financeiro/repositories/d1'
+import { listar, listarTodos } from './financeiro/repositories/d1'
 import { contasRoutes } from './financeiro/contasRoutes'
 import { mapConta } from './financeiro/contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './financeiro/documentosRelatorio'
@@ -273,7 +273,7 @@ financeiroRoutes.get('/lancamentos', async (c) => {
     if (inicio) { filtros.push('date(COALESCE(l.data_emissao, l.criado_em)) >= date(?)'); params.push(inicio) }
     if (fim) { filtros.push('date(COALESCE(l.data_emissao, l.criado_em)) <= date(?)'); params.push(fim) }
     if (caixa) { filtros.push('l.tipo_caixa = ?'); params.push(caixa.toUpperCase()) }
-    const rows = await listar(c.env.SHARE_DB, `SELECT l.*, cb.banco AS banco_pagamento_nome, COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome FROM lancamentos l LEFT JOIN contas_bancarias cb ON cb.id = l.conta_bancaria_id LEFT JOIN user_profiles up_colaborador ON up_colaborador.id = l.colaborador_id${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(COALESCE(l.data_emissao, l.criado_em)) DESC, l.criado_em DESC LIMIT 500`, ...params)
+    const rows = await listarTodos(c.env.SHARE_DB, `SELECT l.*, cb.banco AS banco_pagamento_nome, COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome FROM lancamentos l LEFT JOIN contas_bancarias cb ON cb.id = l.conta_bancaria_id LEFT JOIN user_profiles up_colaborador ON up_colaborador.id = l.colaborador_id${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(COALESCE(l.data_emissao, l.criado_em)) DESC, l.criado_em DESC, l.id DESC`, ...params)
     return c.json({ lancamentos: await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows)) })
   } catch (error) { return errorResponse(c, error) }
 })
@@ -564,6 +564,97 @@ async function atualizacoesDescricaoVinculada(
   return atualizacoes
 }
 
+
+/** Edição do grupo econômico: metadados comuns e rateios são uma única transação.
+ * Valores de baixas confirmadas só mudam mediante conciliação/reversão explícita.
+ */
+async function editarGrupoRateado(db: D1Database, id: string, origem: string, ehRateioPai: boolean, body: Record<string, unknown>, userId: string | null) {
+  const holding = origem === 'rateio_hold'
+  const tabela = holding ? 'rateio_hold' : 'rateio_despesas'
+  const coluna = holding ? 'movimento_id' : 'lancamento_id'
+  const tabelaPai = holding ? 'movimentos_holding' : 'lancamentos'
+  const individual = ehRateioPai ? null : await db.prepare(`SELECT * FROM ${tabela} WHERE id = ?`).bind(id).first<Record<string, unknown>>()
+  const paiId = ehRateioPai ? id : String(individual?.[coluna] ?? '')
+  const rows = paiId
+    ? await listar(db, `SELECT * FROM ${tabela} WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO' ORDER BY id`, paiId)
+    : individual && individual.status !== 'CANCELADO' ? [individual] : []
+  if (!rows.length) throw new Error('rateio_nao_encontrado')
+  const pai = paiId ? await db.prepare(`SELECT * FROM ${tabelaPai} WHERE id = ?`).bind(paiId).first<Record<string, unknown>>() : null
+  const pago = rows.some(r => Number(r.valor_pago_real_centavos || 0) > 0 || ['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))
+  if (pago && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) throw new Error('lancamento_baixado_edicao_restrita_gestor')
+  if (rows.some(r => !['EM_ABERTO','EM_ATRASO','ABERTO','EM ABERTO','PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))) throw new Error('status_rateio_nao_editavel')
+  const totalAtual = Number(pai?.valor_centavos ?? rows[0].valor_total_centavos)
+  const total = Number(body.valor_centavos ?? body.valorCentavos ?? totalAtual)
+  if (!Number.isSafeInteger(total) || total <= 0) throw new Error('valor_centavos_invalido')
+  const somado = rows.reduce((sum,r)=>sum+Number(r.valor_pago_real_centavos || 0),0)
+  if (Object.prototype.hasOwnProperty.call(body,'pago_por') && !rows.every(r=>String(r.pago_por ?? '') === String(body.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
+  if (body.valor_pago_centavos != null && Number(body.valor_pago_centavos) !== somado) throw new Error('altere_pagamento_pela_conciliacao')
+  const statusPedido = String(body.status ?? '').toUpperCase()
+  const statusEquivalente = pago && rows.every(r => Number(r.valor_pago_real_centavos || 0) >= Number(r.valor_rateado_centavos)) ? 'PAGO' : rows.some(r=>r.status==='EM_ATRASO') ? 'EM_ATRASO' : 'EM_ABERTO'
+  if (statusPedido && statusPedido !== statusEquivalente && !rows.every(r=>String(r.status).toUpperCase()===statusPedido)) throw new Error('altere_status_pela_baixa_ou_cancelamento')
+  const linhas = Array.isArray(body.rateios) ? body.rateios.filter((r: any)=>Number(r.valor_centavos ?? r.valor_rateado_centavos ?? 0)>0 || Number(r.percentual ?? r.percentual_uso ?? 0)>0) as Record<string, unknown>[] : null
+  const selecionadas = linhas ? rows.map(r=>linhas.find(l => holding ? String(l.socio_id ?? '') === String(r.socio_id) : String(l.cotista_id ?? '') === String(r.cotista_id))) : []
+  if (linhas && (linhas.length !== rows.length || selecionadas.some(l=>!l))) throw new Error('participantes_rateio_incompativeis')
+  const pesos = rows.map((r,i)=>Number(selecionadas[i]?.percentual ?? selecionadas[i]?.percentual_uso ?? r.percentual_uso ?? r.percentual_sociedade))
+  const mudouPercentual = Boolean(linhas && rows.some((r,i)=>Math.abs(pesos[i]-Number(r.percentual_uso ?? r.percentual_sociedade))>0.000001))
+  const mudouValores = Boolean(linhas && rows.some((r,i)=>Number(selecionadas[i]?.valor_centavos ?? selecionadas[i]?.valor_rateado_centavos) !== Number(r.valor_rateado_centavos)))
+  if (linhas && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
+  const mudouRateio = total !== totalAtual || mudouPercentual || mudouValores
+  if (mudouRateio && (pago || !pai || (!holding && (String(pai.tipo_caixa) !== 'CLIENTE' || Number(pai.reembolsavel)===1 || ['NF_SAIDA','RECIBO_SAIDA','REEMBOLSO','RELATORIO_DESPESA_VIAGEM'].includes(String(pai.origem_tipo)))))) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
+  let valores = rows.map(r=>Number(r.valor_rateado_centavos))
+  if (mudouRateio) {
+    if (pesos.some(p=>!Number.isFinite(p)||p<=0) || Math.abs(pesos.reduce((a,z)=>a+z,0)-100)>0.01) throw new Error('rateio_deve_somar_100_por_cento')
+    valores = allocateCentsByPercentages(total,pesos)
+    if (valores.some(v=>v<=0) || (linhas && mudouValores && selecionadas.some((l,i)=>Number(l?.valor_centavos ?? l?.valor_rateado_centavos)!==valores[i]))) throw new Error('valores_rateio_incompativeis_com_percentuais')
+  }
+  const statements: D1PreparedStatement[] = []
+  const atualizar = (t:string, campos:Record<string,unknown>, where:string, ids:unknown[]) => {
+    const entries=Object.entries(campos)
+    if(entries.length) statements.push(db.prepare(`UPDATE ${t} SET ${entries.map(([k])=>k+' = ?').join(', ')}, atualizado_em = CURRENT_TIMESTAMP WHERE ${where}`).bind(...entries.map(([,v])=>v),...ids))
+  }
+  const comum: Record<string,unknown> = {}
+  for (const campo of ['data_emissao','data_vencimento','observacoes','periodicidade','numero_doc','numero_nf','numero_recibo','numero_demonstrativo','url_doc','url_nf','url_recibo','url_boleto','url_demonstrativo']) if (Object.prototype.hasOwnProperty.call(body,campo)) comum[campo]=body[campo] || null
+  if (body.descricao != null) comum.descricao_despesa=String(body.descricao).trim()
+  if (Object.prototype.hasOwnProperty.call(body,'categoria') || Object.prototype.hasOwnProperty.call(body,'categoria_nome')) comum.categoria_nome=body.categoria_nome ?? body.categoria ?? null
+  if (Object.prototype.hasOwnProperty.call(body,'categoria_id')) comum.categoria_id=body.categoria_id || null
+  if (Object.prototype.hasOwnProperty.call(body,'fornecedor_id')) comum.fornecedor_id=body.fornecedor_id || null
+  if (Object.prototype.hasOwnProperty.call(body,'tipo_rateio')) {
+    const tipo=String(body.tipo_rateio ?? '').trim().toUpperCase().replace(/\s+/g,'_')
+    if (!['FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','EXTRA'].includes(tipo)) throw new Error('tipo_rateio_invalido')
+    comum.tipo_rateio=tipo
+  }
+  if (Object.prototype.hasOwnProperty.call(body,'documento_numero') || Object.prototype.hasOwnProperty.call(body,'documento')) comum.documento_numero=body.documento_numero ?? body.documento ?? null
+  const camposDocumento=['numero_doc','numero_nf','numero_recibo','numero_demonstrativo','documento_numero']
+  if (rows.length>1 && camposDocumento.some(c=>Object.prototype.hasOwnProperty.call(comum,c)) && camposDocumento.some(c=>new Set(rows.map(r=>String(r[c] ?? '')).filter(Boolean)).size>1)) throw new Error('documentos_individuais_distintos_edite_na_origem')
+  if (holding && Object.prototype.hasOwnProperty.call(body,'fornecedor')) comum.fornecedor=body.fornecedor || null
+  if (!pai && (Object.prototype.hasOwnProperty.call(body,'fornecedor') || mudouRateio)) throw new Error('edicao_exige_origem_vinculada')
+  for (const [i,r] of rows.entries()) atualizar(tabela,{...comum,...(mudouRateio ? {valor_total_centavos:total,valor_rateado_centavos:valores[i],percentual_uso:pesos[i]} : {})},'id = ?',[r.id])
+  if (pai) {
+    const camposPai={...comum}
+    if ('descricao_despesa' in camposPai) {camposPai.descricao=camposPai.descricao_despesa;delete camposPai.descricao_despesa}
+    if ('documento_numero' in camposPai) {if (!camposPai.numero_doc && camposPai.documento_numero) camposPai.numero_doc=camposPai.documento_numero;delete camposPai.documento_numero}
+    delete camposPai.fornecedor
+    if ('categoria_id' in camposPai && !holding) {camposPai.categoria_cliente_id=camposPai.categoria_id;delete camposPai.categoria_id}
+    if ('fornecedor_id' in camposPai && !holding) {camposPai.fornecedores_favoritos_id=camposPai.fornecedor_id;delete camposPai.fornecedor_id}
+    if (Object.prototype.hasOwnProperty.call(body,'fornecedor')) camposPai.fornecedor_nome=body.fornecedor || null
+    if (mudouRateio) camposPai.valor_centavos=total
+    atualizar(tabelaPai,camposPai,'id = ?',[paiId])
+    const espelho:Record<string,unknown>={}
+    if ('descricao' in camposPai) espelho.descricao=camposPai.descricao
+    if ('data_vencimento' in camposPai) espelho.data_vencimento=camposPai.data_vencimento
+    if (mudouRateio) espelho.valor_centavos=total
+    if (mudouRateio) {
+      const vinculos = await listar(db,`SELECT id FROM contas_areceber WHERE ${holding?'movimentos_id':'lancamentos_id'} = ? AND status <> 'CANCELADO' UNION ALL SELECT id FROM contas_apagar WHERE ${holding?'movimentos_id':'lancamentos_id'} = ? AND status <> 'CANCELADO'`,paiId,paiId)
+      if (vinculos.length>1) throw new Error('multiplas_obrigacoes_exigem_conciliacao')
+    }
+    for (const t of ['contas_apagar','contas_areceber']) atualizar(t,espelho,`${holding?'movimentos_id':'lancamentos_id'} = ? AND status <> 'CANCELADO'`,[paiId])
+  }
+  if (!holding && body.descricao != null) statements.push(...await atualizacoesDescricaoVinculada(db,origem,id,String(body.descricao).trim(),paiId))
+  if (!statements.length) throw new Error('nenhum_campo_para_atualizar')
+  await db.batch(statements)
+  return {ok:true,lancamento_id:paiId || id,rateios:await listar(db,`SELECT * FROM ${tabela} WHERE ${paiId?coluna:'id'} = ? ORDER BY id`,paiId||id)}
+}
+
 financeiroRoutes.patch('/lancamentos/:id', async (c) => {
   try {
     const db = c.env.SHARE_DB
@@ -573,6 +664,13 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
+    if (origem === 'rateio_despesas' || origem === 'rateio_hold') {
+      try { return c.json(await editarGrupoRateado(db, id, origem, ehRateioPai, body, c.get('userId') || null)) }
+      catch (error) {
+        const mensagem = error instanceof Error ? error.message : 'edicao_rateio_invalida'
+        return c.json({error:mensagem}, mensagem === 'lancamento_baixado_edicao_restrita_gestor' ? 403 : 409)
+      }
+    }
     // Edição comum do fechamento somente enquanto o registro estiver aberto.
     // Correções de lançamentos pagos permanecem restritas aos papéis master/admin.
     if (['lancamentos', 'rateio_despesas', 'rateio_hold'].includes(origem)) {
@@ -591,6 +689,8 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
       }
     }
     if (origem === 'movimentos_holding') {
+      const atual = await db.prepare('SELECT status FROM movimentos_holding WHERE id=?').bind(id).first<{status:string}>()
+      if (['PAGO','RECEBIDO','REEMBOLSADO'].includes(String(atual?.status).toUpperCase()) && !await usuarioPodeEditarLancamentoPago(db,c.get('userId') || '')) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
       try { return c.json(await editarMovimentoHolding(db, id, body)) }
       catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Não foi possível editar o movimento da holding.' }, 400) }
     }
@@ -618,6 +718,13 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (body.periodicidade !== undefined && origem !== 'lancamentos') campos.push(['periodicidade', body.periodicidade || null])
     if (body.observacoes !== undefined) campos.push(['observacoes', body.observacoes || null])
     if (origem === 'lancamentos') {
+      const atual = await db.prepare('SELECT * FROM lancamentos WHERE id=?').bind(id).first<Record<string,unknown>>()
+      if (body.status != null && String(body.status).toUpperCase() !== String(atual?.status).toUpperCase() && !correcaoFluxo.length) return c.json({error:'altere_status_pela_baixa_ou_cancelamento'},409)
+      if (body.valor_pago_centavos != null || body.rateios != null) return c.json({error:'altere_pagamento_ou_rateio_pela_operacao_especifica'},409)
+      if (Object.prototype.hasOwnProperty.call(body,'categoria')) campos.push(['categoria_nome',body.categoria || null])
+      if (Object.prototype.hasOwnProperty.call(body,'fornecedor')) campos.push(['fornecedor_nome',body.fornecedor || null])
+      if (Object.prototype.hasOwnProperty.call(body,'tipo_rateio')) campos.push(['tipo_rateio',body.tipo_rateio || null])
+      if (body.documento_numero || body.documento) campos.push(['numero_doc',body.documento_numero ?? body.documento])
       const camposLegados = ['fluxo', 'data_pagamento', 'status', 'categoria_nome', 'grupo_categoria', 'fornecedor_nome', 'periodicidade', 'numero_doc', 'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_demonstrativo', 'url_doc', 'url_nf', 'url_recibo', 'url_boleto', 'url_demonstrativo', 'comprovante_url', 'forma_pagamento', 'conta_bancaria_id', 'pago_por', 'aeronave_id', 'cotista_aeronave_id']
       for (const campo of camposLegados) if (Object.prototype.hasOwnProperty.call(body, campo)) campos.push([campo, body[campo] ?? null])
       if (body.data_pagamento != null && body.data_pagamento !== '') {
@@ -627,7 +734,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
         if (!dataValida) return c.json({ error: 'data_pagamento_invalida' }, 400)
       }
       if (Object.prototype.hasOwnProperty.call(body, 'categoria_id') || Object.prototype.hasOwnProperty.call(body, 'categoria_share_id')) {
-        campos.push(['categoria_share_id', body.categoria_share_id ?? body.categoria_id ?? null])
+        campos.push([String(atual?.tipo_caixa).toUpperCase() === 'CLIENTE' && !Object.prototype.hasOwnProperty.call(body,'categoria_share_id') ? 'categoria_cliente_id' : 'categoria_share_id', body.categoria_share_id ?? body.categoria_id ?? null])
       }
       if (Object.prototype.hasOwnProperty.call(body, 'categoria_cliente_id')) campos.push(['categoria_cliente_id', body.categoria_cliente_id || null])
       if (Object.prototype.hasOwnProperty.call(body, 'fornecedor_id') || Object.prototype.hasOwnProperty.call(body, 'fornecedores_favoritos_id')) {
@@ -670,6 +777,15 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
         )
       }
     }
+    const valorAtualizado = campos.find(([campo]) => campo === 'valor_centavos')?.[1]
+    if (origem === 'lancamentos' && valorAtualizado != null) {
+      const vinculos = await listar(db, "SELECT id FROM contas_apagar WHERE lancamentos_id = ? AND status <> 'CANCELADO' UNION ALL SELECT id FROM contas_areceber WHERE lancamentos_id = ? AND status <> 'CANCELADO'", id,id)
+      if (vinculos.length > 1) return c.json({error:'multiplas_obrigacoes_exigem_conciliacao'},409)
+      atualizacoesBaixa.push(
+        db.prepare("UPDATE contas_apagar SET valor_centavos = ? WHERE lancamentos_id = ? AND status <> 'CANCELADO'").bind(valorAtualizado, id),
+        db.prepare("UPDATE contas_areceber SET valor_centavos = ? WHERE lancamentos_id = ? AND status <> 'CANCELADO'").bind(valorAtualizado, id),
+      )
+    }
     if (body.descricao != null) {
       const relacionadas = await atualizacoesDescricaoVinculada(db, origem, id, String(body.descricao).trim(), lancamentoPaiId)
       await db.batch([atualizacaoPrincipal, ...relacionadas, ...atualizacoesBaixa])
@@ -678,11 +794,6 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     } else {
       await atualizacaoPrincipal.run()
     }
-    const valorAtualizado = campos.find(([campo]) => campo === 'valor_centavos')?.[1]
-    if (origem === 'lancamentos' && valorAtualizado != null) await db.batch([
-      db.prepare('UPDATE contas_apagar SET valor_centavos = ? WHERE lancamentos_id = ?').bind(valorAtualizado, id),
-      db.prepare('UPDATE contas_areceber SET valor_centavos = ? WHERE lancamentos_id = ?').bind(valorAtualizado, id),
-    ])
     if (ehRateioPai) return c.json({ lancamento_id: id, rateios: (await db.prepare('SELECT * FROM rateio_despesas WHERE lancamento_id = ? ORDER BY rowid').bind(id).all()).results ?? [] })
     return c.json(await db.prepare(`SELECT * FROM ${origem} WHERE id = ?`).bind(id).first())
   } catch (error) { return errorResponse(c, error) }
@@ -695,6 +806,21 @@ financeiroRoutes.delete('/lancamentos/:id', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
+    const registros = ehRateioPai
+      ? await listar(db, 'SELECT status, valor_pago_real_centavos FROM rateio_despesas WHERE lancamento_id = ?', id)
+      : await listar(db, `SELECT * FROM ${origem} WHERE id = ?`, id)
+    const liquidado = registros.some(r => Number(r.valor_pago_real_centavos || 0)>0 || ['PAGO','PAGO_DIRETAMENTE','RECEBIDO','REEMBOLSADO','AGUARDANDO_REEMBOLSO'].includes(String(r.status).toUpperCase()))
+    if (liquidado && !await usuarioPodeEditarLancamentoPago(db,c.get('userId') || '')) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
+    if (origem === 'rateio_despesas' && !ehRateioPai && registros[0]?.lancamento_id || origem === 'rateio_hold' && registros[0]?.movimento_id) return c.json({error:'cancele_o_lancamento_pai_ou_concilie_o_rateio'},409)
+    if (origem === 'movimentos_holding') {
+      await db.batch([
+        db.prepare("UPDATE movimentos_holding SET status = 'CANCELADO', atualizado_em=CURRENT_TIMESTAMP WHERE id=?").bind(id),
+        db.prepare("UPDATE rateio_hold SET status = 'CANCELADO', atualizado_em=CURRENT_TIMESTAMP WHERE movimento_id=?").bind(id),
+        db.prepare("UPDATE contas_apagar SET status = 'CANCELADO', atualizado_em=CURRENT_TIMESTAMP WHERE movimentos_id=?").bind(id),
+        db.prepare("UPDATE contas_areceber SET status = 'CANCELADO', atualizado_em=CURRENT_TIMESTAMP WHERE movimentos_id=?").bind(id),
+      ])
+      return c.json({ok:true,id,status:'CANCELADO',origem})
+    }
     if (ehRateioPai || origem === 'lancamentos') {
       await cancelarLancamentoComEspelhos(db, id)
       return c.json({ ok: true, id, status: 'CANCELADO', origem })
@@ -794,6 +920,11 @@ financeiroRoutes.post('/lancamentos/:id/baixa', async (c) => {
       if (contexto.natureza === 'RECEBIMENTO_SHARE') { const denied = await requireCaixaShareAccess(c); if (denied) return denied }
       return c.json(await settleCotista(db, id, body, c.get('userId') || null))
     }
+    if (principal?.tipo_caixa === 'SHARE') {
+      const denied = await requireCaixaShareAccess(c); if (denied) return denied
+      return c.json(await (['ENTRADA','RECEITA'].includes(String(principal.fluxo).toUpperCase()) ? settleShareRevenue : settleShareExpense)(db,id,body,c.get('userId') || null))
+    }
+    if (['rateio_hold','movimentos_holding'].includes(String(entidade.origem))) return c.json({error:'utilize_baixa_conciliada_holding'},409)
     const ehRateioPai = String(entidade.origem) === 'rateio_despesas_pai'
     const origem = ehRateioPai ? 'rateio_despesas' : String(entidade.origem)
     const data = String(body.data_pagamento ?? body.dataPagamento ?? new Date().toISOString().slice(0, 10))
