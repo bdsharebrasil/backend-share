@@ -587,6 +587,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const total = Number(body.valor_centavos ?? body.valorCentavos ?? totalAtual)
   if (!Number.isSafeInteger(total) || total <= 0) throw new Error('valor_centavos_invalido')
   const somado = rows.reduce((sum,r)=>sum+Number(r.valor_pago_real_centavos || 0),0)
+  if (Object.prototype.hasOwnProperty.call(body,'pago_por') && !rows.every(r=>String(r.pago_por ?? '') === String(body.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   if (body.valor_pago_centavos != null && Number(body.valor_pago_centavos) !== somado) throw new Error('altere_pagamento_pela_conciliacao')
   const statusPedido = String(body.status ?? '').toUpperCase()
   const statusEquivalente = pago && rows.every(r => Number(r.valor_pago_real_centavos || 0) >= Number(r.valor_rateado_centavos)) ? 'PAGO' : rows.some(r=>r.status==='EM_ATRASO') ? 'EM_ATRASO' : 'EM_ABERTO'
@@ -597,7 +598,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const pesos = rows.map((r,i)=>Number(selecionadas[i]?.percentual ?? selecionadas[i]?.percentual_uso ?? r.percentual_uso ?? r.percentual_sociedade))
   const mudouPercentual = Boolean(linhas && rows.some((r,i)=>Math.abs(pesos[i]-Number(r.percentual_uso ?? r.percentual_sociedade))>0.000001))
   const mudouValores = Boolean(linhas && rows.some((r,i)=>Number(selecionadas[i]?.valor_centavos ?? selecionadas[i]?.valor_rateado_centavos) !== Number(r.valor_rateado_centavos)))
-  if (linhas && rows.some((r,i)=>selecionadas[i]?.pago_por && String(selecionadas[i]?.pago_por)!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
+  if (linhas && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   const mudouRateio = total !== totalAtual || mudouPercentual || mudouValores
   if (mudouRateio && (pago || !pai || (!holding && (String(pai.tipo_caixa) !== 'CLIENTE' || Number(pai.reembolsavel)===1 || ['NF_SAIDA','RECIBO_SAIDA','REEMBOLSO','RELATORIO_DESPESA_VIAGEM'].includes(String(pai.origem_tipo)))))) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
   let valores = rows.map(r=>Number(r.valor_rateado_centavos))
@@ -617,14 +618,22 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   if (Object.prototype.hasOwnProperty.call(body,'categoria') || Object.prototype.hasOwnProperty.call(body,'categoria_nome')) comum.categoria_nome=body.categoria_nome ?? body.categoria ?? null
   if (Object.prototype.hasOwnProperty.call(body,'categoria_id')) comum.categoria_id=body.categoria_id || null
   if (Object.prototype.hasOwnProperty.call(body,'fornecedor_id')) comum.fornecedor_id=body.fornecedor_id || null
-  if (body.tipo_rateio) {
-    if (!['FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','EXTRA'].includes(String(body.tipo_rateio))) throw new Error('tipo_rateio_invalido')
-    comum.tipo_rateio=body.tipo_rateio
+  if (Object.prototype.hasOwnProperty.call(body,'tipo_rateio')) {
+    const tipo=String(body.tipo_rateio ?? '').trim().toUpperCase().replace(/\s+/g,'_')
+    if (!['FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','EXTRA'].includes(tipo)) throw new Error('tipo_rateio_invalido')
+    comum.tipo_rateio=tipo
   }
+  if (Object.prototype.hasOwnProperty.call(body,'documento_numero') || Object.prototype.hasOwnProperty.call(body,'documento')) comum.documento_numero=body.documento_numero ?? body.documento ?? null
+  const camposDocumento=['numero_doc','numero_nf','numero_recibo','numero_demonstrativo','documento_numero']
+  if (rows.length>1 && camposDocumento.some(c=>Object.prototype.hasOwnProperty.call(comum,c)) && camposDocumento.some(c=>new Set(rows.map(r=>String(r[c] ?? '')).filter(Boolean)).size>1)) throw new Error('documentos_individuais_distintos_edite_na_origem')
+  if (holding && Object.prototype.hasOwnProperty.call(body,'fornecedor')) comum.fornecedor=body.fornecedor || null
+  if (!pai && (Object.prototype.hasOwnProperty.call(body,'fornecedor') || mudouRateio)) throw new Error('edicao_exige_origem_vinculada')
   for (const [i,r] of rows.entries()) atualizar(tabela,{...comum,...(mudouRateio ? {valor_total_centavos:total,valor_rateado_centavos:valores[i],percentual_uso:pesos[i]} : {})},'id = ?',[r.id])
   if (pai) {
     const camposPai={...comum}
     if ('descricao_despesa' in camposPai) {camposPai.descricao=camposPai.descricao_despesa;delete camposPai.descricao_despesa}
+    if ('documento_numero' in camposPai) {if (!camposPai.numero_doc && camposPai.documento_numero) camposPai.numero_doc=camposPai.documento_numero;delete camposPai.documento_numero}
+    delete camposPai.fornecedor
     if ('categoria_id' in camposPai && !holding) {camposPai.categoria_cliente_id=camposPai.categoria_id;delete camposPai.categoria_id}
     if ('fornecedor_id' in camposPai && !holding) {camposPai.fornecedores_favoritos_id=camposPai.fornecedor_id;delete camposPai.fornecedor_id}
     if (Object.prototype.hasOwnProperty.call(body,'fornecedor')) camposPai.fornecedor_nome=body.fornecedor || null
@@ -680,6 +689,8 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
       }
     }
     if (origem === 'movimentos_holding') {
+      const atual = await db.prepare('SELECT status FROM movimentos_holding WHERE id=?').bind(id).first<{status:string}>()
+      if (['PAGO','RECEBIDO','REEMBOLSADO'].includes(String(atual?.status).toUpperCase()) && !await usuarioPodeEditarLancamentoPago(db,c.get('userId') || '')) return c.json({error:'lancamento_baixado_edicao_restrita_gestor'},403)
       try { return c.json(await editarMovimentoHolding(db, id, body)) }
       catch (error) { return c.json({ error: error instanceof Error ? error.message : 'Não foi possível editar o movimento da holding.' }, 400) }
     }
@@ -707,6 +718,13 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (body.periodicidade !== undefined && origem !== 'lancamentos') campos.push(['periodicidade', body.periodicidade || null])
     if (body.observacoes !== undefined) campos.push(['observacoes', body.observacoes || null])
     if (origem === 'lancamentos') {
+      const atual = await db.prepare('SELECT * FROM lancamentos WHERE id=?').bind(id).first<Record<string,unknown>>()
+      if (body.status != null && String(body.status).toUpperCase() !== String(atual?.status).toUpperCase() && !correcaoFluxo.length) return c.json({error:'altere_status_pela_baixa_ou_cancelamento'},409)
+      if (body.valor_pago_centavos != null || body.rateios != null) return c.json({error:'altere_pagamento_ou_rateio_pela_operacao_especifica'},409)
+      if (Object.prototype.hasOwnProperty.call(body,'categoria')) campos.push(['categoria_nome',body.categoria || null])
+      if (Object.prototype.hasOwnProperty.call(body,'fornecedor')) campos.push(['fornecedor_nome',body.fornecedor || null])
+      if (Object.prototype.hasOwnProperty.call(body,'tipo_rateio')) campos.push(['tipo_rateio',body.tipo_rateio || null])
+      if (body.documento_numero || body.documento) campos.push(['numero_doc',body.documento_numero ?? body.documento])
       const camposLegados = ['fluxo', 'data_pagamento', 'status', 'categoria_nome', 'grupo_categoria', 'fornecedor_nome', 'periodicidade', 'numero_doc', 'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_demonstrativo', 'url_doc', 'url_nf', 'url_recibo', 'url_boleto', 'url_demonstrativo', 'comprovante_url', 'forma_pagamento', 'conta_bancaria_id', 'pago_por', 'aeronave_id', 'cotista_aeronave_id']
       for (const campo of camposLegados) if (Object.prototype.hasOwnProperty.call(body, campo)) campos.push([campo, body[campo] ?? null])
       if (body.data_pagamento != null && body.data_pagamento !== '') {
@@ -716,7 +734,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
         if (!dataValida) return c.json({ error: 'data_pagamento_invalida' }, 400)
       }
       if (Object.prototype.hasOwnProperty.call(body, 'categoria_id') || Object.prototype.hasOwnProperty.call(body, 'categoria_share_id')) {
-        campos.push(['categoria_share_id', body.categoria_share_id ?? body.categoria_id ?? null])
+        campos.push([String(atual?.tipo_caixa).toUpperCase() === 'CLIENTE' && !Object.prototype.hasOwnProperty.call(body,'categoria_share_id') ? 'categoria_cliente_id' : 'categoria_share_id', body.categoria_share_id ?? body.categoria_id ?? null])
       }
       if (Object.prototype.hasOwnProperty.call(body, 'categoria_cliente_id')) campos.push(['categoria_cliente_id', body.categoria_cliente_id || null])
       if (Object.prototype.hasOwnProperty.call(body, 'fornecedor_id') || Object.prototype.hasOwnProperty.call(body, 'fornecedores_favoritos_id')) {
