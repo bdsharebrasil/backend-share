@@ -1,3 +1,4 @@
+import { baixarCustoEmprestimo, ORIGEM_EMPRESTIMO } from './financeiro/custosEmprestimo'
 import { consultarConciliacaoDireta, confirmarConciliacaoDireta } from './financeiro/conciliarBaixaDireta'
 import { carregarVinculosReembolso } from './financeiro/reembolsosConsulta'
 import { usuarioPodeAcessarCaixaShare } from './financeiro/access'
@@ -937,6 +938,12 @@ financeiroRoutes.post('/lancamentos/:id/baixa', async (c) => {
     if (!entidade) return c.json({ error: 'lancamento_nao_encontrado' }, 404)
     // Client/allocated obligations must use the same ledger as Share receipts.
     const principal = await db.prepare('SELECT tipo_caixa, origem_tipo, reembolsavel, fluxo FROM lancamentos WHERE id = ?').bind(id).first<Record<string, unknown>>()
+    if (principal?.origem_tipo === ORIGEM_EMPRESTIMO) {
+      const user = c.get('userId')
+      if(!user || !await usuarioPodeDarBaixaDireta(db,user)) return c.json({error:'baixa_nao_autorizada'},403)
+      try { return c.json(await baixarCustoEmprestimo(db,id,body,user)) }
+      catch(e) { return c.json({error:e instanceof Error?e.message:'erro_baixa_emprestimo'},409) }
+    }
     if (principal && (principal.reembolsavel === 1 || principal.reembolsavel === '1' || principal.reembolsavel === true)) {
       return c.json({ error: 'lancamento_reembolsavel_nao_pode_ser_baixado' }, 409)
     }
