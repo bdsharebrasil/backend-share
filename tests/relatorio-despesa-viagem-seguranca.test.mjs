@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import ts from 'typescript'
 import { Hono } from 'hono'
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL } from '../src/lib/sincronizacaoReembolsoViagem.ts'
 import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL } from '../src/financeiro/financeiroAuth.ts'
 import { authenticatedColaborador, getAuthenticatedUserId } from '../src/lib/auth.ts'
@@ -62,6 +63,7 @@ function ambiente(t) {
     CREATE TABLE sequencia_relatorios_despesa_viagem(codigo_cotista TEXT, aeronave_id TEXT, ano TEXT, ultimo_numero INTEGER);
     CREATE TABLE contas_apagar(id TEXT, origem_tipo TEXT, idempotency_key TEXT, valor_centavos INTEGER, status TEXT, data_pagamento TEXT);
   `)
+  sql.exec(readFileSync(new URL('../migrations/20261206_relatorio_viagem_sincronizacao_reembolso.sql', import.meta.url), 'utf8'))
   const report = {
     id: 'r1', numero_relatorio: 'REL-001/26', status: 'aguardando_aprovacao',
     despesas: JSON.stringify([{ valor: 100, pago_por: 'tripulante_1' }, { valor: 50, pago_por: 'tripulante_2' }]),
@@ -89,7 +91,7 @@ function ambiente(t) {
     SHARE_DB: { prepare: preparar }, SUPABASE_URL: 'https://supabase.test', SUPABASE_ANON_KEY: 'teste',
     SHARE_FILES: { get: async () => { consultasR2++; return { body: 'arquivo' } } },
   }
-  const deps = { semSegredos, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
+  const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
     usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName,
     CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio, notifyReportDecision: async () => {},
     log: { error: console.error, warn: console.warn } }

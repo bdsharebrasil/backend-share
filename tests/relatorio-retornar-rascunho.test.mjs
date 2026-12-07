@@ -4,6 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import ts from 'typescript';
 import { Hono } from 'hono';
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, executarSincronizacaoReembolso } from '../src/lib/sincronizacaoReembolsoViagem.ts';
 import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts';
 import {
   retornarRelatorioRascunho,
@@ -12,6 +13,10 @@ import {
 } from '../src/financeiro/relatorioRascunho.ts';
 
 // Executa os handlers reais isolando apenas autenticação, schema e integrações externas.
+const migrationReembolso = await readFile(
+  new URL('../migrations/20261206_relatorio_viagem_sincronizacao_reembolso.sql', import.meta.url),
+  'utf8',
+);
 const source = await readFile(
   new URL('../src/worker.ts', import.meta.url),
   'utf8',
@@ -141,8 +146,12 @@ function ambiente(campos = {}) {
       }
     },
   };
+  sql.exec('ALTER TABLE relatorio_despesa_viagem ADD COLUMN reembolso_caixa_share INTEGER DEFAULT 1');
+  sql.exec(migrationReembolso);
   const deps = {
     semSegredos,
+    ESTADO_SINCRONIZACAO_REEMBOLSO_SQL,
+    executarSincronizacaoReembolso,
     extractSupabaseUserId: () => null,
     retornarRelatorioRascunho,
     CONCORRENCIA_RELATORIO_SQL,
@@ -174,6 +183,7 @@ function ambiente(campos = {}) {
     persistirMetadadosFinanceirosRelatorio: async () => {},
     sincronizarRelatorioViagemFinanceiro: async () => sincronizacoes++,
   };
+  deps.sincronizarReembolsoAprovado = funcao('sincronizarReembolsoAprovado', deps);
   deps.ajusteAnteriorStatement = funcao('ajusteAnteriorStatement', deps);
   deps.historicoAjusteStatements = funcao('historicoAjusteStatements', deps);
   const app = new Hono();
