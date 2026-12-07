@@ -1,3 +1,4 @@
+import { opcoesCustoEmprestimo, registrarCustoEmprestimo } from './custosEmprestimo'
 import { Hono } from "hono"
 import { loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
 import { selecionarColunaOpcional } from "./schemaSql"
@@ -211,6 +212,7 @@ recibosRoutes.get('/recibos', async (c) => {
         rateio_linhas: rateiosPorRecibo.get(String(recibo.id)) ?? [],
         conta_pagar_id: contaProgramadaPorRecibo.get(String(recibo.id)) ?? null,
         envio_email_registrado: holdingComEmailEnviado.has(String(recibo.id)),
+        custo_emprestimo_registrado: String(recibo.lancamento_id ?? '').startsWith('emprestimo:'),
         despesa_programada: contaProgramadaPorRecibo.has(String(recibo.id)) || rateioCriadoPorRecibo.has(String(recibo.id)),
       }
     })
@@ -305,9 +307,23 @@ recibosRoutes.patch('/recibos/:id/status', async (c) => {
   } catch (error) { return errorResponse(c, error) }
 })
 
+recibosRoutes.get('/recibos/:id/custo-emprestimo', async c => {
+  const user=c.get('userId')
+  if(!user || !await usuarioPodeGerenciarFinanceiro(c.env.SHARE_DB,user)) return c.json({error:'nao_autorizado'},403)
+  try { return c.json(await opcoesCustoEmprestimo(c.env.SHARE_DB,c.req.param('id'))) }
+  catch(error) { return c.json({error:error instanceof Error?error.message:'erro_custo_emprestimo'},409) }
+})
+recibosRoutes.post('/recibos/:id/custo-emprestimo', async c => {
+  const user=c.get('userId')
+  if(!user || !await usuarioPodeGerenciarFinanceiro(c.env.SHARE_DB,user)) return c.json({error:'nao_autorizado'},403)
+  try { return c.json(await registrarCustoEmprestimo(c.env.SHARE_DB,c.req.param('id'),await c.req.json(),user)) }
+  catch(error) { return c.json({error:error instanceof Error?error.message:'erro_custo_emprestimo'},409) }
+})
 recibosRoutes.post('/recibos/:id/enviar-despesa-rateio', async (c) => {
   try {
     const body = await c.req.json<Record<string, unknown>>().catch(() => ({} as Record<string, unknown>))
+    const emprestimo = await c.env.SHARE_DB.prepare("SELECT r.id FROM recibos r JOIN cotista_aeronave ca ON ca.id=r.pagador_id WHERE r.id=? AND r.pagador_tipo='cotista_aeronave' AND ca.aeronave_id<>r.aeronave_id AND r.rateado=0 AND EXISTS(SELECT 1 FROM lancamentos_diario_bordo d WHERE d.aeronave_id=r.aeronave_id AND d.voo_emprestado=1 AND ((ca.cliente_id IS NOT NULL AND d.cliente_tomador_emprestimo_id=ca.cliente_id) OR (ca.socio_id IS NOT NULL AND d.socio_tomador_emprestimo_id=ca.socio_id)))").bind(c.req.param('id')).first()
+    if(emprestimo) return c.json({error:'utilize_custo_voo_emprestimo'},409)
     const result = await enviarReciboPagamentoParaRateio(c.env.SHARE_DB, c.req.param('id'), c.get('userId') || null, body)
     return c.json(result, result.idempotent ? 200 : 201)
   } catch (error) { return errorResponse(c, error) }
