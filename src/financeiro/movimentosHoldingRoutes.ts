@@ -251,6 +251,9 @@ movimentosHoldingRoutes.post('/movimentos-holding/:id/baixa', async (c) => {
     const revisao = usaRevisao ? await readSettlementRevision(db, chaveRevisao) : 0
     const movimento = await db.prepare('SELECT * FROM movimentos_holding WHERE id = ? AND tipo_caixa = \'HOLD\'').bind(movimentoId).first<Row>()
     if (!movimento) return c.json({ error: 'movimento_holding_nao_encontrado' }, 404)
+    if (movimentoId.startsWith('relatorio-holding-reembolso:') && (caixaOrigem !== 'HOLDING' || pagamentoDireto)) {
+      return c.json({ error: 'reembolso_tripulante_exige_conta_da_holding' }, 400)
+    }
     const receitaShare = await db.prepare("SELECT id FROM contas_areceber WHERE movimentos_id = ? AND UPPER(status) <> 'CANCELADO' LIMIT 1").bind(movimentoId).first<{ id: string }>()
     if (receitaShare && caixaOrigem !== 'SHARE') return c.json({ error: 'Este pagamento está vinculado a uma receita da Share. Registre o recebimento vinculado para conciliar os dois caixas.', conta_receber_id: receitaShare.id }, 409)
     const entrada = movimentoEhEntrada(movimento.fluxo)

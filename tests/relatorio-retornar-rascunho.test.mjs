@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
 import ts from 'typescript';
 import { Hono } from 'hono';
-import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, executarSincronizacaoReembolso } from '../src/lib/sincronizacaoReembolsoViagem.ts';
+import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, executarSincronizacaoReembolso } from '../src/lib/sincronizacaoReembolsoViagem.ts';
 import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts';
 import {
   retornarRelatorioRascunho,
@@ -147,10 +147,11 @@ function ambiente(campos = {}) {
     },
   };
   sql.exec('ALTER TABLE relatorio_despesa_viagem ADD COLUMN reembolso_caixa_share INTEGER DEFAULT 1');
+  sql.exec('CREATE TABLE holdings(id TEXT); ALTER TABLE relatorio_despesa_viagem ADD COLUMN socio_id TEXT; ALTER TABLE relatorio_despesa_viagem ADD COLUMN cliente_id TEXT');
   sql.exec(migrationReembolso);
   const deps = {
     semSegredos,
-    ESTADO_SINCRONIZACAO_REEMBOLSO_SQL,
+    ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL,
     executarSincronizacaoReembolso,
     extractSupabaseUserId: () => null,
     retornarRelatorioRascunho,

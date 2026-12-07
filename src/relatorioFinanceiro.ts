@@ -96,14 +96,14 @@ function payerDescription(report: ReportRow, payer: Payer): string {
   return ['Relatório Despesa de Viagem', matricula, nomeTripulante].filter(Boolean).join(' - ')
 }
 
-async function prepareInsert(db: D1Database, table: string, row: Record<string, unknown>): Promise<D1PreparedStatement> {
+async function prepareInsert(db: D1Database, table: string, row: Record<string, unknown>, ignorarIdExistente = false): Promise<D1PreparedStatement> {
   const info = await db.prepare(`SELECT name FROM pragma_table_info('${table}')`).all<{ name: string }>()
   const columns = new Set((info.results || []).map((item) => String(item.name)))
   if (!columns.size) throw new Error(`tabela_financeira_ausente:${table}`)
   const entries = Object.entries(row).filter(([column, value]) => columns.has(column) && value !== undefined)
   if (!entries.length) throw new Error(`tabela_financeira_sem_colunas:${table}`)
   const names = entries.map(([column]) => column)
-  return db.prepare(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})`).bind(...entries.map(([, value]) => value ?? null))
+  return db.prepare(`INSERT INTO ${table} (${names.join(', ')}) VALUES (${names.map(() => '?').join(', ')})${ignorarIdExistente ? ' ON CONFLICT(id) DO NOTHING' : ''}`).bind(...entries.map(([, value]) => value ?? null))
 }
 
 export async function selectCotistas(db: D1Database, report: ReportRow): Promise<{ kind: OwnerKind; rows: CotistaRow[] }> {
@@ -475,91 +475,6 @@ async function ensureLancamentoCustoIntegral(
   return id
 }
 
-async function addRateiosHolding(
-  db: D1Database,
-  statements: D1PreparedStatement[],
-  report: ReportRow,
-  allocations: Allocation[],
-  amountCentavos: number,
-  description: string,
-  userId: string | null,
-  envioDireto?: EnvioDireto,
-  movimentoExistente?: string,
-) {
-  const movimentoStatus = 'EM_ABERTO'
-  const rateioStatus = 'EM_ABERTO'
-  const movimentoId = movimentoExistente || (envioDireto ? `relatorio-direto:${report.id}` : `relatorio-holding:${report.id}`)
-  const categoria = await resolveCategoriaClienteRelatorio(db, report)
-  const rateiosExistentes = movimentoExistente
-    ? await db.prepare(`SELECT rh.socio_id
-        FROM financeiro_vinculos fv JOIN rateio_hold rh ON rh.id = fv.destino_id
-       WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ? AND fv.destino_tipo = 'RATEIO_HOLD'`)
-      .bind(text(report.id)).all<{ socio_id: string }>()
-    : null
-  const sociosComRateio = new Set(rateiosExistentes?.results.map((row) => row.socio_id) || [])
-  if (!movimentoExistente) statements.push(await prepareInsert(db, 'movimentos_holding', {
-    id: movimentoId,
-    holding_id: allocations[0]?.holding_id,
-    socio_id: allocations[0]?.socio_id,
-    aeronave_id: text(report.aeronave_id),
-    tipo_caixa: 'HOLD',
-    periodicidade: envioDireto?.periodicidade,
-    tipo_rateio: envioDireto?.tipoRateio,
-    numero_doc: envioDireto ? text(report.numero_relatorio) : undefined,
-    url_doc: envioDireto ? text(report.pdf_path) || null : undefined,
-    email_enviado_id: envioDireto?.emailId,
-    email_enviado_em: envioDireto?.emailId ? new Date().toISOString() : undefined,
-    data_emissao: dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)),
-    data_vencimento: envioDireto?.vencimento || dateValue(report.data_vencimento_reembolso, dateValue(report.data_fim, dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)))),
-    data_pagamento: null,
-    descricao: description,
-    categoria_id: categoria.id,
-    categoria_nome: categoria.nome,
-    grupo_categoria: 'DESPESAS DE VIAGEM',
-    fluxo: 'SAIDA',
-    valor_centavos: amountCentavos,
-    status: movimentoStatus,
-    pago_diretamente: 0,
-    colaborador_id: null,
-    criado_por: userId,
-    observacoes: `Origem: relatório ${text(report.numero_relatorio) || text(report.id)}`,
-  }))
-  await addLinkStatements(db, statements, text(report.id), 'MOVIMENTO_HOLDING', movimentoId, 'RELATORIO_MOVIMENTO_HOLDING')
-  for (const allocation of allocations) {
-    if (!allocation.socio_id || sociosComRateio.has(allocation.socio_id)) continue
-    const rateioId = envioDireto ? `relatorio-direto:${report.id}:${allocation.id}` : uuid()
-    statements.push(await prepareInsert(db, 'rateio_hold', {
-      id: rateioId,
-      movimento_id: movimentoId,
-      movimento_holding_id: movimentoId,
-      aeronave_id: text(report.aeronave_id),
-      socio_id: allocation.socio_id,
-      data_emissao: dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)),
-      data_vencimento: envioDireto?.vencimento || dateValue(report.data_fim, dateValue(report.data_inicio, new Date().toISOString().slice(0, 10))),
-      data_pagamento: null,
-      categoria_id: categoria.id,
-      categoria_nome: categoria.nome,
-      subcategoria_1: categoria.subcategoria_1,
-      subcategoria_2: categoria.subcategoria_2,
-      subcategoria_3: categoria.subcategoria_3,
-      subcategoria_4: categoria.subcategoria_4,
-      tipo_rateio: envioDireto?.tipoRateio || 'VARIAVEL_POR_VOO',
-      periodicidade: envioDireto?.periodicidade || 'EVENTUAL',
-      percentual_sociedade: numberValue(allocation.percentual_sociedade) || allocation.percentual_uso,
-      percentual_uso: allocation.percentual_uso,
-      valor_total_centavos: amountCentavos,
-      valor_rateado_centavos: allocation.valor_rateado_centavos,
-      pago_por: null,
-      pago_diretamente: 0,
-      status: rateioStatus,
-      descricao_despesa: description,
-      observacoes: `Origem: relatório ${text(report.numero_relatorio) || text(report.id)}`,
-    }))
-    await addLinkStatements(db, statements, text(report.id), 'RATEIO_HOLD', rateioId, 'RELATORIO_RATEIO_HOLD')
-  }
-  return movimentoId
-}
-
 export async function registrarDespesaDiretaRelatorioViagem(
   db: D1Database,
   report: ReportRow,
@@ -573,29 +488,26 @@ export async function registrarDespesaDiretaRelatorioViagem(
 
   const { kind, rows } = await selectCotistas(db, report)
   if (!rows.length) throw new Error('cotista_aeronave_nao_encontrado_para_o_relatorio')
-  const allocations = allocate(total, rows, kind === 'HOLDING')
+  if (kind === 'HOLDING') throw new Error('pagamento_pelo_caixa_holding')
+  const allocations = allocate(total, rows)
   const description = payerDescription(report, 'cliente')
   const statements: D1PreparedStatement[] = []
-  if (kind === 'HOLDING') {
-    await addRateiosHolding(db, statements, report, allocations, total, description, userId, envio)
-  } else {
-    const categoria = await resolveCategoriaClienteRelatorio(db, report)
-    const clienteId = await findLancamentoClientId(db, report.cliente_id)
-    const numeroVooId = text(report.numero_voo)
-      ? (await db.prepare('SELECT id FROM solicitacoes_reserva_voo WHERE numero_voo = ?1 AND solicitacao_origem_id IS NULL LIMIT 1')
-        .bind(text(report.numero_voo)).first<{ id: string }>())?.id || null
-      : null
-    const lancamentoId = await ensureLancamentoCustoIntegral(
-      db, statements, report, allocations, total, description, envio.vencimento, numeroVooId, clienteId, userId, categoria, envio,
-    )
-    const valorPagoPeloCliente = Math.round(expenses
-      .filter((expense) => normalizePayer(expense.pago_por ?? expense.paid_by) === 'cliente')
-      .reduce((sum, expense) => sum + expense.valor, 0) * 100)
-    await addRateiosCliente(db, statements, report, allocations, total, description, lancamentoId, valorPagoPeloCliente, categoria, envio)
-    statements.push(db.prepare(`UPDATE lancamentos SET tipo_rateio = ?, email_enviado_id = COALESCE(?, email_enviado_id),
-      email_enviado_em = CASE WHEN ? IS NOT NULL THEN COALESCE(email_enviado_em, CURRENT_TIMESTAMP) ELSE email_enviado_em END
-      WHERE id = ?`).bind(envio.tipoRateio, envio.emailId, envio.emailId, lancamentoId))
-  }
+  const categoria = await resolveCategoriaClienteRelatorio(db, report)
+  const clienteId = await findLancamentoClientId(db, report.cliente_id)
+  const numeroVooId = text(report.numero_voo)
+    ? (await db.prepare('SELECT id FROM solicitacoes_reserva_voo WHERE numero_voo = ?1 AND solicitacao_origem_id IS NULL LIMIT 1')
+      .bind(text(report.numero_voo)).first<{ id: string }>())?.id || null
+    : null
+  const lancamentoId = await ensureLancamentoCustoIntegral(
+    db, statements, report, allocations, total, description, envio.vencimento, numeroVooId, clienteId, userId, categoria, envio,
+  )
+  const valorPagoPeloCliente = Math.round(expenses
+    .filter((expense) => normalizePayer(expense.pago_por ?? expense.paid_by) === 'cliente')
+    .reduce((sum, expense) => sum + expense.valor, 0) * 100)
+  await addRateiosCliente(db, statements, report, allocations, total, description, lancamentoId, valorPagoPeloCliente, categoria, envio)
+  statements.push(db.prepare(`UPDATE lancamentos SET tipo_rateio = ?, email_enviado_id = COALESCE(?, email_enviado_id),
+    email_enviado_em = CASE WHEN ? IS NOT NULL THEN COALESCE(email_enviado_em, CURRENT_TIMESTAMP) ELSE email_enviado_em END
+    WHERE id = ?`).bind(envio.tipoRateio, envio.emailId, envio.emailId, lancamentoId))
   statements.push(db.prepare(`UPDATE relatorio_despesa_viagem SET status = 'enviado_cliente',
       data_vencimento_reembolso = ?, enviado_para_cliente_em = COALESCE(enviado_para_cliente_em, CURRENT_TIMESTAMP),
       programado_pagamento_em = COALESCE(programado_pagamento_em, CURRENT_TIMESTAMP), atualizado_em = CURRENT_TIMESTAMP
@@ -609,11 +521,50 @@ export async function registrarDespesaDiretaRelatorioViagem(
   }
 }
 
+async function reembolsarTripulantesPelaHolding(
+  db: D1Database, report: ReportRow, cotista: CotistaRow, userId: string | null,
+) {
+  const destinos: Array<{ tipo: string; id: string }> = []
+  if (!['aprovado', 'enviado_cliente'].includes(text(report.status).toLowerCase())) return { idempotent: true, destinos }
+  const statements: D1PreparedStatement[] = []
+  const despesas = expensesFromReport(report)
+  for (const payer of ['tripulante_1', 'tripulante_2'] as const) {
+    const valor = Math.round(despesas.filter(d => normalizePayer(d.pago_por ?? d.paid_by) === payer)
+      .reduce((soma, d) => soma + numberValue(d.valor), 0) * 100)
+    if (valor <= 0) continue
+    const tripulanteId = text(payer === 'tripulante_1' ? report.tripulacao_id : report.tripulante_id_2)
+    if (!tripulanteId) throw new Error(`${payer}_obrigatorio_para_despesa`)
+    const nome = text(payer === 'tripulante_1' ? report.nome_tripulante : report.nome_tripulante_2)
+      || (payer === 'tripulante_1' ? 'Tripulante 1' : 'Tripulante 2')
+    const categoria = await resolveCategoriaClienteRelatorio(db, report)
+    const id = `relatorio-holding-reembolso:${report.id}:${payer}`
+    statements.push(await prepareInsert(db, 'movimentos_holding', {
+      id, holding_id: cotista.holding_id, socio_id: cotista.socio_id, aeronave_id: text(report.aeronave_id),
+      tipo_caixa: 'HOLD', fluxo: 'SAIDA', status: 'EM_ABERTO', escopo_financeiro: 'FINANCEIRO',
+      valor_centavos: valor, favorecido: nome, fornecedor_nome: nome,
+      colaborador_id: await findTripulanteUserId(db, tripulanteId), tripulante_id: tripulanteId,
+      descricao: `Reembolso a ${nome} — Relatório ${text(report.numero_relatorio) || report.id}`,
+      categoria_id: categoria.id, categoria_nome: categoria.nome, grupo_categoria: 'DESPESAS DE VIAGEM',
+      data_emissao: dateValue(report.data_inicio, new Date().toISOString().slice(0, 10)),
+      data_vencimento: calcularVencimentoReembolsoTripulante(report), data_pagamento: null,
+      numero_doc: text(report.numero_relatorio), url_doc: text(report.pdf_path) || null,
+      pago_diretamente: 0, criado_por: userId,
+      origem_tipo: 'RELATORIO_DESPESA_VIAGEM', origem_id: text(report.id),
+    }, true))
+    await addLinkStatements(db, statements, text(report.id), 'MOVIMENTO_HOLDING', id, 'RELATORIO_MOVIMENTO_HOLDING')
+    destinos.push({ tipo: 'MOVIMENTO_HOLDING', id })
+  }
+  const resultados = statements.length ? await db.batch(statements) : []
+  return { idempotent: resultados.every(r => !r?.meta?.changes), destinos }
+}
+
 export async function sincronizarRelatorioViagemFinanceiro(
   db: D1Database,
   report: ReportRow,
   userId: string | null,
 ): Promise<{ idempotent: boolean; destinos: Array<{ tipo: string; id: string }> }> {
+  const { kind, rows } = await selectCotistas(db, report)
+  if (kind === 'HOLDING') return reembolsarTripulantesPelaHolding(db, report, rows.find(row => row.socio_id === report.socio_id) || rows[0], userId)
   if (report.reembolso_caixa_share === 0) return { idempotent: true, destinos: [] }
   const numeroVooId = text(report.numero_voo)
     ? (await db.prepare('SELECT id FROM solicitacoes_reserva_voo WHERE numero_voo = ?1 AND solicitacao_origem_id IS NULL LIMIT 1').bind(text(report.numero_voo)).first<{ id: string }>())?.id || null
@@ -631,8 +582,7 @@ export async function sincronizarRelatorioViagemFinanceiro(
     const payer = normalizePayer(expense.pago_por ?? expense.paid_by)
     grouped.set(payer, [...(grouped.get(payer) || []), expense])
   }
-  const { kind, rows } = await selectCotistas(db, report)
-  const rateioAllocations = allocate(reportTotalCentavos, rows, kind === 'HOLDING')
+  const rateioAllocations = allocate(reportTotalCentavos, rows)
   const categoriaCliente = kind === 'CLIENTE'
     ? await resolveCategoriaClienteRelatorio(db, report)
     : null
@@ -652,25 +602,6 @@ export async function sincronizarRelatorioViagemFinanceiro(
       )
       await addRateiosCliente(db, statements, report, rateioAllocations, reportTotalCentavos,
         reportDescription, lancamentoCustoId, pagamentoDiretoCentavos, categoriaCliente!)
-    }
-    const consolidatedMovement = kind === 'HOLDING'
-      ? await db.prepare(`SELECT fv.destino_id AS id FROM financeiro_vinculos fv
-          INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
-          WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
-            AND fv.destino_tipo = 'MOVIMENTO_HOLDING'
-          ORDER BY CASE WHEN mh.descricao = ?2 THEN 0 ELSE 1 END, fv.criado_em LIMIT 1`)
-        .bind(reportId, reportDescription).first<{ id: string }>()
-      : null
-    const consolidatedMovementId = kind === 'HOLDING' && rateioAllocations.length
-      ? await addRateiosHolding(db, statements, report, rateioAllocations, reportTotalCentavos,
-        reportDescription, userId, undefined, consolidatedMovement?.id)
-      : null
-    if (consolidatedMovementId) {
-      statements.push(db.prepare(`UPDATE movimentos_holding SET fornecedor_nome = ?, numero_doc = ?, url_doc = ?, data_vencimento = ?
-        WHERE id = ?`).bind(
-        FORNECEDOR_RELATORIO_VIAGEM, text(report.numero_relatorio), text(report.pdf_path) || null,
-        existingDueDate, consolidatedMovementId,
-      ))
     }
     const existingReceivableAmount = [...grouped.entries()]
       .filter(([payer]) => payer !== 'cliente')
@@ -704,69 +635,55 @@ export async function sincronizarRelatorioViagemFinanceiro(
       if (payer === 'tripulante_2' && !text(report.tripulante_id_2)) throw new Error('tripulante_2_obrigatorio_para_despesa')
       const description = payerDescription(report, payer)
       let lancamentoId: string | null = null
-      let movimentoHoldingId: string | null = consolidatedMovementId
-      if (kind === 'HOLDING') {
-        if (!consolidatedMovementId) {
-          const movimento = await db.prepare(`SELECT destino_id AS id FROM financeiro_vinculos fv
-            INNER JOIN movimentos_holding mh ON mh.id = fv.destino_id
-            WHERE fv.origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND fv.origem_id = ?1
-              AND fv.destino_tipo = 'MOVIMENTO_HOLDING' AND mh.descricao = ?2 LIMIT 1`).bind(reportId, description).first<{ id: string }>()
-          movimentoHoldingId = text(movimento?.id) || null
-          await db.prepare(`UPDATE movimentos_holding SET valor_centavos = ?, descricao = ?, fornecedor_nome = ?, numero_doc = ?, url_doc = ?, data_vencimento = ?
-            WHERE id IN (SELECT destino_id FROM financeiro_vinculos WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ? AND destino_tipo = 'MOVIMENTO_HOLDING')
-              AND descricao = ?`).bind(amountCentavos, description, FORNECEDOR_RELATORIO_VIAGEM, text(report.numero_relatorio), text(report.pdf_path) || null, existingDueDate, reportId, description).run()
-        }
-      } else {
-        const lancamentoExistente = await db.prepare(`SELECT id FROM lancamentos
-          WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?1 AND idempotency_key = ?2
-          LIMIT 1`).bind(reportId, `RELATORIO_DESPESA_VIAGEM:${reportId}:${payer}`).first<{ id: string }>()
-        lancamentoId = text(lancamentoExistente?.id) || null
-        const dataEmissao = await dataEmissaoRelatorio(db, report, lancamentoId)
-        if (lancamentoId) {
-          await db.prepare(`UPDATE lancamentos SET valor_centavos = ?, descricao = ?, fornecedor_nome = ?, numero_doc = ?, numero_voo = ?, periodicidade = 'EVENTUAL', url_doc = ?, cotista_aeronave_id = ?, cliente_id = ?, data_emissao = ?, data_vencimento = ?, categoria_share_id = ?, categoria_nome = ?, grupo_categoria = ?, escopo_financeiro = 'CAIXA_SHARE'
-            WHERE id = ?`).bind(amountCentavos, description, FORNECEDOR_RELATORIO_VIAGEM, text(report.numero_relatorio), numeroVooId, text(report.pdf_path) || null, rows[0]?.id || null, clienteLancamentoId, dataEmissao, existingDueDate, shareCategory.categoria_share_id, shareCategory.categoria_nome, shareCategory.grupo_categoria, lancamentoId).run()
-        } else if (payer === 'tripulante_1' || payer === 'tripulante_2') {
-          const tripulanteId = payer === 'tripulante_1' ? report.tripulacao_id : report.tripulante_id_2
-          const tripulanteUserId = await findTripulanteUserId(db, tripulanteId)
-          lancamentoId = uuid()
-          statements.push(await prepareInsert(db, 'lancamentos', {
-            id: lancamentoId,
-            aeronave_id: text(report.aeronave_id),
-            colaborador_id: tripulanteUserId,
-            data_emissao: dataEmissao,
-            data_vencimento: existingDueDate,
-            data_pagamento: null,
-            descricao: description,
-            fornecedor_nome: FORNECEDOR_RELATORIO_VIAGEM,
-            numero_doc: text(report.numero_relatorio),
-            numero_voo: numeroVooId,
-            url_doc: text(report.pdf_path) || null,
-            cotista_aeronave_id: rows[0]?.id || null,
-            cliente_id: text(report.cliente_id) || null,
-            ...shareCategory,
-            status: 'EM_ABERTO',
-            fluxo: 'SAIDA',
-            tipo_caixa: 'SHARE',
-            valor_centavos: amountCentavos,
-            pago_por: null,
-            pago_diretamente: 0,
-            reembolsavel: 1,
-            reembolso_quitado: 0,
-            escopo_financeiro: 'CAIXA_SHARE',
-            forma_pagamento: null,
-            observacoes: `Origem: relatório ${text(report.numero_relatorio) || reportId}`,
-            criado_por: userId,
-            origem_tipo: 'RELATORIO_DESPESA_VIAGEM',
-            origem_id: reportId,
-            idempotency_key: `RELATORIO_DESPESA_VIAGEM:${reportId}:${payer}`,
-          }))
-          await addLinkStatements(db, statements, reportId, 'LANCAMENTO', lancamentoId, 'RELATORIO_LANCAMENTO')
-        }
+      const lancamentoExistente = await db.prepare(`SELECT id FROM lancamentos
+        WHERE origem_tipo = 'RELATORIO_DESPESA_VIAGEM' AND origem_id = ?1 AND idempotency_key = ?2
+        LIMIT 1`).bind(reportId, `RELATORIO_DESPESA_VIAGEM:${reportId}:${payer}`).first<{ id: string }>()
+      lancamentoId = text(lancamentoExistente?.id) || null
+      const dataEmissao = await dataEmissaoRelatorio(db, report, lancamentoId)
+      if (lancamentoId) {
+        await db.prepare(`UPDATE lancamentos SET valor_centavos = ?, descricao = ?, fornecedor_nome = ?, numero_doc = ?, numero_voo = ?, periodicidade = 'EVENTUAL', url_doc = ?, cotista_aeronave_id = ?, cliente_id = ?, data_emissao = ?, data_vencimento = ?, categoria_share_id = ?, categoria_nome = ?, grupo_categoria = ?, escopo_financeiro = 'CAIXA_SHARE'
+          WHERE id = ?`).bind(amountCentavos, description, FORNECEDOR_RELATORIO_VIAGEM, text(report.numero_relatorio), numeroVooId, text(report.pdf_path) || null, rows[0]?.id || null, clienteLancamentoId, dataEmissao, existingDueDate, shareCategory.categoria_share_id, shareCategory.categoria_nome, shareCategory.grupo_categoria, lancamentoId).run()
+      } else if (payer === 'tripulante_1' || payer === 'tripulante_2') {
+        const tripulanteId = payer === 'tripulante_1' ? report.tripulacao_id : report.tripulante_id_2
+        const tripulanteUserId = await findTripulanteUserId(db, tripulanteId)
+        lancamentoId = uuid()
+        statements.push(await prepareInsert(db, 'lancamentos', {
+          id: lancamentoId,
+          aeronave_id: text(report.aeronave_id),
+          colaborador_id: tripulanteUserId,
+          data_emissao: dataEmissao,
+          data_vencimento: existingDueDate,
+          data_pagamento: null,
+          descricao: description,
+          fornecedor_nome: FORNECEDOR_RELATORIO_VIAGEM,
+          numero_doc: text(report.numero_relatorio),
+          numero_voo: numeroVooId,
+          url_doc: text(report.pdf_path) || null,
+          cotista_aeronave_id: rows[0]?.id || null,
+          cliente_id: text(report.cliente_id) || null,
+          ...shareCategory,
+          status: 'EM_ABERTO',
+          fluxo: 'SAIDA',
+          tipo_caixa: 'SHARE',
+          valor_centavos: amountCentavos,
+          pago_por: null,
+          pago_diretamente: 0,
+          reembolsavel: 1,
+          reembolso_quitado: 0,
+          escopo_financeiro: 'CAIXA_SHARE',
+          forma_pagamento: null,
+          observacoes: `Origem: relatório ${text(report.numero_relatorio) || reportId}`,
+          criado_por: userId,
+          origem_tipo: 'RELATORIO_DESPESA_VIAGEM',
+          origem_id: reportId,
+          idempotency_key: `RELATORIO_DESPESA_VIAGEM:${reportId}:${payer}`,
+        }))
+        await addLinkStatements(db, statements, reportId, 'LANCAMENTO', lancamentoId, 'RELATORIO_LANCAMENTO')
       }
-      if ((kind === 'CLIENTE' || kind === 'HOLDING') && (payer === 'tripulante_1' || payer === 'tripulante_2')) {
+      if (payer === 'tripulante_1' || payer === 'tripulante_2') {
         await addTripulantePayableStatements(
           db, statements, report, payer, amountCentavos, description,
-          calcularVencimentoReembolsoTripulante(report), lancamentoId, movimentoHoldingId, userId,
+          calcularVencimentoReembolsoTripulante(report), lancamentoId, null, userId,
         )
       }
     }
@@ -783,10 +700,7 @@ export async function sincronizarRelatorioViagemFinanceiro(
   const valorAReceberCentavos = [...grouped.entries()]
     .filter(([payer]) => payer !== 'cliente')
     .reduce((total, [, payerExpenses]) => total + Math.round(payerExpenses.reduce((sum, expense) => sum + numberValue(expense.valor), 0) * 100), 0)
-  let reportMovementHoldingId: string | null = null
-
   if (reportTotalCentavos > 0 && rateioAllocations.length) {
-    if (kind === 'CLIENTE') {
       const lancamentoCustoId = await ensureLancamentoCustoIntegral(
         db, statements, report, rateioAllocations, reportTotalCentavos, reportDescription,
         dueDate, numeroVooId, clienteLancamentoId, userId, categoriaCliente!,
@@ -794,12 +708,6 @@ export async function sincronizarRelatorioViagemFinanceiro(
       destinos.push({ tipo: 'LANCAMENTO', id: lancamentoCustoId })
       await addRateiosCliente(db, statements, report, rateioAllocations, reportTotalCentavos,
         reportDescription, lancamentoCustoId, pagamentoDiretoCentavos, categoriaCliente!)
-    } else {
-      reportMovementHoldingId = await addRateiosHolding(
-        db, statements, report, rateioAllocations, reportTotalCentavos, reportDescription, userId,
-      )
-      destinos.push({ tipo: 'MOVIMENTO_HOLDING', id: reportMovementHoldingId })
-    }
   }
 
   for (const [payer, payerExpenses] of grouped.entries()) {
@@ -807,11 +715,9 @@ export async function sincronizarRelatorioViagemFinanceiro(
     const amountCentavos = Math.round(payerExpenses.reduce((sum, expense) => sum + numberValue(expense.valor), 0) * 100)
     if (amountCentavos <= 0) continue
     const description = payerDescription(report, payer)
-    const allocations = allocate(amountCentavos, rows, kind === 'HOLDING')
-    if (!allocations.length && kind === 'HOLDING') continue
+    const allocations = allocate(amountCentavos, rows)
 
     let lancamentoId: string | null = null
-    const movimentoHoldingId = reportMovementHoldingId
     const tripulanteUserId = payer === 'tripulante_1'
       ? await findTripulanteUserId(db, report.tripulacao_id)
       : payer === 'tripulante_2'
@@ -860,10 +766,10 @@ export async function sincronizarRelatorioViagemFinanceiro(
 
     }
 
-    if ((kind === 'CLIENTE' || kind === 'HOLDING') && (payer === 'tripulante_1' || payer === 'tripulante_2')) {
+    if (payer === 'tripulante_1' || payer === 'tripulante_2') {
       const payableId = await addTripulantePayableStatements(
         db, statements, report, payer, amountCentavos, description,
-        calcularVencimentoReembolsoTripulante(report), lancamentoId, movimentoHoldingId, userId,
+        calcularVencimentoReembolsoTripulante(report), lancamentoId, null, userId,
       )
       if (payableId) destinos.push({ tipo: 'CONTA_PAGAR', id: payableId })
     }

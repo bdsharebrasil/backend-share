@@ -97,3 +97,26 @@ test('baixa feita no caixa Holding aceita pagamento direto sem conta e marca rat
   assert.deepEqual(rateio, { status: 'PAGO', pago_diretamente: 1, valor_pago_real_centavos: 10000 });
   assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE movimentos_id='m'").get().banco_pagamento, null);
 });
+
+test('reembolso de viagem ao tripulante só é baixado com a conta da própria holding', async (t) => {
+  const { sqlite, app, env } = ambiente();
+  t.after(() => sqlite.close());
+  const id = 'relatorio-holding-reembolso:relatorio:tripulante_1';
+  sqlite.prepare("INSERT INTO movimentos_holding (id,tipo_caixa,holding_id,fluxo,status,valor_centavos) VALUES (?,'HOLD','h','SAIDA','EM_ABERTO',2500)").run(id);
+  sqlite.exec("INSERT INTO contas_bancarias VALUES ('outra','HOLDING','outra-holding',1)");
+  const baixar = (dados) => app.request(`/api/financeiro/movimentos-holding/${encodeURIComponent(id)}/baixa`, {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ data_pagamento: '2026-12-02', ...dados }),
+  }, env);
+  for (const dados of [
+    { caixa_origem: 'SHARE', conta_bancaria_id: 'share' },
+    { caixa_origem: 'HOLDING', pago_diretamente: true },
+    { caixa_origem: 'HOLDING', conta_bancaria_id: 'outra' },
+  ]) assert.equal((await baixar(dados)).status, 400);
+  assert.equal((await baixar({ caixa_origem: 'HOLDING', conta_bancaria_id: 'holding' })).status, 200);
+  assert.deepEqual({ ...sqlite.prepare('SELECT status, conta_bancaria_id FROM movimentos_holding WHERE id = ?').get(id) },
+    { status: 'PAGO', conta_bancaria_id: 'holding' });
+  for (const tabela of ['lancamentos', 'contas_areceber']) {
+    assert.equal(sqlite.prepare(`SELECT count(*) AS total FROM ${tabela}`).get().total, 0);
+  }
+});

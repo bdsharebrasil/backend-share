@@ -3,9 +3,11 @@ export type EstadoSincronizacaoReembolso = 'pendente' | 'processando' | 'falhou'
 
 const tentativaAtiva = "status = 'processando' AND iniciado_em > datetime('now', '-15 minutes')"
 
+export const REEMBOLSO_HOLDING_SQL = "(NULLIF(trim(r.socio_id), '') IS NOT NULL OR EXISTS (SELECT 1 FROM holdings WHERE id = r.cliente_id))"
+
 // As consultas que usam esta expressão atribuem o alias r ao relatório.
 export const ESTADO_SINCRONIZACAO_REEMBOLSO_SQL = `
-  CASE WHEN COALESCE(r.reembolso_caixa_share, 1) <> 0 AND r.status IN ('aprovado', 'enviado_cliente')
+  CASE WHEN (COALESCE(r.reembolso_caixa_share, 1) <> 0 OR ${REEMBOLSO_HOLDING_SQL}) AND r.status IN ('aprovado', 'enviado_cliente')
     THEN COALESCE((
       SELECT CASE WHEN status = 'processando' AND NOT (${tentativaAtiva}) THEN 'pendente' ELSE status END
       FROM relatorio_viagem_sincronizacao_reembolso
@@ -25,7 +27,7 @@ export async function executarSincronizacaoReembolso(
   const tentativa = await db.prepare(`
     INSERT INTO relatorio_viagem_sincronizacao_reembolso (relatorio_id, usuario_id, origem, status)
     SELECT r.id, ?, ?, 'processando' FROM relatorio_despesa_viagem r
-    WHERE r.id = ? AND r.status = 'aprovado' AND COALESCE(r.reembolso_caixa_share, 1) <> 0
+    WHERE r.id = ? AND r.status = 'aprovado' AND (COALESCE(r.reembolso_caixa_share, 1) <> 0 OR ${REEMBOLSO_HOLDING_SQL})
       AND NOT EXISTS (
         SELECT 1 FROM relatorio_viagem_sincronizacao_reembolso
         WHERE relatorio_id = r.id AND (status = 'concluido' OR (${tentativaAtiva}))

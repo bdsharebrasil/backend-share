@@ -7,8 +7,9 @@ import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, executarSincronizacaoReembolso } fr
 test('preserva a aprovação, audita a falha e retoma sem duplicar o lançamento', async () => {
   const sql = new DatabaseSync(':memory:')
   sql.exec(`
-    CREATE TABLE relatorio_despesa_viagem (id TEXT PRIMARY KEY, status TEXT, reembolso_caixa_share INTEGER);
-    INSERT INTO relatorio_despesa_viagem VALUES ('relatorio', 'aprovado', 1), ('direto', 'aprovado', 0);
+    CREATE TABLE relatorio_despesa_viagem (id TEXT PRIMARY KEY, status TEXT, reembolso_caixa_share INTEGER, socio_id TEXT, cliente_id TEXT);
+    CREATE TABLE holdings (id TEXT);
+    INSERT INTO relatorio_despesa_viagem VALUES ('relatorio', 'aprovado', 1, NULL, NULL), ('direto', 'aprovado', 0, NULL, NULL);
     CREATE TABLE contas_apagar (idempotency_key TEXT PRIMARY KEY);
   `)
   sql.exec(readFileSync(new URL('../migrations/20261206_relatorio_viagem_sincronizacao_reembolso.sql', import.meta.url), 'utf8'))
