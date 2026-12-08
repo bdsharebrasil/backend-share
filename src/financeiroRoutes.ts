@@ -220,6 +220,22 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
   } catch (error) { return errorResponse(c, error) }
 })
 
+// Lista nominal para preenchimento de entradas avulsas. Nenhuma associação de cotista é criada.
+financeiroRoutes.get('/share/pagadores-entrada', async c => {
+  try {
+    const bloqueio = await requireCaixaShareAccess(c)
+    if (bloqueio) return bloqueio
+    const pagadores = await listarTodos(c.env.SHARE_DB, `
+      SELECT 'cliente:' || id AS id, trim(razao_social) AS nome, 'CLIENTE' AS tipo
+        FROM cliente WHERE NULLIF(trim(razao_social),'') IS NOT NULL
+      UNION ALL
+      SELECT 'socio:' || id AS id, trim(nome) AS nome, 'SOCIO_HOLDING' AS tipo
+        FROM hold_socios WHERE NULLIF(trim(nome),'') IS NOT NULL
+      ORDER BY nome COLLATE NOCASE, id`)
+    return c.json({ pagadores })
+  } catch (error) { return errorResponse(c, error) }
+})
+
 financeiroRoutes.get('/lancamentos/opcoes', async (c) => {
   try {
     const db = c.env.SHARE_DB
