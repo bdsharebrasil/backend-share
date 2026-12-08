@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { settleShareExpense, settleShareRevenue } from '../src/financeiro/FinanceiroKernel.ts';
+import { settleShareExpense, settleShareRevenue, criarEntradaAvulsaShare } from '../src/financeiro/FinanceiroKernel.ts';
 import { documentosRelatorio, colunaAnexosLancamento } from '../src/financeiro/documentosRelatorio.ts';
 
 function fixture() {
@@ -124,3 +124,36 @@ test('consulta de anexos funciona com e sem a coluna opcional no D1', async () =
   sql.exec('ALTER TABLE lancamentos ADD COLUMN anexos_json TEXT');
   assert.equal(await colunaAnexosLancamento(db), 'l.anexos_json');
 });
+
+test('tarifa de boleto é entrada exclusiva Share: criação, retry e baixa sem alterar custo cliente', async()=>{
+ const {sql,db}=fixture()
+ sql.exec(`CREATE TABLE categoria_movimentacao_share(id TEXT PRIMARY KEY,nome TEXT,tipo TEXT,grupo_categoria TEXT,reembolsavel INTEGER,categoria_cliente_id TEXT);
+ INSERT INTO categoria_movimentacao_share VALUES('tarifa','TARIFA DE BOLETO','entrada','OUTRAS ENTRADAS',0,NULL),('receita','ADM','entrada','RECEITAS',0,NULL);
+ ALTER TABLE lancamentos ADD COLUMN categoria_share_id TEXT;
+ ALTER TABLE lancamentos ADD COLUMN categoria_nome TEXT;
+ ALTER TABLE lancamentos ADD COLUMN grupo_categoria TEXT;
+ ALTER TABLE lancamentos ADD COLUMN descricao TEXT;
+ ALTER TABLE lancamentos ADD COLUMN fornecedor_nome TEXT;
+ ALTER TABLE lancamentos ADD COLUMN escopo_financeiro TEXT;
+ ALTER TABLE contas_areceber ADD COLUMN categoria_id TEXT;
+ ALTER TABLE contas_areceber ADD COLUMN categoria_nome TEXT;
+ ALTER TABLE contas_areceber ADD COLUMN descricao TEXT;
+ ALTER TABLE contas_areceber ADD COLUMN data_vencimento TEXT;
+ ALTER TABLE contas_areceber ADD COLUMN escopo_financeiro TEXT;`)
+ const input={descricao:'Tarifa boleto - reembolso cliente',categoria_id:'tarifa',valor_centavos:350,data_emissao:'2026-12-08',idempotency_key:'11111111-1111-4111-8111-111111111111',cotista_aeronave_id:'cotista',aeronave_id:'av',categoria_cliente_id:'custo',rateios:[{cotista_id:'cotista',percentual:100}]}
+ const r=await criarEntradaAvulsaShare(db,input,'gestor')
+ const l=sql.prepare('SELECT * FROM lancamentos WHERE id=?').get(r.id)
+ assert.equal(l.fluxo,'ENTRADA');assert.equal(l.tipo_caixa,'SHARE');assert.equal(l.origem_tipo,'ENTRADA_AVULSA');assert.equal(l.grupo_categoria,'OUTRAS ENTRADAS');assert.equal(l.escopo_financeiro,'CAIXA_SHARE');assert.equal(l.reembolsavel,0);assert.equal(l.cotista_aeronave_id,null)
+ assert.equal(l.status,'EM_ABERTO')
+ assert.equal((await criarEntradaAvulsaShare(db,input,'gestor')).id,r.id)
+ await assert.rejects(criarEntradaAvulsaShare(db,{...input,categoria_id:'receita'},'gestor'),{code:'categoria_entrada_avulsa_invalida'})
+ assert.equal(sql.prepare('SELECT count(*) n FROM lancamentos').get().n,2)
+ assert.equal(sql.prepare('SELECT count(*) n FROM contas_areceber WHERE lancamentos_id=?').get(r.id).n,1)
+ await settleShareRevenue(db,r.id,{data_pagamento:'2026-12-08',conta_bancaria_id:'share',forma_pagamento:'PIX'},'gestor')
+ assert.equal(sql.prepare('SELECT status FROM lancamentos WHERE id=?').get(r.id).status,'RECEBIDO')
+ assert.equal(sql.prepare('SELECT status FROM contas_areceber WHERE lancamentos_id=?').get(r.id).status,'RECEBIDO')
+ assert.equal(sql.prepare('SELECT status FROM rateio_despesas').get().status,'EM_ABERTO')
+ assert.equal(sql.prepare("SELECT status FROM contas_areceber WHERE id='recebimento-cliente'").get().status,'EM_ABERTO')
+ assert.equal(sql.prepare('SELECT count(*) n FROM contas_apagar').get().n,0)
+ sql.close()
+})
