@@ -514,6 +514,7 @@ financeiroRoutes.post('/lancamentos/entrada-avulsa', async c => {
 financeiroRoutes.post('/lancamentos/receita', async (c) => {
   try {
     const body = await c.req.json()
+    if (body.categoria_id && await c.env.SHARE_DB.prepare("SELECT id FROM categoria_movimentacao_share WHERE id=? AND upper(trim(grupo_categoria))='OUTRAS ENTRADAS'").bind(body.categoria_id).first()) return c.json({error:'utilize_entrada_avulsa'},400)
     const result = await issueRevenue(
       c.env.SHARE_DB,
       body,
