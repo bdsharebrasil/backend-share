@@ -1,4 +1,5 @@
 import { Hono, Context } from 'hono'
+import { remetentesDisponiveis, ativo } from '../lib/remetentesEmail'
 import { arrayBufferBase64, SIGNATURE_LOGO_BASE64, SIGNATURE_LOGO_CID } from '../lib/emailAssets'
 import { escapeHtml } from '../lib/format'
 import { MAX_ATTACHMENT_TOTAL_SIZE, arrayBufferToBase64, uuid } from '../lib/strings'
@@ -8,7 +9,7 @@ import { chaveStorageDeUrl, shareBrasilBucket, shareBrasilFileName } from '../li
 import { holdingMovementColumn, loadSchema } from '../financeiro/FinanceiroKernel'
 import { selecionarAnexosEnvioPagamento } from '../financeiro/paymentEmailAttachments'
 
-type Bindings = { SHARE_DB: D1Database; FILES: R2Bucket; SHARE_FILES?: R2Bucket; RESEND_API_KEY?: string; INTERNAL_TOKEN?: string; SUPABASE_URL?: string; SUPABASE_ANON_KEY?: string; SUPABASE_SERVICE_ROLE_KEY?: string; VITE_SUPABASE_PUBLISHABLE_KEY?: string; EMAIL_FROM?: string; R2_PUBLIC_URL?: string }
+type Bindings = { SHARE_DB: D1Database; FILES: R2Bucket; SHARE_FILES?: R2Bucket; RESEND_API_KEY?: string; INTERNAL_TOKEN?: string; SUPABASE_URL?: string; SUPABASE_ANON_KEY?: string; SUPABASE_SERVICE_ROLE_KEY?: string; VITE_SUPABASE_PUBLISHABLE_KEY?: string; EMAIL_FROM?: string; R2_PUBLIC_URL?: string; RESEND_WEBHOOK_SECRET?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
 type Variables = Record<string, never>
 
 export const emailRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -416,6 +417,11 @@ emailRoutes.patch('/api/interno/emails/contas-bancarias/:id', async c => {
   for (const [coluna, valor] of atualizacoes) await db.prepare(`UPDATE contas_bancarias SET ${coluna} = ? WHERE id = ?`).bind(valor, id).run()
   return c.json({ ok: true })
 })
+emailRoutes.get('/api/interno/emails/remetentes', async c => {
+  const user=await shareBrasilUser(c)
+  if(!user || !ativo(user.status)) return c.json({error:'nao_autorizado'},403)
+  return c.json({remetentes:await remetentesDisponiveis(c.env,user)})
+})
 emailRoutes.post('/api/interno/emails', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
@@ -439,9 +445,17 @@ emailRoutes.post('/api/interno/emails', async c => {
   // Um departamento pode conter um remetente antigo ou de domínio não
   // verificado no Resend. Nesse caso, use o remetente global verificado em vez
   // de enviar um payload que o provedor certamente rejeitará.
-  const emailFrom = emailFromDepartamento && dominioEmail(emailFromDepartamento) === dominioEmail(remetenteConfigurado)
+  let emailFrom = emailFromDepartamento && dominioEmail(emailFromDepartamento) === dominioEmail(remetenteConfigurado)
     ? emailFromDepartamento
     : remetenteConfigurado
+  let replyTo = emailFromDepartamento || user.email
+  if (body.remetente_id !== undefined) {
+    if (!ativo(user.status)) return c.json({error:'nao_autorizado'},403)
+    const idRemetente=Array.isArray(body.remetente_id)?body.remetente_id[0]:body.remetente_id
+    const escolha=(await remetentesDisponiveis(c.env,user)).find(r=>r.id===idRemetente && r.habilitado)
+    if(!escolha || !escolha.reply_to) return c.json({error:'remetente_nao_autorizado_ou_indisponivel'},403)
+    emailFrom=escolha.from; replyTo=escolha.reply_to
+  }
   if (!c.env.RESEND_API_KEY || !emailFrom) return c.json({ error: 'email_nao_configurado' }, 503)
   await garantirTabelaEmails(c).catch(error => { log.error('[interno/emails] schema de histórico indisponível', error) })
   const db = c.env.SHARE_DB; const anexos: any[] = []; let erroAnexo: string | null = null
@@ -626,7 +640,7 @@ emailRoutes.post('/api/interno/emails', async c => {
         message: 'O envio já foi iniciado. Aguarde a confirmação antes de tentar novamente.',
       }, 409)
     }
-    const response = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${c.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', ...(chaveIdempotencia ? { 'Idempotency-Key': chaveIdempotencia } : {}) }, body: JSON.stringify({ from: emailFrom, reply_to: emailFromDepartamento || user.email, to: destinatarios, ...(copias.length ? { cc: copias } : {}), subject: assunto, html: `<p>${escapeHtml(mensagem).replace(/\n/g, '<br>')}</p>${assinaturaHtml(assinaturaAtual)}`, attachments: [...logoInline, ...anexos] }) })
+    const response = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { Authorization: `Bearer ${c.env.RESEND_API_KEY}`, 'Content-Type': 'application/json', ...(chaveIdempotencia ? { 'Idempotency-Key': chaveIdempotencia } : {}) }, body: JSON.stringify({ from: emailFrom, reply_to: replyTo, to: destinatarios, ...(copias.length ? { cc: copias } : {}), subject: assunto, html: `<p>${escapeHtml(mensagem).replace(/\n/g, '<br>')}</p>${assinaturaHtml(assinaturaAtual)}`, attachments: [...logoInline, ...anexos] }) })
     if (!response.ok) {
       status = 'erro'
       erro = await response.text().catch(() => 'falha_ao_enviar_email')
