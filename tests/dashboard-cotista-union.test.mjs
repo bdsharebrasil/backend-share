@@ -12,8 +12,26 @@ test("dashboard expõe tipo_rateio sem substituir a origem técnica", () => {
 });
 function projectionColumnCount(branch) {
   const selectIndex = branch.search(/\bSELECT\b/i);
-  const fromIndex = branch.search(/\bFROM\b/i);
   assert.notEqual(selectIndex, -1, "cada ramificação deve iniciar com SELECT");
+
+  let fromIndex = -1;
+  let searchDepth = 0;
+  let searchInString = false;
+  for (let index = selectIndex + "SELECT".length; index < branch.length; index += 1) {
+    const character = branch[index];
+    if (searchInString) {
+      if (character === "'" && branch[index + 1] === "'") index += 1;
+      else if (character === "'") searchInString = false;
+      continue;
+    }
+    if (character === "'") searchInString = true;
+    else if (character === "(") searchDepth += 1;
+    else if (character === ")") searchDepth -= 1;
+    else if (searchDepth === 0 && /^FROM\b/i.test(branch.slice(index))) {
+      fromIndex = index;
+      break;
+    }
+  }
   assert.notEqual(fromIndex, -1, "cada ramificação deve conter FROM");
 
   const projection = branch
@@ -39,7 +57,7 @@ function projectionColumnCount(branch) {
 }
 
 test("dashboard Cotista mantém a mesma projeção nas quatro fontes do UNION ALL", () => {
-  const query = source.match(/const rows = await listar\(db, `([\s\S]*?)`, \.\.\.paramsCliente/);
+  const query = source.match(/const rows = await listarTodos\(db, `([\s\S]*?)`, \.\.\.paramsCliente/);
   assert.ok(query, "consulta consolidada do dashboard deve existir");
 
   const branches = query[1].split(/\bUNION ALL\b/i);
@@ -65,7 +83,7 @@ test("dashboard Cotista mantém a mesma projeção nas quatro fontes do UNION AL
 
 
 test("dashboard Cotista prioriza a data de envio de e-mail registrada no rateio", () => {
-  assert.match(source, /COALESCE\(r\.email_enviado_em, l\.email_enviado_em\) AS email_enviado_em/);
+  assert.match(source, /COALESCE\(r\.email_enviado_em, l\.email_enviado_em, e\.email_enviado_em\) AS email_enviado_em/);
   assert.match(source, /COALESCE\(r\.email_enviado_em, mh\.email_enviado_em\) AS email_enviado_em/);
 });
 
@@ -80,13 +98,13 @@ test("dashboard Cotista converte IDs de fornecedor em nomes antes de responder",
 });
 
 test("dashboard Cotista recupera fornecedor, número e PDF do lançamento vinculado ao rateio", () => {
-  const queryStart = source.indexOf("const rows = await listar(db, `");
+  const queryStart = source.indexOf("const rows = await listarTodos(db, `");
   const queryEnd = source.indexOf("`, ...paramsCliente", queryStart);
   assert.notEqual(queryStart, -1, "consulta consolidada do dashboard deve existir");
   assert.notEqual(queryEnd, -1, "consulta consolidada do dashboard deve terminar corretamente");
   const clienteBranch = source.slice(queryStart, queryEnd).split(/\bUNION ALL\b/i)[0];
-  assert.match(clienteBranch, /COALESCE\(r\.fornecedor_id, l\.fornecedores_favoritos_id\) AS fornecedor_id/);
-  assert.match(clienteBranch, /NULLIF\(TRIM\(l\.fornecedor_nome\), ''\) AS fornecedor_nome/);
+  assert.match(clienteBranch, /COALESCE\(r\.fornecedor_id, l\.fornecedores_favoritos_id, e\.fornecedor_id\) AS fornecedor_id/);
+  assert.match(clienteBranch, /COALESCE\(NULLIF\(TRIM\(l\.fornecedor_nome\), ''\), NULLIF\(TRIM\(e\.fornecedor\), ''\)\) AS fornecedor_nome/);
   assert.match(clienteBranch, /NULLIF\(TRIM\(r\.numero_nf\), ''\)[\s\S]*NULLIF\(TRIM\(l\.numero_doc\), ''\)\s*\) AS numero_doc/);
   assert.match(clienteBranch, /COALESCE\(NULLIF\(r\.url_doc, ''\), NULLIF\(r\.documento_url, ''\), NULLIF\(l\.url_doc, ''\)\) AS url_doc/);
   assert.equal((clienteBranch.match(/LEFT JOIN lancamentos l ON l\.id = r\.lancamento_id/g) || []).length, 1);
@@ -110,13 +128,13 @@ test("balanço usa o pagamento real e mantém IDs na matriz de compensação", (
 test("consulta do balanço não limita o histórico e separa período exibido do acumulado", () => {
   assert.doesNotMatch(source, /ORDER BY 4 DESC, 1 DESC LIMIT 1000/);
   assert.match(source, /consolidarRateiosLancamentos\(rowsComDocumentos\.filter\(dentroDoPeriodo\)\)/);
-  assert.match(source, /const compensacao = calcularCompensacaoBalanco\(rows, participantesPermitidos\)/);
+  assert.match(source, /const compensacao = calcularCompensacaoBalanco\(rows\.filter\(row=>!String\(row\.id\)\.startsWith\('emprestimo:'\)\), participantesPermitidos\)/);
   assert.doesNotMatch(source, /filtrosCliente\.push\('date\(r\.data_emissao\) >= date\(\?\)'\)/);
   assert.doesNotMatch(source, /filtrosMovimento\.push\('date\(mh\.data_emissao\) >= date\(\?\)'\)/);
 });
 
 test("dashboard Cotista lê fornecedor e fornecedor_id do rateio_hold", () => {
-  const queryStart = source.indexOf("const rows = await listar(db, `");
+  const queryStart = source.indexOf("const rows = await listarTodos(db, `");
   const queryEnd = source.indexOf("`, ...paramsCliente", queryStart);
   assert.notEqual(queryStart, -1, "consulta consolidada do dashboard deve existir");
   assert.notEqual(queryEnd, -1, "consulta consolidada do dashboard deve terminar corretamente");
