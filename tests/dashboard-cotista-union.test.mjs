@@ -213,15 +213,26 @@ test("pagamento direto parcial reduz o saldo sem transformar o custo integral em
   assert.equal(resultado.saldos[0]?.saldoCentavos, -4750);
 });
 
+test("pagamento direto por outro cotista credita o pagador sem apagar a despesa do participante", () => {
+  const resultado = calcularCompensacaoBalanco([
+    { participante_id: "cotista-devedor", participante_nome: "Devedor", valor_rateado_centavos: 8000, valor_pago_real_centavos: 8000, pago_por: "cotista-pagador", pago_diretamente: 1, status: "PAGO_DIRETAMENTE", fluxo: "SAIDA" },
+  ]);
+  const devedor = resultado.saldos.find((saldo) => saldo.cotistaId === "cotista-devedor");
+  const pagador = resultado.saldos.find((saldo) => saldo.cotistaId === "cotista-pagador");
+  assert.equal(devedor?.totalDevidoCentavos, 8000);
+  assert.equal(devedor?.totalPagoCentavos, 0);
+  assert.equal(pagador?.totalPagoCentavos, 8000);
+});
+
 test("dashboard exclui escopo CAIXA_SHARE da composição de custo", () => {
   assert.match(source, /COALESCE\(l\.escopo_financeiro, 'FINANCEIRO'\) = 'FINANCEIRO'/);
   assert.match(source, /COALESCE\(mh\.escopo_financeiro, 'FINANCEIRO'\) = 'FINANCEIRO'/);
-  assert.match(source, /String\(rateio\.pago_por\) === String\(rateio\.cotista_id\)/);
   const schema = new Map([
     ["lancamentos", new Set(["fluxo", "escopo_financeiro"])],
     ["rateio_despesas", new Set(["lancamento_id", "status"])],
   ]);
-  assert.match(buildLancamentoSemRateioPredicate(schema), /l\.escopo_financeiro/);
+  const predicate = buildLancamentoSemRateioPredicate(schema);
+  assert.match(predicate, /COALESCE\(l\.escopo_financeiro, 'FINANCEIRO'\) <> 'CAIXA_SHARE'/);
 });
 
 test("cópia de cobrança do relatório não reaparece como despesa além do custo integral", () => {
