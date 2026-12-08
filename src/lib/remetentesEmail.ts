@@ -5,6 +5,10 @@ type Caixa = {id:string;endereco:string;tipo:string;usuario_id:string|null;permi
 export type RemetenteDisponivel = {id:string;nome:string;endereco:string;from:string;reply_to:string|null;destino:'ZOHO'|'ERP';habilitado:boolean}
 // All mailbox queries use the same role check; legacy memberships alone cannot grant ADM access.
 export const guardaCaixaAdm = "(lower(c.endereco)<>'adm@share-brasil.com' OR EXISTS (SELECT 1 FROM user_profiles ap WHERE ap.id=m.usuario_id AND lower(trim(ap.status))='ativo' AND (lower(trim(COALESCE(ap.tipo_user,''))) IN ('admin','administrador') OR EXISTS (SELECT 1 FROM usuarios_funcoes af WHERE af.user_id=ap.id AND lower(trim(af.funcao)) IN ('admin','administrador')))))"
+export async function podeUsarAdm(db:D1Database,userId:string):Promise<boolean> {
+ const row=await db.prepare(`SELECT 1 AS permitido FROM user_profiles ap WHERE ap.id=? AND lower(trim(ap.status))='ativo' AND (lower(trim(COALESCE(ap.tipo_user,''))) IN ('admin','administrador') OR EXISTS(SELECT 1 FROM usuarios_funcoes af WHERE af.user_id=ap.id AND lower(trim(af.funcao)) IN ('admin','administrador')))`).bind(userId).first<{permitido:number}>()
+ return row?.permitido===1
+}
 export const ativo = (status:unknown) => String(status??'').trim().toLowerCase()==='ativo'
 export const aliasResposta = (endereco:string):string|null => {
  const m=/^([a-z0-9][a-z0-9._+-]*)@share-brasil\.com$/i.exec(endereco.trim())
