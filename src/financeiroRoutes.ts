@@ -425,7 +425,12 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
       (SELECT COALESCE(NULLIF(rd.numero_nf,''),NULLIF(rd.numero_recibo,''),NULLIF(rd.numero_doc,''),NULLIF(rd.documento_numero,'')) FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' ORDER BY rd.id LIMIT 1) AS numero_doc,
       e.descricao,e.valor,e.status,'CLIENTE' AS tipo_caixa,'envio_despesa' AS origem,e.aeronave_id,ar.matricula_registro,
       COALESCE(ff.nome_completo,e.fornecedor) AS fornecedor_nome,
-      COALESCE(cl.razao_social,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,
+      COALESCE((SELECT group_concat(DISTINCT COALESCE(c2.razao_social,hs.nome,ca2.codigo_cliente))
+        FROM cotista_aeronave ca2 LEFT JOIN cliente c2 ON c2.id=ca2.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca2.socio_id
+        WHERE ca2.aeronave_id=e.aeronave_id AND (ca2.id=e.cotista_id OR
+          ca2.id IN (SELECT rd.cotista_id FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO')
+          OR ca2.id IN (SELECT json_extract(j.value,'$.cotista_id') FROM json_each(CASE WHEN json_valid(e.rateio_linhas_json) THEN e.rateio_linhas_json ELSE '[]' END) j)
+          OR ca2.id IN (SELECT value FROM json_each(CASE WHEN json_valid(e.cotista_ids) THEN e.cotista_ids ELSE '[]' END)))),cl.razao_social,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,
       CASE WHEN e.email_enviado=1 THEN 'enviado' ELSE NULL END AS status_email
     FROM envio_despesas e
     LEFT JOIN aeronave ar ON ar.id=e.aeronave_id
