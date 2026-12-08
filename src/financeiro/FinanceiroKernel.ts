@@ -1105,11 +1105,11 @@ export async function createClientExpenseRateios(
   const lines = allocationLines(command)
   if (!lines.length) throw new FinanceError('Despesa de cliente precisa de rateio', 'rateio_obrigatorio')
   const rateioIds = lines.map(() => id())
-  const pai = await db.prepare('SELECT id FROM lancamentos WHERE id = ?').bind(sourceId).first()
+  const envio = await db.prepare('SELECT id, aeronave_id, tipo, tipo_caixa FROM envio_despesas WHERE id = ?').bind(sourceId).first<Row>()
+  if (!envio || envio.aeronave_id !== command.aeronave_id || upper(envio.tipo) !== 'CLIENTE' || upper(envio.tipo_caixa) !== 'CLIENTE') throw new FinanceError('Envio direto inválido para a aeronave', 'envio_despesa_invalido', 409)
   const existentes = await db.prepare('SELECT id FROM rateio_despesas WHERE lancamento_id = ? ORDER BY id').bind(sourceId).all<Row>()
   if (existentes.results.length) return { id: sourceId, lancamento_id: sourceId, rateio_ids: existentes.results.map(r => r.id), idempotent: true }
   const statements = clientAllocationStatements(db, schema, command, sourceId, lines, userId, rateioIds)
-  if (!pai) statements.unshift(await movimentoDoEnvio(db, schema, sourceId, command, userId, false))
   await db.batch(statements)
   return { id: sourceId, lancamento_id: sourceId, rateio_ids: rateioIds, movimentacao_id: null, status: 'EM_ABERTO', idempotent: false }
 }
@@ -1287,9 +1287,9 @@ export async function createExpense(
         tipo_rateio: normalizeRateioType(command.tipo_rateio), periodicidade: nullableText(command.periodicidade),
         escopo_financeiro: escopo,
       }, ['id', 'aeronave_id', 'descricao', 'valor'])]),
-      await movimentoDoEnvio(db, schema, envioId, command, userId, true, context?.kind === 'HOLDING' ? context : null),
+      ...(context?.kind === 'HOLDING' ? [await movimentoDoEnvio(db, schema, envioId, command, userId, true, context)] : []),
       db.prepare('UPDATE envio_despesas SET lancamento_id = ?, movimentacao_id = ?, movimentos_holding_id = ? WHERE id = ?')
-        .bind(context?.kind === 'HOLDING' ? null : envioId, envioId, context?.kind === 'HOLDING' ? envioId : null, envioId),
+        .bind(context?.kind === 'HOLDING' ? null : envioId, context?.kind === 'HOLDING' ? envioId : null, context?.kind === 'HOLDING' ? envioId : null, envioId),
       ...allocationStatements,
       ...parcelasPagas,
       ...(key ? [db.prepare(`INSERT INTO financeiro_vinculos
