@@ -147,7 +147,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const baixaDiretaHolding = podeDarBaixa && schema.get('rateio_hold')?.has('registrado_por')
       ? `(${rateioEmAberto} AND mh.aeronave_id = r.aeronave_id AND ${condicaoPagamentoDiretoHolding('mh')})`
       : '0'
-    const rows = await listar(db, `
+    const rows = await listarTodos(db, `
       SELECT r.id, r.aeronave_id, r.cotista_id AS participante_id, r.data_emissao AS data, r.descricao_despesa AS descricao,
              COALESCE(
                NULLIF(TRIM(r.numero_nf), ''),
@@ -162,17 +162,18 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              r.url_demonstrativo, r.url_nf, r.url_recibo, r.url_boleto,
              ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')},
              ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['anexos_json'], 'anexos_json_lancamento')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
-             COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id) AS fornecedor_id,
-             NULLIF(TRIM(l.fornecedor_nome), '') AS fornecedor_nome,
+             COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id, e.fornecedor_id) AS fornecedor_id,
+             COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(e.fornecedor), '')) AS fornecedor_nome,
              r.categoria_nome, r.tipo_rateio AS grupo_categoria, r.tipo_rateio, r.periodicidade,
              r.data_vencimento, r.data_pagamento, 'SAIDA' AS fluxo, r.valor_rateado_centavos AS valor_centavos,
              r.valor_rateado_centavos AS valor_rateado_centavos, r.valor_pago_real_centavos, r.percentual_sociedade, r.percentual_uso, r.pago_por,
              r.pago_diretamente, COALESCE(l.reembolsavel, 0) AS reembolsavel, COALESCE(l.reembolso_quitado, 0) AS reembolso_quitado, r.status, r.observacoes,
-             COALESCE(r.email_enviado_em, l.email_enviado_em) AS email_enviado_em, 'rateio_despesas' AS origem_rateio, NULL AS local,
+             COALESCE(r.email_enviado_em, l.email_enviado_em, e.email_enviado_em) AS email_enviado_em, 'rateio_despesas' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, r.cotista_id) AS participante_nome,
              r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta, r.valor_total_centavos AS valor_total_centavos
         FROM rateio_despesas r
         LEFT JOIN lancamentos l ON l.id = r.lancamento_id
+        LEFT JOIN envio_despesas e ON e.rowid = (SELECT CASE WHEN COUNT(*)=1 THEN MIN(e2.rowid) ELSE NULL END FROM envio_despesas e2 WHERE e2.aeronave_id=r.aeronave_id AND (e2.id=r.lancamento_id OR e2.lancamento_id=r.lancamento_id))
         LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id
         LEFT JOIN cliente cl ON cl.id = ca.cliente_id
         LEFT JOIN hold_socios hs ON hs.id = ca.socio_id
