@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises'
 import { DatabaseSync } from 'node:sqlite'
 import { carregarDadosBalancoMensal, balancoMensalRoutes } from '../src/financeiro/balancoMensalRoutes.ts'
 
-test('F1 integrado: JSON da baixa → view real → loader → HTTP conserva rateio B e pagador A', async () => {
+test('F1 integrado: estado atual → view real → loader → HTTP conserva rateio B e pagador A', async () => {
  const sqlite = new DatabaseSync(':memory:')
  try {
   // Tabelas de origem mínimas; a view e os ajustes vêm das migrações reais.
@@ -50,8 +50,12 @@ test('F1 integrado: JSON da baixa → view real → loader → HTTP conserva rat
   assert.equal(fontes.pagamentos.length,1)
   assert.equal(fontes.pagamentos[0].rateioId,'CLIENTE:r-b')
   assert.equal(fontes.pagamentos[0].pagadorId,'cotista-a')
-  // O evento confirmado existe mesmo com agregado legado zerado.
+  // Histórico sozinho não comprova pagamento atual.
   assert.equal(fontes.rateios.find(r=>r.id==='CLIENTE:r-b').pagoReal,0)
+  const somenteHistorico = await balancoMensalRoutes.request('/cotista/balanco-mensal?aeronave_id=av&competencia=2026-12',{}, { SHARE_DB:db })
+  assert.equal(somenteHistorico.status,200)
+  assert.equal((await somenteHistorico.json()).pagoPessoalCentavos,0)
+  sqlite.prepare("UPDATE rateio_despesas SET valor_pago_real_centavos=40000, pago_por='cotista-a', data_pagamento='2026-12-04', status='PAGO_DIRETAMENTE' WHERE id='r-b'").run()
   const resposta = await balancoMensalRoutes.request('/cotista/balanco-mensal?aeronave_id=av&competencia=2026-12',{}, { SHARE_DB:db })
   assert.equal(resposta.status,200)
   const balanco = await resposta.json()
