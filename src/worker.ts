@@ -1,3 +1,4 @@
+import { avaliarCredenciaisComandante, type AvaliacaoComandante, type PendenciaComandante } from './lib/elegibilidadeComandante'
 import { ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, executarSincronizacaoReembolso } from './lib/sincronizacaoReembolsoViagem'
 import {
   CadastroAeronaveInvalido, camposDaPerformance, conferirVencimentos, consultarVencimentos, dadosIcaoAeronave, dadosPerformanceAeronave,
@@ -1603,21 +1604,13 @@ async function garantirTabelaPlanosVoo(c: Context<{ Bindings: Bindings }>) {
 }
 
 
-async function validarElegibilidadeTripulante(c: Context<{ Bindings: Bindings }>, tripulanteId: string, aeronaveId: string): Promise<string | null> {
-  const tripulante = await buscarTripulante(c, tripulanteId)
-  if (!tripulante) return 'tripulante_nao_encontrado'
-  if (tripulante.origem === 'freelancer') return null
-  const hoje = new Date().toISOString().slice(0, 10)
-  const habilitacoes = await c.env.SHARE_DB.prepare('SELECT tipo_habilitacao, data_validade, validade_cma FROM habilitacoes_tripulante WHERE tripulacao_id = ?1').bind(tripulanteId).all<{ tipo_habilitacao: string; data_validade: string | null; validade_cma: string | null }>()
-  const cma = habilitacoes.results.find((item) => item.validade_cma)
-  if (!cma?.validade_cma || cma.validade_cma < hoje) return 'cma_vencido_ou_nao_cadastrado'
-  const aeronave = await c.env.SHARE_DB.prepare('SELECT numero_motores, modelo FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ numero_motores: number | null; modelo: string }>()
-  if (Number(aeronave?.numero_motores || 0) >= 2) {
-    const mlte = habilitacoes.results.find((item) => /(^|[^A-Z])MLTE([^A-Z]|$)/i.test(item.tipo_habilitacao || '') && (!item.data_validade || item.data_validade >= hoje))
-    if (!mlte) return 'habilitacao_mlte_necessaria'
-  }
-  return null
+async function validarElegibilidadeComandante(c: Context<{ Bindings: Bindings }>, tripulante: TripulanteDisponivel, aeronaveId: string, dataFim: string): Promise<AvaliacaoComandante> {
+  if (tripulante.origem === 'freelancer') return {bloqueio:null,alertas:[{error:'credenciais_freelancer_conferir',detail:`Confira as credenciais e o CMA do comandante freelancer ${tripulante.nome_completo||''} antes da operação. O cadastro externo não permite validação automática.`,tripulante_id:tripulante.id,tripulante_nome:tripulante.nome_completo||'Comandante freelancer',documento:'CREDENCIAIS',data_validade:null,limite_tolerancia:null,dias_vencido:null}]}
+  const habilitacoes = await c.env.SHARE_DB.prepare('SELECT tipo_habilitacao, data_validade, validade_cma FROM habilitacoes_tripulante WHERE tripulacao_id = ?1').bind(tripulante.id).all<{ tipo_habilitacao: string; data_validade: string | null; validade_cma: string | null }>()
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT numero_motores FROM aeronave WHERE id = ?1').bind(aeronaveId).first<{ numero_motores: number | null }>()
+  return avaliarCredenciaisComandante(tripulante,habilitacoes.results,Number(aeronave?.numero_motores||0),dataFim)
 }
+
 
 async function garantirTabelaSequenciaVoos(c: Context<{ Bindings: Bindings }>): Promise<void> {
   await validateWorkerSchema(c, [{ table: 'voo_sequencia_cotista', columns: ['cotista_key', 'ultimo_numero'] }])
@@ -1942,17 +1935,15 @@ app.post('/api/interno/agendamento', async c => {
   if (body?.piloto_id && !piloto) return c.json({ error: 'piloto_nao_encontrado' }, 400)
   if (body?.copiloto_id && !copiloto) return c.json({ error: 'copiloto_nao_encontrado' }, 400)
   if (body?.piloto_id && body?.copiloto_id && body.piloto_id === body.copiloto_id) return c.json({ error: 'tripulantes_iguais' }, 400)
-  for (const assigned of [body?.piloto_id, body?.copiloto_id].filter((value): value is string => Boolean(value))) {
-    const eligibility = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
-    if (eligibility) return c.json({ error: eligibility, tripulante_id: assigned }, 409)
-  }
+  const avaliacao = piloto ? await validarElegibilidadeComandante(c,piloto,aeronaveId,dataFim) : {bloqueio:null,alertas:[]}
+  if (avaliacao.bloqueio) return c.json(avaliacao.bloqueio,409)
   const quantidade = Number(body?.numero_passageiros ?? 1)
   const lista = validarPassageirosAgendamento(body?.passageiros ?? [], quantidade)
   if (!lista.ok) return c.json({ error: lista.error }, 400)
   const id = uuid()
   await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, passageiros_json, status, observacoes, piloto_id, copiloto_id, numero_voo, aprovado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
     .bind(id, clienteId, socio?.id || null, clienteEmprestimoId, socioEmprestimoId, aeronaveId, vooEmprestado, origem, destino, dataAgendada, horarioPrevisto, diasDuracao, quantidade,JSON.stringify(lista.nomes), 'pendente', body?.observacoes?.trim() || null, piloto?.id || null, copiloto?.id || null, null, null).run()
-  return c.json({ id, status: 'pendente', numero_voo: null }, 201)
+  return c.json({ id, status: 'pendente', numero_voo: null, alertas: avaliacao.alertas }, 201)
 })
 
 app.patch('/api/interno/agendamento/:id', async c => {
@@ -1964,7 +1955,7 @@ app.patch('/api/interno/agendamento/:id', async c => {
   if (!atual || atual.excluida_em) return c.notFound()
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const keys = Object.keys(body || {})
-  if (!keys.length) return c.json({ success: true, id })
+  if (!keys.length) return c.json({ success: true, id, alertas })
   const updates: string[] = []
   const values: any[] = []
   const set = (column: string, value: any) => { updates.push(`${column} = ?`); values.push(value) }
@@ -2033,18 +2024,24 @@ app.patch('/api/interno/agendamento/:id', async c => {
     const vinculados = await db.prepare('SELECT 1 FROM solicitacoes_reserva_voo WHERE solicitacao_origem_id = ? AND excluida_em IS NULL LIMIT 1').bind(id).first()
     if (atual.solicitacao_origem_id || vinculados) return c.json({ error: 'operacao_com_agendamentos_vinculados', detail: 'A aeronave pertence à operação toda. Confira os agendamentos vinculados antes da troca.' }, 409)
   }
-  if (mudancaEquipe || mudancaAeronave) {
+  let alertas: PendenciaComandante[] = []
+  if (alterouEscala) {
     if (pilotoId && pilotoId === copilotoId) return c.json({ error: 'tripulantes_iguais' }, 400)
     if (statusAtual === 'aprovada' && !pilotoId) return c.json({ error: 'piloto_obrigatorio' }, 400)
-    for (const assigned of [pilotoId, copilotoId].filter(Boolean)) {
-      const erro = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
-      if (erro) return c.json({ error: erro, tripulante_id: assigned }, 409)
+    const piloto = pilotoId ? await buscarTripulante(c,pilotoId) : null
+    const copiloto = copilotoId ? await buscarTripulante(c,copilotoId) : null
+    if (pilotoId && !piloto) return c.json({error:'piloto_nao_encontrado'},400)
+    if (copilotoId && !copiloto) return c.json({error:'copiloto_nao_encontrado'},400)
+    if (piloto) {
+      const avaliacao = await validarElegibilidadeComandante(c,piloto,aeronaveId,dataFim)
+      if (avaliacao.bloqueio) return c.json(avaliacao.bloqueio,409)
+      alertas = avaliacao.alertas
     }
   }
   if (has('piloto_id')) set('piloto_id', pilotoId)
   if (has('copiloto_id')) set('copiloto_id', copilotoId)
   if (has('observacoes')) set('observacoes', String(body.observacoes || '').trim() || null)
-  if (!updates.length) return c.json({ success: true, id })
+  if (!updates.length) return c.json({ success: true, id, alertas })
   updates.push('atualizado_em = CURRENT_TIMESTAMP')
   const reserva = {
     operacaoId: atual.solicitacao_origem_id || id, aeronaveId, pilotoId, copilotoId,
@@ -2061,7 +2058,7 @@ app.patch('/api/interno/agendamento/:id', async c => {
     if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
     return c.json({ error: 'agendamento_alterado', detail: 'O agendamento foi alterado. Atualize a página e tente novamente.' }, 409)
   }
-  return c.json({ success: true, id })
+  return c.json({ success: true, id, alertas })
 })
 app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
@@ -2140,10 +2137,8 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
   const copiloto = body.copiloto_id ? await buscarTripulante(c, body.copiloto_id) : null
   if (!piloto) return c.json({ error: 'piloto_nao_encontrado' }, 400)
   if (body.copiloto_id && !copiloto) return c.json({ error: 'copiloto_nao_encontrado' }, 400)
-  for (const assigned of [body.piloto_id, body.copiloto_id].filter((value): value is string => Boolean(value))) {
-    const eligibility = await validarElegibilidadeTripulante(c, assigned, aeronaveId)
-    if (eligibility) return c.json({ error: eligibility, tripulante_id: assigned }, 409)
-  }
+  const avaliacao = await validarElegibilidadeComandante(c,piloto,aeronaveId,dataFim)
+  if (avaliacao.bloqueio) return c.json(avaliacao.bloqueio,409)
 
   const cotistaQuery = vooEmprestado
     ? `SELECT ca.codigo_cliente, ca.socio_id
@@ -2191,7 +2186,7 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
     return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.' }, 409)
   }
   if (!result.meta.changes) return c.json({ error: 'solicitacao_nao_pendente' }, 409)
-  return c.json({ success: true, status: 'aprovada', solicitacao_id: id, numero_voo: numeroVoo, aeronave_id: aeronaveId, data_agendada: dataAgendada, horario_previsto_agendamento: horarioPrevisto, dias_duracao: diasDuracao, numero_passageiros: numeroPassageiros, voo_emprestado: vooEmprestado ? 'sim' : 'nao', piloto, copiloto, notification_sent: false })
+  return c.json({ success: true, status: 'aprovada', solicitacao_id: id, numero_voo: numeroVoo, aeronave_id: aeronaveId, data_agendada: dataAgendada, horario_previsto_agendamento: horarioPrevisto, dias_duracao: diasDuracao, numero_passageiros: numeroPassageiros, voo_emprestado: vooEmprestado ? 'sim' : 'nao', piloto, copiloto, notification_sent: false, alertas: avaliacao.alertas })
 })
 
 app.post('/api/interno/solicitacoes/:id/reprovar', async c => {

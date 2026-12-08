@@ -19,6 +19,8 @@ test('PATCH de agendamento atualiza somente campos enviados', () => {
 test('edição da tripulação não valida nem regrava nomes/quantidade de passageiros', () => {
   assert.match(route, /if \(has\('passageiros'\)\)/)
   assert.match(route, /if \(has\('numero_passageiros'\)\)/)
-  assert.match(route, /for \(const assigned of \[pilotoId, copilotoId\]/)
+  assert.match(route, /validarElegibilidadeComandante\(c,piloto,aeronaveId,dataFim\)/)
+  assert.doesNotMatch(route, /validarElegibilidadeComandante\(c,\s*copiloto/)
+  assert.match(route, /copilotoId && !copiloto/)
   assert.match(route, /pilotoId === copilotoId/)
 })
