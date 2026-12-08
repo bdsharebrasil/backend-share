@@ -166,6 +166,19 @@ test('preserva parcela direta anterior e registra recebimento e comprovante pró
   assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id = 'ra'").get().status, 'EM_ABERTO');
 });
 
+test('aceita débito automático no pagamento ao fornecedor e no recebimento do reembolso', async () => {
+  const db = bancoReembolso(false);
+  const r = await reclassificarPagamentoDiretoShare(db, 'l', {
+    ...baixaFornecedor,
+    forma_pagamento: 'DEBITO_AUTOMATICO',
+    status_reembolso: 'PAGO',
+    data_recebimento: '2026-11-10',
+    conta_recebimento_id: 'share',
+    forma_recebimento: 'DEBITO_AUTOMATICO',
+  }, 'usuario');
+  assert.equal(db.sqlite.prepare('SELECT forma_pagamento FROM lancamentos WHERE id = ?').get(r.lancamento_fornecedor_id).forma_pagamento, 'DEBITO_AUTOMATICO');
+});
+
 test('mantém a despesa original quando a reclassificação falha ou o usuário não acessa o caixa Share', async () => {
   const db = bancoReembolso();
   const app = new Hono();

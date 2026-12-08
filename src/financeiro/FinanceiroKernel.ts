@@ -4322,7 +4322,7 @@ export async function reclassificarPagamentoDiretoShare(
   const dataPagamento = text(body.data_pagamento)
   const forma = upper(body.forma_pagamento)
   const statusReembolso = upper(body.status_reembolso)
-  if (!validSettlementDate(dataPagamento) || !['PIX', 'TRANSFERENCIA', 'BOLETO', 'DINHEIRO', 'CARTAO'].includes(forma)
+  if (!validSettlementDate(dataPagamento) || !['PIX', 'TRANSFERENCIA', 'BOLETO', 'DINHEIRO', 'CARTAO', 'DEBITO_AUTOMATICO'].includes(forma)
     || !['PENDENTE', 'PAGO'].includes(statusReembolso)) {
     throw new FinanceError('Confira a data, a forma de pagamento e a situação do reembolso', 'reclassificacao_invalida')
   }
@@ -4333,7 +4333,7 @@ export async function reclassificarPagamentoDiretoShare(
     data: text(body.data_recebimento), banco: text(body.conta_recebimento_id),
     forma: upper(body.forma_recebimento), comprovante: nullableText(body.comprovante_recebimento_url),
   } : null
-  if (recibo && (!validSettlementDate(recibo.data) || !['PIX', 'TRANSFERENCIA', 'BOLETO', 'DINHEIRO', 'CARTAO'].includes(recibo.forma))) {
+  if (recibo && (!validSettlementDate(recibo.data) || !['PIX', 'TRANSFERENCIA', 'BOLETO', 'DINHEIRO', 'CARTAO', 'DEBITO_AUTOMATICO'].includes(recibo.forma))) {
     throw new FinanceError('Informe a data e a forma de recebimento do reembolso', 'reembolso_recebimento_invalido')
   }
   const prefixo = `${prefixoCorrecaoPagamentoDireto}${entityId}:${rateioId}:${requestKey}:`
