@@ -53,7 +53,8 @@ export async function consultarConciliacaoDireta(db:D1Database,id:string) {
   return {...plano,token,parcelas:plano.parcelas.map(({evento,...p})=>p)}
 }
 export async function confirmarConciliacaoDireta(db:D1Database,id:string,body:Row,userId:string) {
-  if (body.confirmado !== true || typeof body.motivo !== 'string' || body.motivo.trim().length < 5) fail('confirme_comprovante_e_informe_motivo')
+  const motivo = typeof body.motivo === 'string' ? body.motivo.trim() : ''
+  if (body.confirmado !== true || motivo.length < 5) fail('confirme_comprovante_e_informe_motivo')
   const {pai,rows,plano,token,revisao,chave}=await carregar(db,id)
   if (body.token !== token || body.valor_pago_centavos !== plano.totalCentavos || body.pagador_id !== plano.pagadorId) fail('conciliacao_dados_alterados')
   const statements:D1PreparedStatement[]=[settlementRevisionStatement(db,chave,revisao)]
@@ -71,7 +72,7 @@ export async function confirmarConciliacaoDireta(db:D1Database,id:string,body:Ro
         THEN ? ELSE NULL END,'rateio_despesas',?,'CONCILIACAO_BAIXA_DUPLICADA',?,?,?,?,?)`)
       .bind(r.id,id,r.cotista_id,r.pago_por,r.valor_rateado_centavos,r.valor_total_centavos,r.valor_pago_real_centavos,r.status,r.data_pagamento,r.baixas_json,pai.valor_centavos,pai.data_pagamento,rows.length,
         crypto.randomUUID(),r.id,p.historicoCentavos,p.valorCentavos,userId,
-        JSON.stringify({motivo:body.motivo.trim(),baixas_anteriores:JSON.parse(String(r.baixas_json)),valor_pago_anterior:r.valor_pago_real_centavos}), 'CONCILIACAO:'+token+':'+r.id))
+        JSON.stringify({motivo,baixas_anteriores:JSON.parse(String(r.baixas_json)),valor_pago_anterior:r.valor_pago_real_centavos}), 'CONCILIACAO:'+token+':'+r.id))
   }
   for (const p of plano.parcelas) statements.push(db.prepare(`UPDATE rateio_despesas SET valor_pago_real_centavos=?,
     baixas_json=json_set(baixas_json,'$[0].valor_centavos',?), atualizado_em=CURRENT_TIMESTAMP WHERE id=?`).bind(p.valorCentavos,p.valorCentavos,p.id))
