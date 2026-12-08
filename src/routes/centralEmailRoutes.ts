@@ -107,7 +107,18 @@ centralEmailRoutes.post('/api/webhooks/resend', async c => {
   const raw = await c.req.text(); const secret = c.env.RESEND_WEBHOOK_SECRET; const id = c.req.header('svix-id') || ''; const timestamp = c.req.header('svix-timestamp') || ''; const signature = c.req.header('svix-signature') || ''
   if (!secret) return c.json({ error: 'webhook_nao_configurado' }, 503)
   const epoch = Number(timestamp); if (!id || !Number.isFinite(epoch) || Math.abs(Date.now()/1000 - epoch) > 300) return c.json({ error: 'webhook_replay_rejeitado' }, 400)
-  const secretBytes = Uint8Array.from(atob(secret.replace(/^whsec_/, '')), ch => ch.charCodeAt(0)); const key = await crypto.subtle.importKey('raw', secretBytes, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); const digest = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`${id}.${timestamp}.${raw}`)); const expected = btoa(String.fromCharCode(...new Uint8Array(digest))); if (!signature.split(' ').some(s => s === `v1,${expected}`)) return c.json({ error: 'assinatura_invalida' }, 400)
+  try {
+    const secretBytes=Uint8Array.from(atob(secret.replace(/^whsec_/,'')),ch=>ch.charCodeAt(0))
+    const key=await crypto.subtle.importKey('raw',secretBytes,{name:'HMAC',hash:'SHA-256'},false,['verify'])
+    const signed=new TextEncoder().encode(`${id}.${timestamp}.${raw}`)
+    let verified=false
+    for(const candidate of signature.split(' ')){
+      if(!candidate.startsWith('v1,'))continue
+      try{if(await crypto.subtle.verify('HMAC',key,Uint8Array.from(atob(candidate.slice(3)),ch=>ch.charCodeAt(0)),signed)){verified=true;break}}catch{/* malformed signature */}
+    }
+    if(!verified)return c.json({error:'assinatura_invalida'},400)
+  }catch{return c.json({error:'assinatura_invalida'},400)}
+
   let payload: any
   try { payload=JSON.parse(raw) } catch { return c.json({error:'evento_invalido'},400) }
   const eventId=id, db=c.env.SHARE_DB
