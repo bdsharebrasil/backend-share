@@ -363,3 +363,73 @@ test('consulta recupera competência salva com holerite e informa meses disponí
     }
   }finally{sqlite.close()}
 })
+
+const leituraRotulo = (rotulo, tipoPagamento) => ({...leitura(),tipoPagamento,rotuloPagamento:rotulo,
+  parcelaDecimoTerceiro:rotulo==='13_P1'?'PRIMEIRA':null})
+const itensComHolerites = () => [
+  {rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:450000,holerite:{url:anexo.replace('abc.pdf','salario.pdf'),dados:leituraRotulo('SALARIO','SALARIO')}},
+  {rotulo:'13_P1',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:450000,holerite:{url:anexo.replace('abc.pdf','decimo.pdf'),dados:leituraRotulo('13_P1','DECIMO_TERCEIRO')}},
+]
+
+test('holerites por item ficam só no pagamento correspondente e preservam chave única e um lançamento por item',async()=>{
+  const {sqlite,post}=banco();try{
+    const body=payload({holerite_url:null,holerite_dados:null,itens:itensComHolerites()})
+    const primeira=await post(body);assert.equal(primeira.status,200,await primeira.text())
+    const antes=sqlite.prepare('SELECT id,rotulo,holerite_url,holerite_dados_json FROM pagamentos_folha ORDER BY rotulo').all()
+    assert.deepEqual(antes.map(p=>p.rotulo),['13_P1','SALARIO'])
+    assert.equal(antes[0].holerite_url,itensComHolerites()[1].holerite.url)
+    assert.equal(JSON.parse(antes[0].holerite_dados_json).rotuloPagamento,'13_P1')
+    assert.equal(antes[1].holerite_url,itensComHolerites()[0].holerite.url)
+    assert.equal(JSON.parse(antes[1].holerite_dados_json).rotuloPagamento,'SALARIO')
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,2)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,2)
+    const repetida=await post(body);assert.equal(repetida.status,200,await repetida.text())
+    assert.equal(JSON.stringify(sqlite.prepare('SELECT id,rotulo FROM pagamentos_folha ORDER BY rotulo').all()),JSON.stringify(antes.map(({id,rotulo})=>({id,rotulo}))))
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,2)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,2)
+  }finally{sqlite.close()}
+})
+
+test('holerite próprio rejeita URL e dados inválidos',async()=>{
+  const {sqlite,post}=banco();try{
+    const item=itensComHolerites()[0]
+    const urlInvalida=await post(payload({holerite_url:null,holerite_dados:null,itens:[{...item,holerite:{...item.holerite,url:'https://example.invalid/holerite.pdf'}}]}))
+    assert.equal(urlInvalida.status,400);assert.equal((await urlInvalida.json()).error,'url_de_anexo_invalida')
+    const dadosInvalidos=await post(payload({holerite_url:null,holerite_dados:null,itens:[{...item,holerite:{...item.holerite,dados:{...item.holerite.dados,totalLiquidoCentavos:-1}}}]}))
+    assert.equal(dadosInvalidos.status,400)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,0)
+  }finally{sqlite.close()}
+})
+
+test('clientes antigos mantêm holerite top-level em todos os itens como no fluxo legado',async()=>{
+  const {sqlite,post}=banco();try{
+    const itens=[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:450000},
+      {rotulo:'13_P1',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:450000}]
+    const result=await post(payload({itens}))
+    assert.equal(result.status,200,await result.text())
+    const pagamentos=sqlite.prepare('SELECT rotulo,holerite_url,holerite_dados_json FROM pagamentos_folha ORDER BY rotulo').all()
+    assert.equal(pagamentos.length,2)
+    for(const pagamento of pagamentos){assert.equal(pagamento.holerite_url,anexo);assert.deepEqual(JSON.parse(pagamento.holerite_dados_json),leitura())}
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,2)
+  }finally{sqlite.close()}
+})
+
+test('replay pago compara holerite efetivo por item, mantendo replay legado válido',async()=>{
+  const {sqlite,post}=banco();try{
+    const body=payload({holerite_url:null,holerite_dados:null,itens:itensComHolerites(),status_pagamento:'PAGO',
+      data_pagamento:'2026-12-04',conta_pagamento_id:'banco'})
+    assert.equal((await post(body)).status,200)
+    const replay=await post(body);assert.equal(replay.status,200);assert.equal((await replay.json()).idempotent,true)
+    const alterado=structuredClone(body);alterado.itens[1].holerite.dados.avisos=['dado atualizado']
+    assert.equal((await post(alterado)).status,409)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,2)
+  }finally{sqlite.close()}
+  const antigo=banco();try{
+    const itens=[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:450000},
+      {rotulo:'13_P1',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:450000}]
+    const legado=payload({itens,status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco'})
+    assert.equal((await antigo.post(legado)).status,200)
+    const replayLegado=await antigo.post(legado);assert.equal(replayLegado.status,200);assert.equal((await replayLegado.json()).idempotent,true)
+    assert.equal(antigo.sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,2)
+  }finally{antigo.sqlite.close()}
+})
