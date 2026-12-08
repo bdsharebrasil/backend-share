@@ -1670,6 +1670,57 @@ function initialRevenuePaymentStatements(db: Database, schema: SchemaCache, paym
   return statements
 }
 
+/** Entrada avulsa: dinheiro recebido pela Share sem gerar custo, receita operacional ou rateio do cliente. */
+export async function criarEntradaAvulsaShare(db: Database, body: Row, userId: string | null): Promise<Row> {
+  if (!userId) throw new FinanceError('Usuário não autorizado', 'nao_autorizado', 403)
+  validateFrontendContract(body)
+  const command = normalizeCommand({
+    descricao: body.descricao, valor_centavos: body.valor_centavos ?? body.valorCentavos,
+    data: body.data_emissao ?? body.data, data_vencimento: body.data_vencimento,
+    categoria_id: body.categoria_id, fornecedor_nome: body.fornecedor_nome ?? body.fornecedor,
+    observacoes: body.observacoes, numero_doc: body.numero_doc, periodicidade: body.periodicidade,
+    tipo_caixa: 'SHARE', fluxo: 'ENTRADA', idempotency_key: idempotencyKey(body)
+  }, userId, { internal: true })
+  const chave = text(command.idempotency_key)
+  if (!/^[0-9a-f-]{36}$/i.test(chave)) throw new FinanceError('Identificador da entrada obrigatório', 'idempotency_key_invalida')
+  const schema = await loadSchema(db)
+  const category = await resolveShareLancamentoCategory(db, command.categoria_id)
+  const categoria = await db.prepare("SELECT id FROM categoria_movimentacao_share WHERE id=? AND lower(tipo)='entrada' AND upper(trim(grupo_categoria))='OUTRAS ENTRADAS' AND COALESCE(reembolsavel,0)=0 AND categoria_cliente_id IS NULL").bind(category.categoria_share_id).first()
+  if (!categoria) throw new FinanceError('Selecione uma categoria de outras entradas da Share', 'categoria_entrada_avulsa_invalida')
+  // Identificador estável por usuário e operação: tentativas simultâneas não criam dois lançamentos.
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('ENTRADA_AVULSA:'+userId+':'+chave)))
+  const hex = Array.from(hash.slice(0,16),b=>b.toString(16).padStart(2,'0')).join('')
+  const lancamentoId = hex.slice(0,8)+'-'+hex.slice(8,12)+'-'+hex.slice(12,16)+'-'+hex.slice(16,20)+'-'+hex.slice(20)
+  const key = 'entrada-avulsa:'+userId+':'+chave
+  const existing = await db.prepare("SELECT * FROM lancamentos WHERE id=? AND origem_tipo='ENTRADA_AVULSA' AND idempotency_key=?").bind(lancamentoId,key).first<Row>()
+  if (existing) {
+    if(Number(existing.valor_centavos)!==Number(command.valor_centavos)||text(existing.descricao)!==command.descricao||existing.categoria_share_id!==category.categoria_share_id) throw new FinanceError('Chave já utilizada em outra entrada', 'idempotencia_divergente',409)
+    return {...existing,idempotent:true}
+  }
+  const amount = asPositiveCents(command.valor_centavos)
+  const contaId = id()
+  const dataVencimento = command.data_vencimento || command.data
+  const row = {
+    id:lancamentoId, ...category, descricao:command.descricao, fornecedor_nome:command.fornecedor_nome,
+    fluxo:'ENTRADA', tipo_caixa:'SHARE', escopo_financeiro:'CAIXA_SHARE', valor_centavos:amount,
+    status:'EM_ABERTO', data_emissao:command.data, data_vencimento:dataVencimento,
+    periodicidade:command.periodicidade || 'ÚNICO', numero_doc:nullableText(command.numero_doc),
+    observacoes:nullableText(command.observacoes), origem_tipo:'ENTRADA_AVULSA', idempotency_key:key,
+    reembolsavel:0, criado_por:userId,
+  }
+  await db.batch([
+    insertStatement(db,schema,'lancamentos',row,['id','fluxo','valor_centavos']),
+    insertStatement(db,schema,'contas_areceber',{
+      id:contaId,lancamentos_id:lancamentoId,valor_centavos:amount,data_vencimento:dataVencimento,
+      categoria_id:category.categoria_share_id,categoria_nome:category.categoria_nome,descricao:command.descricao,
+      origem_tipo:'ENTRADA_AVULSA',idempotency_key:key+':CONTA_RECEBER',escopo_financeiro:'CAIXA_SHARE',
+      status:'EM_ABERTO',criado_por:userId
+    },['id','lancamentos_id','valor_centavos']),
+    auditStatement(db,schema,'lancamentos',lancamentoId,'CRIACAO_ENTRADA_AVULSA',userId,null,amount,null,key),
+  ])
+  return {...row,contaReceberId:contaId,idempotent:false}
+}
+
 export async function issueRevenue(
   db: Database,
   body: Row,

@@ -1,0 +1,2 @@
+-- Categoria de entrada exclusiva da Share; não cria despesas ou pagamentos.
+INSERT INTO categoria_movimentacao_share(id,nome,tipo,reembolsavel,grupo_categoria,categoria_cliente_id) SELECT 'b6f72b17-67a6-44d6-b553-07a7fd9b6f5e','TARIFA DE BOLETO','entrada',0,'OUTRAS ENTRADAS',NULL WHERE NOT EXISTS (SELECT 1 FROM categoria_movimentacao_share WHERE id='b6f72b17-67a6-44d6-b553-07a7fd9b6f5e' OR (upper(trim(nome))='TARIFA DE BOLETO' AND lower(tipo)='entrada'));

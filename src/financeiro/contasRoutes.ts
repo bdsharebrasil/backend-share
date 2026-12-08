@@ -32,6 +32,8 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['email_enviado_em'], 'lancamento_email_enviado_em'),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['conta_bancaria_id'], 'lancamento_conta_bancaria_id'),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedores_favoritos_id', 'fornecedor_id'], 'lancamento_fornecedor_id'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['grupo_categoria'], 'lancamento_grupo_categoria'),
+    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedor_nome'], 'lancamento_fornecedor_nome'),
   ].join(', ')
   const holdingLancamento = schema.get('lancamentos')?.has('holding_id') ? 'l.holding_id' : 'NULL'
   const origem = table === 'contas_apagar'
@@ -105,11 +107,12 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     const recebimentoDiretoRelatorio = origemConta === 'RELATORIO_DESPESA_VIAGEM'
       && Boolean(allocation?.shareLancamentoId)
       && allocation?.rateios.length === 0
-    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA'].includes(origemConta)))
+    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA', 'ENTRADA_AVULSA'].includes(origemConta)))
     return {
       ...conta,
       ...(recebimentoDiretoRelatorio ? { lancamentoId: allocation!.shareLancamentoId, tipoCaixa: 'SHARE' } : {}),
       fonteLancamento,
+      origemTipo: origemConta,
       rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })),
       conciliacaoErro: fonteLancamento ? null : allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.'),
     }
