@@ -225,7 +225,17 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
       - name: Preparar custos de voos empréstimo
-        run: pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261207_z_custos_voos_emprestimo.sql
+        run: |
+          aplicado=$(pnpm exec wrangler d1 execute bd_sharebrasil --remote --json --command="SELECT 1 AS aplicado FROM d1_migrations WHERE name='20261207_z_custos_voos_emprestimo.sql' LIMIT 1")
+          if jq -e '.[0].results | length > 0' <<< "$aplicado" >/dev/null; then
+            echo "Migration de custos de voos empréstimo já consta no ledger D1."
+          else
+            tabela=$(pnpm exec wrangler d1 execute bd_sharebrasil --remote --json --command="SELECT 1 AS existe FROM sqlite_master WHERE type='table' AND name='custos_voos_emprestimo' LIMIT 1")
+            if ! jq -e '.[0].results | length > 0' <<< "$tabela" >/dev/null; then
+              pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261207_z_custos_voos_emprestimo.sql
+            fi
+            pnpm exec wrangler d1 execute bd_sharebrasil --remote --command="INSERT INTO d1_migrations(name) VALUES ('20261207_z_custos_voos_emprestimo.sql')"
+          fi
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
