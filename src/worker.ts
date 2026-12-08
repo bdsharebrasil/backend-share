@@ -3011,7 +3011,7 @@ async function sincronizarTripulacaoColaborador(c: Context<{ Bindings: Bindings 
 app.get('/api/gestor/empresas-medicina-trabalho', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
-  const result = await c.env.SHARE_DB.prepare('SELECT id, nome, email, telefone, endereco FROM empresa_medicina_trabalho WHERE ativo = 1 ORDER BY nome').all()
+  const result = await c.env.SHARE_DB.prepare('SELECT id, razao_social AS nome, email, numero_telefone AS telefone, endereco FROM empresa_medicina_trabalho ORDER BY razao_social').all()
   return c.json(result.results)
 })
 
@@ -3029,7 +3029,7 @@ app.post('/api/gestor/gestao-colaborador/:id/medicina-trabalho', async c => {
   if (!perfil) return c.notFound()
   if (Number(perfil.exame_admissional_realizado || 0) === 1) return c.json({ error: 'exame_ja_realizado' }, 409)
   const empresaId = String(body.empresa_id || '').trim()
-  const empresa = await db.prepare('SELECT id, nome, email, telefone, endereco FROM empresa_medicina_trabalho WHERE id = ?1 AND ativo = 1').bind(empresaId).first<any>()
+  const empresa = await db.prepare('SELECT id, razao_social AS nome, email, numero_telefone AS telefone, endereco FROM empresa_medicina_trabalho WHERE id = ?1').bind(empresaId).first<any>()
   if (!empresa?.email) return c.json({ error: 'empresa_medicina_trabalho_obrigatoria' }, 400)
   const ids = Array.isArray(body.documento_ids) ? body.documento_ids.map(String).filter(Boolean) : []
   const docs: any[] = []
