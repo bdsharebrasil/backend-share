@@ -90,7 +90,7 @@ async function caixaPessoal(db:D1Database,user:Colaborador) {
 }
 // A message from another mailbox is visible only if explicitly delivered internally to this person.
 // Shared mailbox membership (including administrator) does not grant access to its history here.
-export const escopoMensagemPessoal = `(m.caixa_id=?1 OR (m.origem='INTERNA' AND EXISTS (
+export const escopoMensagemPessoal = `(m.caixa_id=?1 OR (m.origem IN ('INTERNA','EXTERNA_ENVIADA') AND EXISTS (
  SELECT 1 FROM central_email_destinatarios d WHERE d.mensagem_id=m.id AND d.usuario_id=?2 AND lower(d.endereco)=lower(?3) AND d.status='ENTREGUE'
 )))`
 type EmailContext=Context<{Bindings:Bindings;Variables:Variables}>
@@ -116,7 +116,7 @@ centralEmailRoutes.get('/api/email-pessoal/mensagens',async c=>{
   lixeira:"COALESCE(l.excluida,0)=1"
  }
  const filtro=pastas[pasta]
- if(!filtro || !Object.hasOwn(pastas,pasta))return c.json({error:'pasta_invalida'},400)
+ if(!filtro || !Object.prototype.hasOwnProperty.call(pastas,pasta))return c.json({error:'pasta_invalida'},400)
  const offset=Math.max(0,Math.min(100000,Math.floor(Number(c.req.query('offset'))||0)))
  const busca="(?4='' OR instr(lower(COALESCE(m.assunto,'')),lower(?4))>0 OR instr(lower(COALESCE(m.texto,'')),lower(?4))>0 OR instr(lower(m.remetente),lower(?4))>0 OR instr(lower(m.para_json),lower(?4))>0)"
  const r=await c.env.SHARE_DB.prepare(`SELECT m.id,m.caixa_id,m.thread_id,m.remetente,m.assunto,m.texto,m.origem,m.status,m.criado_em,m.enviado_em,
