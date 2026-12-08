@@ -11,7 +11,7 @@ import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from '../src
 function banco(comLancamento = true) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
-    CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, data_pagamento TEXT, pago_diretamente INTEGER, atualizado_em TEXT, aeronave_id TEXT, origem_id TEXT, origem_tipo TEXT, reembolsavel INTEGER);
+    CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, data_pagamento TEXT, pago_diretamente INTEGER, atualizado_em TEXT, aeronave_id TEXT, origem_id TEXT, origem_tipo TEXT, reembolsavel INTEGER, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT);
     CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, cotista_id TEXT, aeronave_id TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT, pago_por TEXT, pago_diretamente INTEGER, atualizado_em TEXT);
     ALTER TABLE rateio_despesas ADD COLUMN baixas_json TEXT NOT NULL DEFAULT '[]';
@@ -28,7 +28,7 @@ function banco(comLancamento = true) {
     INSERT INTO cotista_aeronave VALUES ('a','av'), ('b','av');
     INSERT INTO rateio_despesas (id,lancamento_id,cotista_id,aeronave_id,valor_rateado_centavos,valor_pago_real_centavos,status) VALUES ('ra','l','a','av',500000,NULL,'EM_ABERTO'), ('rb','l','b','av',500000,NULL,'EM_ABERTO');
   `);
-  if (comLancamento) sqlite.exec("INSERT INTO lancamentos (id,tipo_caixa,fluxo,status,aeronave_id) VALUES ('l','CLIENTE','SAIDA','EM_ABERTO','av')");
+  if (comLancamento) sqlite.exec("INSERT INTO lancamentos (id,tipo_caixa,fluxo,status,aeronave_id,valor_centavos) VALUES ('l','CLIENTE','SAIDA','EM_ABERTO','av',1000000)");
   else sqlite.exec("INSERT INTO envio_despesas (id,lancamento_id,tipo,tipo_caixa,aeronave_id,status) VALUES ('envio','l','cliente','CLIENTE','av','EMAIL_ENVIADO')");
   const prepare = (sql, values = []) => ({
     bind(...v) { return prepare(sql,v); },
@@ -72,7 +72,6 @@ function bancoReembolso(comLancamento = true) {
     ALTER TABLE reembolsos ADD COLUMN idempotency_key TEXT;
     CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT);
     ALTER TABLE lancamentos ADD COLUMN descricao TEXT;
-    ALTER TABLE lancamentos ADD COLUMN valor_centavos INTEGER;
     ALTER TABLE lancamentos ADD COLUMN data_emissao TEXT;
     ALTER TABLE lancamentos ADD COLUMN escopo_financeiro TEXT;
     ALTER TABLE lancamentos ADD COLUMN conta_bancaria_id TEXT;
@@ -217,6 +216,8 @@ test('envio sem lançamento só conclui após os dois cotistas, inclusive saldo 
   const db=banco(false);await settleCotista(db,'l',baixa('a'),'usuario');
   assert.equal(db.sqlite.prepare('SELECT status FROM envio_despesas').get().status,'EMAIL_ENVIADO');
   await settleCotista(db,'l',baixa('b'),'usuario');assert.equal(db.sqlite.prepare('SELECT status FROM envio_despesas').get().status,'CONCLUIDO');
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n,0);
+  assert.equal(db.sqlite.prepare(`SELECT SUM(valor_centavos) AS total FROM ${parcelasDoRateio('rateio_despesas')} WHERE status='CONFIRMADO'`).get().total,1000000);
 });
 
 for(const ordem of [false,true])test(`agrupamento não herda status pago do primeiro cotista (ordem=${ordem})`,()=>{
@@ -282,13 +283,13 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
     ALTER TABLE envio_despesas ADD COLUMN movimentacao_id TEXT;
     CREATE TABLE hold_socios (id TEXT, nome TEXT);
     CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, aeronave_id TEXT, descricao TEXT, tipo_caixa TEXT,
-      fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, atualizado_em TEXT);
+      fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, atualizado_em TEXT, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
     CREATE TABLE rateio_hold (id TEXT PRIMARY KEY, movimento_id TEXT, aeronave_id TEXT, socio_id TEXT,
       valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT,
       pago_por TEXT, pago_diretamente INTEGER, registrado_por TEXT, atualizado_em TEXT, baixas_json TEXT NOT NULL DEFAULT '[]');
     CREATE TABLE contas_apagar (movimentos_id TEXT, status TEXT, data_pagamento TEXT, banco_pagamento TEXT, atualizado_em TEXT);
     INSERT INTO hold_socios VALUES ('a', 'Sócio A'), ('b', 'Sócio B');
-    INSERT INTO movimentos_holding (id,aeronave_id,descricao,tipo_caixa,fluxo,status) VALUES ('mh','av','Despesa Hold','HOLD','SAIDA','EM_ABERTO');
+    INSERT INTO movimentos_holding (id,aeronave_id,descricao,tipo_caixa,fluxo,status,valor_centavos) VALUES ('mh','av','Despesa Hold','HOLD','SAIDA','EM_ABERTO',1000000);
     INSERT INTO rateio_hold (id,movimento_id,aeronave_id,socio_id,valor_rateado_centavos,status)
       VALUES ('ra','mh','av','a',500000,'EM_ABERTO'), ('rb','mh','av','b',500000,'EM_ABERTO');
     INSERT INTO contas_apagar (movimentos_id,status) VALUES ('mh','EM_ABERTO');
@@ -339,4 +340,13 @@ test('um cotista quita toda despesa no fechamento mantendo custos e crédito do 
   assert.equal(balanco.saldos.find(r => r.cotistaId === 'a').saldoCentavos,500000);
   assert.equal(balanco.saldos.find(r => r.cotistaId === 'b').saldoCentavos,-500000);
   assert.equal((await settleCotista(db, 'ra', pagamento, 'usuario', [], 'rateio_despesas')).idempotent,true);
+});
+
+
+test('impede baixa de grupo com soma dos rateios superior à despesa vinculada', async () => {
+  const db = banco();
+  db.sqlite.exec("UPDATE rateio_despesas SET valor_rateado_centavos=1000000 WHERE lancamento_id='l'");
+  await assert.rejects(settleCotista(db,'ra',baixa('a'),'usuario'), {code:'rateio_total_divergente'});
+  assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n,0);
+  assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status,'EM_ABERTO');
 });
