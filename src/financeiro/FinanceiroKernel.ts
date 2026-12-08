@@ -701,7 +701,7 @@ async function findExistingByIdempotency(
       const rateios = await db.prepare(`SELECT id FROM rateio_despesas WHERE lancamento_id=?
         UNION ALL SELECT id FROM rateio_hold WHERE origem_tipo='ENVIO_DESPESA' AND origem_id=?`)
         .bind(envioLink.destino_id, envioLink.destino_id).all<Row>()
-      return { id: envioLink.destino_id, envio_id: envioLink.destino_id, lancamento_id: envio.movimentacao_id ? envio.lancamento_id : null,
+      return { id: envioLink.destino_id, envio_id: envioLink.destino_id, lancamento_id: envio.lancamento_id ?? null,
         movimento_holding_id: envio.movimentos_holding_id ?? null, rateio_ids: (rateios.results || []).map(r => r.id),
         conta_pagar_id: null, status: 'PAGO', idempotent: true }
     }
@@ -1058,7 +1058,7 @@ function clientAllocationStatements(
   })
 }
 
-// Um envio convertido usa o mesmo identificador no caixa e nos rateios.
+// Apenas operações que movimentam caixa materializam um lançamento; nos demais envios, a referência identifica o grupo de rateios.
 // O comprovante de pagamento fica separado dos documentos originais da despesa.
 async function movimentoDoEnvio(db: Database, schema: SchemaCache, envioId: string, command: Row,
   userId: string | null, pago: boolean, holding?: CotistaContext | null) {
