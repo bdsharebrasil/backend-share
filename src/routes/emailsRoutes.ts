@@ -449,12 +449,15 @@ emailRoutes.post('/api/interno/emails', async c => {
     ? emailFromDepartamento
     : remetenteConfigurado
   let replyTo = emailFromDepartamento || user.email
+  let caixaIndividualEnvio: string | null = null
+  let provedorEmailId: string | null = null
   if (body.remetente_id !== undefined) {
     if (!ativo(user.status)) return c.json({error:'nao_autorizado'},403)
     const idRemetente=Array.isArray(body.remetente_id)?body.remetente_id[0]:body.remetente_id
     const escolha=(await remetentesDisponiveis(c.env,user)).find(r=>r.id===idRemetente && r.habilitado)
     if(!escolha || !escolha.reply_to) return c.json({error:'remetente_nao_autorizado_ou_indisponivel'},403)
     emailFrom=escolha.from; replyTo=escolha.reply_to
+    if(escolha.destino==='ERP' && escolha.from.toLowerCase()===user.email.toLowerCase() && escolha.from.toLowerCase()!=='adm@share-brasil.com') caixaIndividualEnvio=escolha.id
   }
   // Legacy forms may still derive ADM from the department signature. Never allow a non-admin to send as ADM.
   if ((emailFrom === 'adm@share-brasil.com' || replyTo === 'adm@share-brasil.com') && !await podeUsarAdm(c.env.SHARE_DB,user.id)) {
@@ -654,6 +657,9 @@ emailRoutes.post('/api/interno/emails', async c => {
         await db.prepare(`UPDATE relatorio_viagem_email SET status = 'FALHOU', atualizado_em = CURRENT_TIMESTAMP
           WHERE relatorio_id = ? AND tentativa_id = ?`).bind(relatorioEnvioId, id).run()
       }
+    } else {
+      const recebido=await response.json().catch(()=>null) as {id?:string}|null
+      provedorEmailId=typeof recebido?.id==='string'?recebido.id:null
     }
   }
   const [primeiroPrefix, primeiroRawId] = (origens[0] || '').includes(':') ? origens[0].split(':', 2) : [null, null]
@@ -676,6 +682,21 @@ emailRoutes.post('/api/interno/emails', async c => {
           AND (tipo_caixa = 'CLIENTE' OR fluxo = 'ENTRADA')`).bind(id, emailEnviadoEm, relatorioEnvioId),
     ])
   } else await registrarEmail.run()
+  if(status==='enviado' && caixaIndividualEnvio){
+    // Copy only messages explicitly sent as the authenticated person's corporate identity.
+    // The financial history remains the source of the original attachments and business links.
+    try {
+      const caixa=await db.prepare("SELECT id FROM central_email_caixas WHERE id=? AND tipo='INDIVIDUAL' AND ativo=1 AND usuario_id=? AND lower(endereco)=lower(?)").bind(caixaIndividualEnvio,user.id,emailFrom).first()
+      if(caixa){
+        const pessoalId='financeiro:'+id
+        await db.batch([
+          db.prepare("INSERT OR IGNORE INTO central_email_threads(id,caixa_id,assunto) VALUES(?,?,?)").bind(pessoalId,caixaIndividualEnvio,assunto),
+          db.prepare("INSERT OR IGNORE INTO central_email_messages(id,thread_id,caixa_id,autor_usuario_id,provedor_email_id,remetente,para_json,cc_json,bcc_json,assunto,texto,origem,status,enviado_em) VALUES(?,?,?,?,?,?,?,?,?,?,?,'EXTERNA_ENVIADA','ENVIADA',?)").bind(pessoalId,pessoalId,caixaIndividualEnvio,user.id,provedorEmailId,emailFrom,JSON.stringify(destinatarios),JSON.stringify(copias),'[]',assunto,mensagem,emailEnviadoEm),
+          db.prepare("INSERT OR IGNORE INTO central_email_leituras(mensagem_id,usuario_id,lida) VALUES(?,?,1)").bind(pessoalId,user.id)
+        ])
+      }
+    }catch(error){log.error('[interno/emails] registro pessoal indisponível após envio',error)}
+  }
   if (status === 'enviado') {
     // A FK de lancamentos.email_enviado_id exige que o registro pai exista
     // antes da atualização do lançamento.

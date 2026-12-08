@@ -1,5 +1,5 @@
-import { Hono } from 'hono'
-import { caixasDeResposta, inboundPronto, aliasResposta, guardaCaixaAdm } from '../lib/remetentesEmail'
+import { Hono, type Context } from 'hono'
+import { caixasDeResposta, inboundPronto, aliasResposta, guardaCaixaAdm, ativo } from '../lib/remetentesEmail'
 import { authenticatedColaborador, type Colaborador } from '../lib/auth'
 import { escapeHtml } from '../lib/format'
 import { shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
@@ -79,15 +79,101 @@ centralEmailRoutes.post('/api/central-email/mensagens/:id/ciencia', async c => {
   return c.json({ ok: true, ciente_em: new Date().toISOString() })
 })
 
-centralEmailRoutes.post('/api/central-email/mensagens', async c => {
+
+// The individual mailbox is resolved from authenticated profile, never from request data.
+async function caixaPessoal(db:D1Database,user:Colaborador) {
+  if(!ativo(user.status) || !aliasResposta(user.email)) return null
+  return db.prepare(`SELECT c.id,c.endereco,c.nome,c.tipo,c.usuario_id,c.inbound_ativo,c.permite_externo,m.visualizar,m.enviar,m.responder,m.encaminhar,m.arquivar,m.excluir
+    FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id=c.id AND m.usuario_id=c.usuario_id
+    WHERE c.tipo='INDIVIDUAL' AND c.ativo=1 AND c.usuario_id=? AND lower(c.endereco)=lower(?) AND m.visualizar=1
+    AND lower(c.endereco)<>'adm@share-brasil.com'`).bind(user.id,user.email).first<{id:string;endereco:string;nome:string;tipo:string;usuario_id:string;inbound_ativo:number;permite_externo:number;visualizar:number;enviar:number;responder:number;encaminhar:number;arquivar:number;excluir:number}>()
+}
+// A message from another mailbox is visible only if explicitly delivered internally to this person.
+// Shared mailbox membership (including administrator) does not grant access to its history here.
+export const escopoMensagemPessoal = `(m.caixa_id=?1 OR (m.origem IN ('INTERNA','EXTERNA_ENVIADA') AND EXISTS (
+ SELECT 1 FROM central_email_destinatarios d WHERE d.mensagem_id=m.id AND d.usuario_id=?2 AND lower(d.endereco)=lower(?3) AND d.status='ENTREGUE'
+)))`
+type EmailContext=Context<{Bindings:Bindings;Variables:Variables}>
+centralEmailRoutes.get('/api/email-pessoal/caixa',async c=>{
+ const user=await authenticatedColaborador(c)
+ if(!user || !ativo(user.status))return c.json({error:'nao_autorizado'},401)
+ const caixa=await caixaPessoal(c.env.SHARE_DB,user)
+ if(!caixa)return c.json({caixa:null,externo_pronto:false})
+ return c.json({caixa,externo_pronto:inboundPronto(c.env)&&caixa.permite_externo===1&&caixa.inbound_ativo===1&&caixa.enviar===1})
+})
+centralEmailRoutes.get('/api/email-pessoal/mensagens',async c=>{
+ const user=await authenticatedColaborador(c)
+ if(!user||!ativo(user.status))return c.json({error:'nao_autorizado'},401)
+ const caixa=await caixaPessoal(c.env.SHARE_DB,user)
+ if(!caixa)return c.json({error:'caixa_individual_indisponivel'},403)
+ const pasta=c.req.query('pasta')||'inbox', q=String(c.req.query('q')||'').trim().slice(0,200)
+ const recebida="(m.autor_usuario_id IS NULL OR m.autor_usuario_id<>?2 OR (m.origem='INTERNA' AND EXISTS(SELECT 1 FROM central_email_destinatarios ds WHERE ds.mensagem_id=m.id AND ds.usuario_id=?2 AND lower(ds.endereco)=lower(?3) AND ds.status='ENTREGUE')))"
+ const pastas:Record<string,string>={
+  inbox:`COALESCE(l.excluida,0)=0 AND COALESCE(l.arquivada,0)=0 AND ${recebida}`,
+  enviadas:"COALESCE(l.excluida,0)=0 AND m.caixa_id=?1 AND m.autor_usuario_id=?2",
+  favoritas:"COALESCE(l.excluida,0)=0 AND COALESCE(l.favorita,0)=1",
+  arquivadas:"COALESCE(l.excluida,0)=0 AND COALESCE(l.arquivada,0)=1",
+  lixeira:"COALESCE(l.excluida,0)=1"
+ }
+ const filtro=pastas[pasta]
+ if(!filtro || !Object.prototype.hasOwnProperty.call(pastas,pasta))return c.json({error:'pasta_invalida'},400)
+ const offset=Math.max(0,Math.min(100000,Math.floor(Number(c.req.query('offset'))||0)))
+ const busca="(?4='' OR instr(lower(COALESCE(m.assunto,'')),lower(?4))>0 OR instr(lower(COALESCE(m.texto,'')),lower(?4))>0 OR instr(lower(m.remetente),lower(?4))>0 OR instr(lower(m.para_json),lower(?4))>0)"
+ const r=await c.env.SHARE_DB.prepare(`SELECT m.id,m.caixa_id,m.thread_id,m.remetente,m.assunto,m.texto,m.origem,m.status,m.criado_em,m.enviado_em,
+ m.para_json,m.cc_json,CASE WHEN m.autor_usuario_id=?2 AND m.caixa_id=?1 THEN m.bcc_json ELSE '[]' END AS bcc_json,
+ COALESCE(l.lida,0) lida,COALESCE(l.favorita,0) favorita,COALESCE(l.arquivada,0) arquivada,COALESCE(l.excluida,0) excluida,
+ CASE WHEN m.autor_usuario_id=?2 AND m.caixa_id=?1 THEN 1 ELSE 0 END AS enviada_por_mim
+ FROM central_email_messages m LEFT JOIN central_email_leituras l ON l.mensagem_id=m.id AND l.usuario_id=?2
+ WHERE ${escopoMensagemPessoal} AND m.status<>'RASCUNHO' AND ${filtro} AND ${busca}
+ ORDER BY datetime(COALESCE(m.enviado_em,m.criado_em)) DESC,m.id DESC LIMIT 51 OFFSET ?5`).bind(caixa.id,user.id,caixa.endereco,q,offset).all()
+ const mensagens=r.results||[]
+ const total=await c.env.SHARE_DB.prepare(`SELECT COUNT(*) AS n FROM central_email_messages m LEFT JOIN central_email_leituras l ON l.mensagem_id=m.id AND l.usuario_id=?2
+ WHERE ${escopoMensagemPessoal} AND m.status<>'RASCUNHO' AND COALESCE(l.excluida,0)=0 AND COALESCE(l.arquivada,0)=0 AND COALESCE(l.lida,0)=0 AND ${recebida}`).bind(caixa.id,user.id,caixa.endereco).first<{n:number}>()
+ return c.json({mensagens:mensagens.slice(0,50),tem_mais:mensagens.length>50,nao_lidas:total?.n||0})
+})
+centralEmailRoutes.patch('/api/email-pessoal/mensagens/:id/estado',async c=>{
+ const user=await authenticatedColaborador(c)
+ if(!user||!ativo(user.status))return c.json({error:'nao_autorizado'},401)
+ const caixa=await caixaPessoal(c.env.SHARE_DB,user)
+ if(!caixa)return c.json({error:'caixa_individual_indisponivel'},403)
+ const id=c.req.param('id')
+ const msg=await c.env.SHARE_DB.prepare(`SELECT m.id FROM central_email_messages m WHERE ${escopoMensagemPessoal} AND m.id=?4`).bind(caixa.id,user.id,caixa.endereco,id).first()
+ if(!msg)return c.json({error:'mensagem_nao_encontrada'},404)
+ const body=await c.req.json<Record<string,unknown>>().catch(()=>({} as Record<string,unknown>))
+ const campos=['lida','favorita','arquivada','excluida'].filter(k=>typeof body[k]==='boolean'||body[k]===0||body[k]===1)
+ if(!campos.length)return c.json({error:'nenhuma_atualizacao'},400)
+ if((campos.includes('arquivada')&&!caixa.arquivar)||(campos.includes('excluida')&&!caixa.excluir))return c.json({error:'nao_autorizado'},403)
+ await c.env.SHARE_DB.prepare(`INSERT INTO central_email_leituras(mensagem_id,usuario_id,${campos.join(',')}) VALUES(?,?,${campos.map(()=>'?').join(',')})
+ ON CONFLICT(mensagem_id,usuario_id) DO UPDATE SET ${campos.map(k=>k+'=excluded.'+k).join(',')},atualizado_em=CURRENT_TIMESTAMP`).bind(id,user.id,...campos.map(k=>body[k]?1:0)).run()
+ return c.json({ok:true})
+})
+
+async function enviarCentral(c:EmailContext,pessoal=false) {
   const user = await authenticatedColaborador(c); if (!user || bloqueado(user)) return c.json({ error: 'nao_autorizado' }, 401)
   const multipart = c.req.header('content-type')?.includes('multipart/form-data'); const body: Record<string, any> = multipart ? await c.req.parseBody({ all: true }) as any : await c.req.json().catch(() => ({}))
-  const caixaId = String(body.caixa_id || '').trim(); const caixa = await caixaDoUsuario(c.env.SHARE_DB, caixaId, user.id); if (!caixa || !caixa.enviar) return c.json({ error: 'caixa_sem_permissao_de_envio' }, 403)
+  const caixa = pessoal ? await caixaPessoal(c.env.SHARE_DB,user) : await caixaDoUsuario(c.env.SHARE_DB,String(body.caixa_id||'').trim(),user.id)
+  if (!caixa || !caixa.enviar) return c.json({ error: 'caixa_sem_permissao_de_envio' }, 403)
+  if(pessoal && multipart) return c.json({error:'anexos_pessoais_ainda_indisponiveis'},400)
+  // Headers and thread membership for a reply must be resolved server-side.
+  if(pessoal){
+    delete body.thread_id; delete body.in_reply_to; delete body.references; delete body.html
+    if(body.responder_id){
+      if(!caixa.responder)return c.json({error:'nao_autorizado'},403)
+      const anterior=await c.env.SHARE_DB.prepare(`SELECT m.message_id,m.references_header FROM central_email_messages m WHERE ${escopoMensagemPessoal} AND m.id=?4`).bind(caixa.id,user.id,caixa.endereco,String(body.responder_id)).first<{message_id:string|null;references_header:string|null}>()
+      if(!anterior)return c.json({error:'mensagem_nao_encontrada'},404)
+      if(anterior.message_id && /^<[^<>\r\n]+>$/.test(anterior.message_id)){
+        body.in_reply_to=anterior.message_id
+        body.references=[String(anterior.references_header||'').replace(/[\r\n]/g,' '),anterior.message_id].filter(Boolean).join(' ').slice(-10000)
+      }
+    }
+  }
   const { para, cc, bcc } = destinatariosDoBody(body); const assunto = String(body.assunto || '').trim(); const texto = textoSeguro(body.texto ?? body.mensagem); const html = htmlSeguro(body.html || `<p>${escapeHtml(texto).replace(/\n/g, '<br>')}</p>`)
   if (!para.length || !assunto || !texto) return c.json({ error: 'destinatario_assunto_e_mensagem_obrigatorios' }, 400)
-  const all = [...para, ...cc, ...bcc]; const perfis = await c.env.SHARE_DB.prepare(`SELECT id,email FROM user_profiles WHERE lower(email) IN (${all.map((_,i)=>`?${i+1}`).join(',')}) AND lower(COALESCE(status,'')) NOT IN ('inativo','desativado','bloqueado')`).bind(...all).all<any>(); const internal = new Set((perfis.results || []).map((p: any) => email(p.email))); const externos = all.filter(x => !internal.has(x));
+  const all = [...para, ...cc, ...bcc]; if(all.length>50)return c.json({error:'limite_destinatarios'},400)
+  const perfis = await c.env.SHARE_DB.prepare(`SELECT id,email FROM user_profiles WHERE lower(email) IN (${all.map((_,i)=>`?${i+1}`).join(',')}) AND lower(COALESCE(status,'')) NOT IN ('inativo','desativado','bloqueado')`).bind(...all).all<any>(); const internal = new Set((perfis.results || []).map((p: any) => email(p.email))); const externos = all.filter(x => !internal.has(x));
   if (externos.length && (!inboundPronto(c.env) || !caixa.inbound_ativo || !aliasResposta(caixa.endereco) || (caixa.tipo === 'INDIVIDUAL' ? caixa.usuario_id !== user.id || email(caixa.endereco) !== email(user.email) : email(caixa.endereco) !== 'adm@share-brasil.com'))) return c.json({ error: 'caixa_externa_indisponivel' }, 403)
   if (externos.length && !caixa.permite_externo) return c.json({ error: 'caixa_nao_autorizada_para_externo' }, 403)
+  if (externos.length && !para.some(x=>!internal.has(x))) return c.json({error:'destinatario_externo_principal_obrigatorio'},400)
   const threadId = String(body.thread_id || '').trim() || uuid(); const msgId = uuid(); const provedorId = uuid(); const origem = externos.length ? 'EXTERNA_ENVIADA' : 'INTERNA'; const status = externos.length ? 'PROCESSANDO' : 'ENVIADA';
   const refs = String(body.references || '').trim(); const inReplyTo = String(body.in_reply_to || '').trim() || null
   const statements: D1PreparedStatement[] = [c.env.SHARE_DB.prepare(`INSERT INTO central_email_threads (id,caixa_id,assunto,message_id,in_reply_to,references_header) VALUES (?,?,?,?,?,?)`).bind(threadId, caixa.id, assunto, provedorId, inReplyTo, refs || null), c.env.SHARE_DB.prepare(`INSERT INTO central_email_messages (id,thread_id,caixa_id,autor_usuario_id,provedor_email_id,message_id,in_reply_to,references_header,remetente,para_json,cc_json,bcc_json,assunto,texto,html_sanitizado,origem,status,enviado_em) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(msgId, threadId, caixa.id, user.id, provedorId, provedorId, inReplyTo, refs || null, caixa.endereco, JSON.stringify(para), JSON.stringify(cc), JSON.stringify(bcc), assunto, texto, html, origem, status, externos.length ? null : new Date().toISOString()), c.env.SHARE_DB.prepare(`INSERT INTO central_email_leituras (mensagem_id,usuario_id,lida) VALUES (?, ?, 1)`).bind(msgId, user.id)]
@@ -101,7 +187,9 @@ centralEmailRoutes.post('/api/central-email/mensagens', async c => {
     await c.env.SHARE_DB.prepare('UPDATE central_email_messages SET status=?, provedor_email_id=?, enviado_em=?, atualizado_em=CURRENT_TIMESTAMP WHERE id=?').bind('ENVIADA', data.id || provedorId, new Date().toISOString(), msgId).run()
   }
   return c.json({ success: true, id: msgId, thread_id: threadId, origem }, 201)
-})
+}
+centralEmailRoutes.post('/api/central-email/mensagens', c=>enviarCentral(c))
+centralEmailRoutes.post('/api/email-pessoal/mensagens', c=>enviarCentral(c,true))
 
 centralEmailRoutes.post('/api/webhooks/resend', async c => {
   const raw = await c.req.text(); const secret = c.env.RESEND_WEBHOOK_SECRET; const id = c.req.header('svix-id') || ''; const timestamp = c.req.header('svix-timestamp') || ''; const signature = c.req.header('svix-signature') || ''
