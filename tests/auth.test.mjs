@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { getAuthenticatedUserId, requireFlightOperationAccess } from "../src/lib/auth.ts";
+import { getAuthenticatedUserId, isServicosGerais, requireFlightOperationAccess } from "../src/lib/auth.ts";
 
 function context({ authorization, apikey, env = {} } = {}) {
   const headers = new Map([
@@ -76,6 +76,13 @@ test("permite operação de voo a qualquer colaborador autenticado, sem exigir v
   });
 
   assert.equal(await requireFlightOperationAccess(request, "agendamento-de-outro-tripulante"), true);
+});
+
+test("reconhece Serviços Gerais com acento, maiúsculas e código legado", () => {
+  assert.equal(isServicosGerais({ departamento: "Serviços Gerais", departamentos_email: null }), true);
+  assert.equal(isServicosGerais({ departamento: "SERVIÇOS GERAIS", departamentos_email: null }), true);
+  assert.equal(isServicosGerais({ departamento: "colaborador_servicos_gerais", departamentos_email: null }), true);
+  assert.equal(isServicosGerais({ departamento: "Administrativo", departamentos_email: "financeiro" }), false);
 });
 
 test("compartilha validação concorrente e reutiliza identidade em cache limitado pela expiração", async (t) => {

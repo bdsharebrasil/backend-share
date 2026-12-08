@@ -178,6 +178,21 @@ export async function authenticatedColaboradorToken(c: AuthContext, token: strin
 }
 export async function requireShareInternal(c: AuthContext): Promise<boolean> { return Boolean(await getAuthenticatedUserId(c)) || checkInternalAuth(c) }
 export async function shareBrasilUser(c: AuthContext): Promise<Colaborador | null> { return authenticatedColaborador(c) }
+export function normalizarDepartamento(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+}
+export function isServicosGerais(user: Pick<Colaborador, 'departamento' | 'departamentos_email'>): boolean {
+  return [user.departamento, user.departamentos_email].some(value => {
+    const departamento = normalizarDepartamento(value)
+    return departamento === 'servicos_gerais' || departamento === 'colaborador_servicos_gerais'
+  })
+}
 export function isTaskManager(user: Colaborador): boolean {
   const role = (user.tipo_user || '').toLowerCase().replace(/[\s-]+/g, '_')
   return ['admin', 'administrador', 'gestor_master', 'gestormaster', 'financeiro_master', 'financeiromaster'].includes(role)

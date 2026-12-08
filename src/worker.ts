@@ -71,6 +71,7 @@ import {
   extractSupabaseUserId,
   getAuthenticatedUserId,
   isColaboradorManager,
+  isServicosGerais,
   isTaskManager,
   requireAuthenticatedUser,
   requireFlightOperationAccess,
@@ -139,6 +140,39 @@ app.use('*', async (c, next) => {
   c.header('X-Request-Id', requestId)
   await next()
 })
+
+const servicosGeraisPaths = [
+  '/api/sharebrasil/ponto',
+  '/api/sharebrasil/aniversariantes-hoje',
+  '/api/sharebrasil/aniversariantes/',
+  '/api/sharebrasil/contatos',
+  '/api/sharebrasil/tarefas',
+  '/api/sharebrasil/notificacoes',
+  '/api/sharebrasil/centro-treinamento/',
+]
+
+function caminhoPermitidoServicosGerais(path: string): boolean {
+  return servicosGeraisPaths.some(prefix => prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix || path.startsWith(`${prefix}/`))
+}
+
+app.use('/api/colaborador/*', async (c, next) => {
+  const user = await shareBrasilUser(c)
+  if (user && isServicosGerais(user) && !['/api/colaborador/perfil', '/api/colaborador/foto'].includes(c.req.path)) {
+    return c.json({ error: 'recurso_nao_disponivel_para_servicos_gerais' }, 403)
+  }
+  return next()
+})
+
+app.use('/api/sharebrasil/*', async (c, next) => {
+  const user = await shareBrasilUser(c)
+  if (user && isServicosGerais(user)) {
+    if (!caminhoPermitidoServicosGerais(c.req.path) || (c.req.method !== 'GET' && c.req.method !== 'OPTIONS')) {
+      return c.json({ error: 'recurso_nao_disponivel_para_servicos_gerais' }, 403)
+    }
+  }
+  return next()
+})
+
 app.route('/', tripAuthRoutes)
 app.route('/', passwordResetRoutes)
 app.route('/', abastecimentosRoutes)
@@ -330,7 +364,7 @@ function bucketColaborador(c: Context<{ Bindings: Bindings }>): R2Bucket {
 }
 
 function bucketParaChaveColaborador(c: Context<{ Bindings: Bindings }>, key: string): R2Bucket {
-  return key.startsWith('avatar_profiles/') || key.startsWith('documentos_colaboradores/') ? bucketColaborador(c) : c.env.FILES
+  return key.startsWith('avatar_profiles/') || key.startsWith('documentos_colaboradores/') || /^https?:\/\/[^/]+\/storage\/v1\/object\/(?:public|sign)\//i.test(key) ? bucketColaborador(c) : c.env.FILES
 }
 
 async function salvarArquivoColaborador(c: Context<{ Bindings: Bindings }>, userId: string, file: File, pasta: 'avatar_profiles' | 'documentos_colaboradores'): Promise<string> {
@@ -3155,6 +3189,14 @@ app.get('/api/gestor/gestao-colaborador/:id/foto', async c => {
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const perfil = await c.env.SHARE_DB.prepare("SELECT url_avatar FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, 'colaborador')) = 'colaborador'").bind(c.req.param('id')).first<{ url_avatar: string | null }>()
   if (!perfil?.url_avatar) return c.notFound()
+  if (/^https?:\/\//i.test(perfil.url_avatar)) {
+    try {
+      const { bytes, mime } = await importarAvatarLegado(c.env.SHARE_DB, bucketColaborador(c), c.req.param('id'), perfil.url_avatar, c.env.SUPABASE_URL)
+      return new Response(bytes, { headers: { 'Content-Type': mime, 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
+    } catch {
+      return c.json({ error: 'nao_foi_possivel_importar_avatar_atualize_a_foto' }, 422)
+    }
+  }
   const object = await bucketParaChaveColaborador(c, perfil.url_avatar).get(perfil.url_avatar)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': object.httpMetadata?.contentType || 'image/jpeg', 'Cache-Control': 'private, max-age=300', 'X-Content-Type-Options': 'nosniff' } })
