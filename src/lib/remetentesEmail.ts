@@ -3,6 +3,8 @@ type Perfil = { id:string; email:string; status?:string|null }
 type Env = { SHARE_DB:D1Database; EMAIL_FROM?:string; RESEND_API_KEY?:string; RESEND_WEBHOOK_SECRET?:string; CENTRAL_EMAIL_INBOUND_ENABLED?:string }
 type Caixa = {id:string;endereco:string;tipo:string;usuario_id:string|null;permite_externo:number;inbound_ativo:number}
 export type RemetenteDisponivel = {id:string;nome:string;endereco:string;from:string;reply_to:string|null;destino:'ZOHO'|'ERP';habilitado:boolean}
+// All mailbox queries use the same role check; legacy memberships alone cannot grant ADM access.
+export const guardaCaixaAdm = "(lower(c.endereco)<>'adm@share-brasil.com' OR EXISTS (SELECT 1 FROM user_profiles ap WHERE ap.id=m.usuario_id AND lower(trim(ap.status))='ativo' AND (lower(trim(COALESCE(ap.tipo_user,''))) IN ('admin','administrador') OR EXISTS (SELECT 1 FROM usuarios_funcoes af WHERE af.user_id=ap.id AND lower(trim(af.funcao)) IN ('admin','administrador')))))"
 export const ativo = (status:unknown) => String(status??'').trim().toLowerCase()==='ativo'
 export const aliasResposta = (endereco:string):string|null => {
  const m=/^([a-z0-9][a-z0-9._+-]*)@share-brasil\.com$/i.exec(endereco.trim())
@@ -13,7 +15,7 @@ export async function remetentesDisponiveis(env:Env,user:Perfil):Promise<Remeten
  if(!ativo(user.status)) return []
  const caixas=(await env.SHARE_DB.prepare(`SELECT c.id,c.endereco,c.tipo,c.usuario_id,c.permite_externo,c.inbound_ativo
  FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id=c.id
- WHERE c.ativo=1 AND m.usuario_id=? AND m.enviar=1 AND m.visualizar=1
+ WHERE c.ativo=1 AND m.usuario_id=? AND m.enviar=1 AND m.visualizar=1 AND ${guardaCaixaAdm}
  AND ((c.tipo='INDIVIDUAL' AND c.usuario_id=? AND lower(c.endereco)=lower(?))
  OR (c.tipo='COMPARTILHADA' AND lower(c.endereco)='adm@share-brasil.com'))`).bind(user.id,user.id,user.email).all<Caixa>()).results||[]
  const opcoes:RemetenteDisponivel[]=[
