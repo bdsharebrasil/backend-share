@@ -48,7 +48,7 @@ function documentosVinculados(anexosJson: unknown, campos: Array<{ nome: string;
       numero: campo.numero == null ? null : String(campo.numero),
       tipo: campo.tipo == null ? null : String(campo.tipo),
     })),
-  ].filter((documento) => documento.url)
+  ].filter((documento) => documento.url || documento.numero?.trim())
   const vistos = new Set<string>()
   return documentos.filter((documento) => {
     const chave = `${documento.url}|${documento.numero ?? ''}`
@@ -155,11 +155,13 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
                NULLIF(TRIM(r.numero_demonstrativo), ''),
                NULLIF(TRIM(r.numero_doc), ''),
                NULLIF(TRIM(r.documento_numero), ''),
-               NULLIF(TRIM(l.numero_doc), '')
+               NULLIF(TRIM(l.numero_nf), ''), NULLIF(TRIM(l.numero_recibo), ''), NULLIF(TRIM(l.numero_demonstrativo), ''), NULLIF(TRIM(l.numero_doc), '')
              ) AS numero_doc,
-             r.numero_nf, r.numero_recibo, r.numero_demonstrativo,
+             COALESCE(NULLIF(TRIM(r.numero_nf), ''),NULLIF(TRIM(l.numero_nf), '')) AS numero_nf,
+             COALESCE(NULLIF(TRIM(r.numero_recibo), ''),NULLIF(TRIM(l.numero_recibo), '')) AS numero_recibo,
+             COALESCE(NULLIF(TRIM(r.numero_demonstrativo), ''),NULLIF(TRIM(l.numero_demonstrativo), '')) AS numero_demonstrativo,
              COALESCE(NULLIF(r.url_doc, ''), NULLIF(r.documento_url, ''), NULLIF(l.url_doc, '')) AS url_doc,
-             r.url_demonstrativo, r.url_nf, r.url_recibo, r.url_boleto,
+             COALESCE(NULLIF(r.url_demonstrativo,''),l.url_demonstrativo) AS url_demonstrativo, COALESCE(NULLIF(r.url_nf,''),l.url_nf) AS url_nf, COALESCE(NULLIF(r.url_recibo,''),l.url_recibo) AS url_recibo, COALESCE(NULLIF(r.url_boleto,''),l.url_boleto) AS url_boleto,
              ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')},
              ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['anexos_json'], 'anexos_json_lancamento')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
              COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id, e.fornecedor_id) AS fornecedor_id,
@@ -285,7 +287,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
       ]
       const documentosDaLinha = documentosVinculados(row.anexos_json, camposDocumento)
       const documentosDoPai = documentosVinculados(row.anexos_json_lancamento, [])
-      const documentosUnicos = [...new Map([...documentosDaLinha, ...documentosDoPai].map(documento => [documento.url, documento])).values()]
+      const documentosUnicos = [...new Map([...documentosDaLinha, ...documentosDoPai].map(documento => [`${documento.url}|${documento.numero ?? ''}`, documento])).values()]
       return { ...row, documentos_vinculados: documentosUnicos }
     })
     const rowsParaExibicao = consolidarRateiosLancamentos(rowsComDocumentos.filter(dentroDoPeriodo))
