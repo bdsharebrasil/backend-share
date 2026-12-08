@@ -1180,13 +1180,21 @@ app.get('/api/colaborador/folha-pagamento', async c => {
       (SELECT json_group_array(json_object('id', c.id, 'url', c.url)) FROM pagamentos_folha_comprovantes c WHERE c.pagamento_id = pagamentos_folha.id) AS comprovantes_json
       FROM pagamentos_folha WHERE user_id = ?1 AND status <> 'CANCELADO'
       ORDER BY competencia_ano DESC, competencia_mes DESC, rotulo`).bind(colaborador.id).all<Record<string, any>>()
+    const cienciasResult = await c.env.SHARE_DB.prepare(`SELECT id, user_id, competencia_ano, competencia_mes,
+      documento_key, documento_sha256, termo_versao, termo, registrado_em
+      FROM colaborador_holerite_ciencias WHERE user_id = ?1 ORDER BY registrado_em DESC`).bind(colaborador.id).all<Record<string, any>>()
+    const cienciasPorArquivo = new Map<string, Record<string, unknown>>()
+    for (const ciencia of cienciasResult.results || []) {
+      if (!cienciasPorArquivo.has(String(ciencia.documento_key))) cienciasPorArquivo.set(String(ciencia.documento_key), ciencia)
+    }
     const pagamentos = (result.results || []).map(row => {
-      const arquivo = (value: unknown) => {
+      const chaveArquivo = (value: unknown) => {
         if (!value) return null
-        try {
-          const key = new URL(String(value), 'https://share-brasil.invalid').searchParams.get('key')
-          return key ? `/api/colaborador/folha-pagamento/anexos?key=${encodeURIComponent(key)}` : null
-        } catch { return null }
+        try { return new URL(String(value), 'https://share-brasil.invalid').searchParams.get('key') } catch { return null }
+      }
+      const arquivo = (value: unknown) => {
+        const key = chaveArquivo(value)
+        return key ? `/api/colaborador/folha-pagamento/anexos?key=${encodeURIComponent(key)}` : null
       }
       let comprovantes: Array<{ id: string; url: string }> = []
       try {
@@ -1194,7 +1202,16 @@ app.get('/api/colaborador/folha-pagamento', async c => {
         if (Array.isArray(parsed)) comprovantes = parsed.filter(item => item && typeof item.id === 'string' && typeof item.url === 'string')
       } catch { /* registros legados podem não ter coleção */ }
       if (!comprovantes.length && row.comprovante_url) comprovantes = [{ id: `legado-${row.id}`, url: String(row.comprovante_url) }]
-      return { ...row, holerite_url: arquivo(row.holerite_url), comprovante_url: arquivo(row.comprovante_url), comprovantes: comprovantes.map(item => ({ ...item, url: arquivo(item.url) })).filter(item => item.url) }
+      const holeriteKey = chaveArquivo(row.holerite_url)
+      const registroCiencia = holeriteKey ? cienciasPorArquivo.get(holeriteKey) : null
+      const ciencia = registroCiencia ? {
+        id: registroCiencia.id,
+        registrado_em: registroCiencia.registrado_em,
+        documento_sha256: registroCiencia.documento_sha256,
+        termo_versao: registroCiencia.termo_versao,
+        termo: registroCiencia.termo,
+      } : null
+      return { ...row, holerite_url: arquivo(row.holerite_url), holerite_key: holeriteKey, ciencia, comprovante_url: arquivo(row.comprovante_url), comprovantes: comprovantes.map(item => ({ ...item, url: arquivo(item.url) })).filter(item => item.url) }
     })
     return c.json({ pagamentos })
   } catch (error) {
@@ -1230,6 +1247,51 @@ app.get('/api/colaborador/folha-pagamento/anexos', async c => {
   const headers = new Headers({ 'Cache-Control': 'private, no-store', 'Content-Disposition': 'inline', 'X-Content-Type-Options': 'nosniff' })
   if (object.httpMetadata?.contentType) headers.set('Content-Type', object.httpMetadata.contentType)
   return new Response(object.body, { headers })
+})
+app.post('/api/colaborador/folha-pagamento/ciencia', async c => {
+  const colaborador = await authenticatedColaborador(c)
+  if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null)
+  const ano = Number(body?.competencia_ano)
+  const mes = Number(body?.competencia_mes)
+  const key = String(body?.holerite_key || '')
+  const match = /^financeiro\/pagamentos-folha\/([A-Za-z0-9_-]+)\/(\d{4})\/(\d{2})\/([A-Za-z0-9_-]+)\/holerite\/[A-Za-z0-9-]+\.(pdf|jpg|png|webp)$/.exec(key)
+  if (!Number.isInteger(ano) || ano < 2000 || ano > 9999 || !Number.isInteger(mes) || mes < 1 || mes > 12 || !match || match[4] !== colaborador.id || Number(match[2]) !== ano || Number(match[3]) !== mes) {
+    return c.json({ error: 'holerite_ou_competencia_invalida' }, 400)
+  }
+  try {
+    const arquivos = await c.env.SHARE_DB.prepare(`SELECT holerite_url FROM pagamentos_folha
+      WHERE user_id = ?1 AND competencia_ano = ?2 AND competencia_mes = ?3 AND status <> 'CANCELADO'`)
+      .bind(colaborador.id, ano, mes).all<{ holerite_url: string | null }>()
+    const pertenceAoColaborador = (arquivos.results || []).some(row => {
+      if (!row.holerite_url) return false
+      try { return new URL(row.holerite_url, 'https://share-brasil.invalid').searchParams.get('key') === key } catch { return false }
+    })
+    if (!pertenceAoColaborador) return c.notFound()
+    const bucket = c.env.SHARE_FILES || c.env.FILES
+    if (!bucket) return c.json({ error: 'armazenamento_indisponivel' }, 503)
+    const object = await bucket.get(key)
+    if (!object) return c.notFound()
+    const bytes = await object.arrayBuffer()
+    const digest = await crypto.subtle.digest('SHA-256', bytes)
+    const sha256 = Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
+    const registradoEm = new Date().toISOString()
+    const termoVersao = 'ciencia-holerite-v1'
+    const termo = 'Confirmo que tive acesso e estou ciente do conteúdo deste holerite. Esta confirmação registra ciência e recebimento do documento; não constitui declaração de quitação nem comprova depósito do salário.'
+    await c.env.SHARE_DB.prepare(`INSERT OR IGNORE INTO colaborador_holerite_ciencias
+      (id, user_id, competencia_ano, competencia_mes, documento_key, documento_sha256, termo_versao, termo, registrado_em, ip, user_agent)
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`)
+      .bind(crypto.randomUUID(), colaborador.id, ano, mes, key, sha256, termoVersao, termo, registradoEm,
+        c.req.header('CF-Connecting-IP') || null, c.req.header('User-Agent') || null).run()
+    const ciencia = await c.env.SHARE_DB.prepare(`SELECT id, registrado_em, documento_sha256, termo_versao, termo
+      FROM colaborador_holerite_ciencias WHERE user_id = ?1 AND documento_key = ?2 AND documento_sha256 = ?3`)
+      .bind(colaborador.id, key, sha256).first<Record<string, unknown>>()
+    if (!ciencia) return c.json({ error: 'falha_ao_registrar_ciencia' }, 503)
+    return c.json({ ciencia }, 201)
+  } catch (error) {
+    log.error('[colaborador/folha-pagamento/ciencia] registro indisponível', error)
+    return c.json({ error: 'falha_ao_registrar_ciencia' }, 503)
+  }
 })
 app.get('/api/colaborador/perfil', async c => {
   const colaborador = await authenticatedColaborador(c)
