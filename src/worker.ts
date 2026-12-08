@@ -1955,7 +1955,7 @@ app.patch('/api/interno/agendamento/:id', async c => {
   if (!atual || atual.excluida_em) return c.notFound()
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const keys = Object.keys(body || {})
-  if (!keys.length) return c.json({ success: true, id, alertas })
+  if (!keys.length) return c.json({ success: true, id, alertas: [] })
   const updates: string[] = []
   const values: any[] = []
   const set = (column: string, value: any) => { updates.push(`${column} = ?`); values.push(value) }
