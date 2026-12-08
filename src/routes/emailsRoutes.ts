@@ -1,5 +1,5 @@
 import { Hono, Context } from 'hono'
-import { remetentesDisponiveis, ativo } from '../lib/remetentesEmail'
+import { remetentesDisponiveis, ativo, podeUsarAdm } from '../lib/remetentesEmail'
 import { arrayBufferBase64, SIGNATURE_LOGO_BASE64, SIGNATURE_LOGO_CID } from '../lib/emailAssets'
 import { escapeHtml } from '../lib/format'
 import { MAX_ATTACHMENT_TOTAL_SIZE, arrayBufferToBase64, uuid } from '../lib/strings'
@@ -455,6 +455,12 @@ emailRoutes.post('/api/interno/emails', async c => {
     const escolha=(await remetentesDisponiveis(c.env,user)).find(r=>r.id===idRemetente && r.habilitado)
     if(!escolha || !escolha.reply_to) return c.json({error:'remetente_nao_autorizado_ou_indisponivel'},403)
     emailFrom=escolha.from; replyTo=escolha.reply_to
+  }
+  // Legacy forms may still derive ADM from the department signature. Never allow a non-admin to send as ADM.
+  if ((emailFrom === 'adm@share-brasil.com' || replyTo === 'adm@share-brasil.com') && !await podeUsarAdm(c.env.SHARE_DB,user.id)) {
+    if (body.remetente_id !== undefined || !remetenteConfigurado || remetenteConfigurado === 'adm@share-brasil.com') return c.json({error:'remetente_nao_autorizado'},403)
+    emailFrom=remetenteConfigurado
+    replyTo='financeiro@sharebrasil.com.br'
   }
   if (!c.env.RESEND_API_KEY || !emailFrom) return c.json({ error: 'email_nao_configurado' }, 503)
   await garantirTabelaEmails(c).catch(error => { log.error('[interno/emails] schema de histórico indisponível', error) })

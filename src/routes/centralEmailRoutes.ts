@@ -1,5 +1,5 @@
 import { Hono } from 'hono'
-import { caixasDeResposta, inboundPronto, aliasResposta } from '../lib/remetentesEmail'
+import { caixasDeResposta, inboundPronto, aliasResposta, guardaCaixaAdm } from '../lib/remetentesEmail'
 import { authenticatedColaborador, type Colaborador } from '../lib/auth'
 import { escapeHtml } from '../lib/format'
 import { shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
@@ -25,13 +25,13 @@ const textoSeguro = (value: unknown) => String(value ?? '').trim().slice(0, 2000
 const bloqueado = (user: Colaborador) => ['inativo', 'desativado', 'bloqueado'].includes(String(user.status || '').trim().toLowerCase())
 
 async function membro(db: D1Database, caixaId: string, userId: string, campo: string) {
-  const row = await db.prepare(`SELECT ${campo} AS permitido FROM central_email_membros WHERE caixa_id = ? AND usuario_id = ?`).bind(caixaId, userId).first<{ permitido: number }>().catch(() => null)
+  const row = await db.prepare(`SELECT m.${campo} AS permitido FROM central_email_membros m JOIN central_email_caixas c ON c.id=m.caixa_id WHERE m.caixa_id = ? AND m.usuario_id = ? AND c.ativo=1 AND ${guardaCaixaAdm}`).bind(caixaId, userId).first<{ permitido: number }>().catch(() => null)
   return Boolean(row?.permitido)
 }
 async function caixaDoUsuario(db: D1Database, id: string, userId: string) {
   return db.prepare(`SELECT c.*, m.visualizar, m.enviar, m.responder, m.encaminhar, m.arquivar, m.excluir, m.gerenciar_configuracoes, m.gerenciar_membros
     FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id = c.id AND m.usuario_id = ?
-    WHERE c.id = ? AND c.ativo = 1`).bind(userId, id).first<any>()
+    WHERE c.id = ? AND c.ativo = 1 AND ${guardaCaixaAdm}`).bind(userId, id).first<any>()
 }
 function destinatariosDoBody(body: Record<string, unknown>) {
   return { para: uniqueEmails(body.para ?? body.destinatarios), cc: uniqueEmails(body.cc), bcc: uniqueEmails(body.bcc) }
@@ -42,14 +42,14 @@ centralEmailRoutes.get('/api/central-email/caixas', async c => {
   const rows = await c.env.SHARE_DB.prepare(`SELECT c.id, c.endereco, c.nome, c.tipo, c.ativo, c.permite_externo, c.inbound_ativo, c.reply_to,
     m.visualizar, m.enviar, m.responder, m.encaminhar, m.arquivar, m.excluir, m.gerenciar_configuracoes, m.gerenciar_membros
     FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id = c.id AND m.usuario_id = ?
-    WHERE c.ativo = 1 AND m.visualizar = 1 ORDER BY c.tipo, c.nome`).bind(user.id).all()
+    WHERE c.ativo = 1 AND m.visualizar = 1 AND ${guardaCaixaAdm} ORDER BY c.tipo, c.nome`).bind(user.id).all()
   return c.json({ caixas: rows.results || [] })
 })
 
 centralEmailRoutes.get('/api/central-email/mensagens', async c => {
   const user = await authenticatedColaborador(c); if (!user || bloqueado(user)) return c.json({ error: 'nao_autorizado' }, 401)
   const caixaId = String(c.req.query('caixa_id') || '').trim(); const pasta = String(c.req.query('pasta') || 'inbox'); const busca = String(c.req.query('q') || '').trim()
-  const caixas = caixaId ? [await caixaDoUsuario(c.env.SHARE_DB, caixaId, user.id)] : (await c.env.SHARE_DB.prepare(`SELECT c.* FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id=c.id AND m.usuario_id=? AND m.visualizar=1 WHERE c.ativo=1`).bind(user.id).all()).results
+  const caixas = caixaId ? [await caixaDoUsuario(c.env.SHARE_DB, caixaId, user.id)] : (await c.env.SHARE_DB.prepare(`SELECT c.* FROM central_email_caixas c JOIN central_email_membros m ON m.caixa_id=c.id AND m.usuario_id=? AND m.visualizar=1 WHERE c.ativo=1 AND ${guardaCaixaAdm}`).bind(user.id).all()).results
   const ids = (caixas || []).filter((x: any) => x && (caixaId ? x.visualizar === 1 : true)).map((x: any) => String(x.id)); if (!ids.length) return c.json({ mensagens: [] })
   const placeholders = ids.map((_, i) => `?${i + 1}`).join(','); const params: unknown[] = [...ids, user.id]
   const where = pasta === 'enviadas' ? `m.autor_usuario_id = ?${ids.length + 1}` : pasta === 'lixeira' ? `l.excluida=1` : pasta === 'arquivadas' ? `l.arquivada=1 AND l.excluida=0` : `l.excluida=0 AND l.arquivada=0 AND (m.autor_usuario_id <> ?${ids.length + 1} OR m.autor_usuario_id IS NULL)`
@@ -162,7 +162,7 @@ centralEmailRoutes.post('/api/webhooks/resend', async c => {
   if(!thread)statements.push(db.prepare('INSERT INTO central_email_threads (id,caixa_id,assunto,message_id,in_reply_to,references_header) VALUES (?,?,?,?,?,?)').bind(threadId,caixa.id,payload.data.subject||null,payload.data.message_id||null,reply||null,refs||null))
   const texto=textoSeguro(content.text||String(content.html||'').replace(/<[^>]*>/g,' '))
   statements.push(db.prepare(`INSERT INTO central_email_messages (id,thread_id,caixa_id,provedor_email_id,message_id,in_reply_to,references_header,remetente,para_json,cc_json,bcc_json,assunto,texto,html_sanitizado,origem,status,enviado_em) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(msgId,threadId,caixa.id,payload.data.email_id,payload.data.message_id||null,reply||null,refs||null,String(payload.data.from||''),JSON.stringify([caixa.endereco]),'[]','[]',payload.data.subject||null,texto,null,'INBOUND','RECEBIDA',payload.data.created_at||new Date().toISOString()))
-  statements.push(db.prepare(`INSERT OR IGNORE INTO central_email_leituras (mensagem_id,usuario_id,lida) SELECT ?,usuario_id,0 FROM central_email_membros WHERE caixa_id=? AND visualizar=1`).bind(msgId,caixa.id),concluir())
+  statements.push(db.prepare(`INSERT OR IGNORE INTO central_email_leituras (mensagem_id,usuario_id,lida) SELECT ?,m.usuario_id,0 FROM central_email_membros m JOIN central_email_caixas c ON c.id=m.caixa_id WHERE m.caixa_id=? AND m.visualizar=1 AND ${guardaCaixaAdm}`).bind(msgId,caixa.id),concluir())
   await db.batch(statements)
   return c.json({ok:true,id:msgId})
 
