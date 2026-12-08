@@ -7,6 +7,7 @@ import {
   idDeterministicoPagamentoFolha,
   parcelaDecimoTerceiro,
   validarRegistroPagamentoFolha,
+  type HoleritePagamentoFolha,
   type RegistrarPagamentoFolha,
   type RotuloPagamentoFolha,
 } from './pagamentosFolha'
@@ -121,6 +122,10 @@ function queryPagamentos(empresaId: string, ano: number, mes: number) {
 
 function itemKey(requestKey: string, empresaId: string, rotulo: RotuloPagamentoFolha) {
   return `${requestKey}:${empresaId}:${rotulo}`
+}
+
+function holeriteEfetivo(item: RegistrarPagamentoFolha['itens'][number], payload: RegistrarPagamentoFolha): HoleritePagamentoFolha {
+  return item.holerite ?? { url: payload.holerite_url, dados: payload.holerite_dados }
 }
 
 function primeiroDiaCompetencia(ano: number, mes: number) {
@@ -247,9 +252,15 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     if (!(await verificarContaPagamento(db, payload.conta_pagamento_id))) return erro(c, 'conta_pagamento_invalida', 400)
     if (!validarUrlAnexo(payload.holerite_url, 'holerite', contexto, payload)
       || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)
+      || payload.itens.some(item => !validarUrlAnexo(holeriteEfetivo(item, payload).url, 'holerite', contexto, payload))
       || (payload.comprovantes ?? []).some(item => !validarUrlAnexo(item.url, 'comprovante', contexto, payload))) return erro(c, 'url_de_anexo_invalida', 400)
     if (payload.holerite_dados && !identidadeHoleriteCorresponde(payload.holerite_dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
     if (payload.holerite_dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
+    for (const item of payload.itens) {
+      const dados = holeriteEfetivo(item, payload).dados
+      if (dados && !identidadeHoleriteCorresponde(dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
+      if (dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
+    }
 
     const atuais = await carregarAtuais(db, contexto.empresaId, payload)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
@@ -259,10 +270,10 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         && row.idempotency_key===itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo)
         && Number(row.valor_centavos)===item.valor_centavos && row.data_pagamento===payload.data_pagamento
         && row.data_prevista===(payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano,payload.mes))
-        && row.conta_pagamento_id===payload.conta_pagamento_id && row.holerite_url===payload.holerite_url
+        && row.conta_pagamento_id===payload.conta_pagamento_id && row.holerite_url===holeriteEfetivo(item, payload).url
         && row.comprovante_url===payload.comprovante_url && row.observacoes===payload.observacoes
         && (payload.comprovantes === null || JSON.stringify(urlsComprovantes(row.comprovantes_json)) === JSON.stringify(payload.comprovantes.filter(doc => doc.rotulo === row.rotulo).map(doc => doc.url).sort()))
-        && row.holerite_dados_json===(payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null)))
+        && row.holerite_dados_json===(holeriteEfetivo(item, payload).dados ? JSON.stringify(holeriteEfetivo(item, payload).dados) : null)))
       if (replay) return c.json({ ok:true, pagamentos: (await db.prepare(queryPagamentos(contexto.empresaId,payload.ano,payload.mes)).bind(contexto.empresaId,payload.ano,payload.mes).all()).results ?? [], idempotent:true })
       return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
     }
@@ -300,6 +311,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
 
     const dataPrevista = payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano, payload.mes)
     for (const item of payload.itens) {
+      const holerite = holeriteEfetivo(item, payload)
       const pagamentoId = await idDeterministicoPagamentoFolha(`${contexto.empresaId}|${payload.user_id}|${payload.ano}|${payload.mes}|${item.rotulo}`)
       const chave = itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo)
       const descricao = `Pagamento de folha - ${item.rotulo.replace('_', ' ')} - ${contexto.colaborador.nome_exibicao || contexto.colaborador.nome_completo} (${String(payload.mes).padStart(2, '0')}/${payload.ano})`
@@ -330,8 +342,8 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         pagamentoId, contexto.empresaId, payload.user_id, item.tipo_pagamento, item.rotulo,
         payload.ano, payload.mes, item.valor_centavos, dataPrevista,
         payload.status_pagamento === 'PAGO' ? payload.data_pagamento : null, payload.status_pagamento,
-        payload.comprovante_url, payload.holerite_url, payload.conta_pagamento_id, payload.observacoes, chave, acesso.userId,
-        payload.holerite_dados ? JSON.stringify(payload.holerite_dados) : null,
+        payload.comprovante_url, holerite.url, payload.conta_pagamento_id, payload.observacoes, chave, acesso.userId,
+        holerite.dados ? JSON.stringify(holerite.dados) : null,
         payload.status_pagamento === 'PAGO' ? acesso.userId : null, payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null,
       ))
 

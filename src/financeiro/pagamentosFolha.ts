@@ -6,7 +6,10 @@ export type ItemPagamentoFolha = {
   rotulo: RotuloPagamentoFolha
   tipo_pagamento: TipoPagamentoFolha
   valor_centavos: number
+  holerite?: HoleritePagamentoFolha
 }
+
+export type HoleritePagamentoFolha = { url: string | null; dados: HoleriteLido | null }
 
 export type ComprovantePagamentoFolha = { rotulo: RotuloPagamentoFolha; url: string }
 
@@ -81,7 +84,24 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     if (item.tipo_pagamento !== TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha]) return { erro: 'tipo_pagamento_incompativel_com_rotulo' }
     const valor = item.valor_centavos
     if (typeof valor !== 'number' || !Number.isSafeInteger(valor) || valor < 0) return { erro: 'valor_centavos_invalido' }
-    itens.push({ rotulo: rotulo as RotuloPagamentoFolha, tipo_pagamento: TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha], valor_centavos: valor })
+    let holerite: HoleritePagamentoFolha | undefined
+    if (Object.prototype.hasOwnProperty.call(item, 'holerite')) {
+      if (!item.holerite || typeof item.holerite !== 'object' || Array.isArray(item.holerite)) return { erro: 'holerite_item_invalido' }
+      const documento = item.holerite as Record<string, unknown>
+      if (!Object.prototype.hasOwnProperty.call(documento, 'url') || !Object.prototype.hasOwnProperty.call(documento, 'dados')) return { erro: 'holerite_item_invalido' }
+      let url: string | null
+      let dados: HoleriteLido | null
+      try {
+        if (documento.url != null && typeof documento.url !== 'string') return { erro: 'holerite_item_invalido' }
+        url = textoOpcional(documento.url, 2048)
+        dados = documento.dados == null ? null : validarHolerite(documento.dados)
+      }
+      catch { return { erro: 'campo_texto_invalido' } }
+      if (dados && (!url || dados.ano !== ano || dados.mes !== mes)) return { erro: 'holerite_competencia_incompativel' }
+      if (dados && (dados.rotuloPagamento !== rotulo || dados.totalLiquidoCentavos !== valor)) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
+      holerite = { url, dados }
+    }
+    itens.push({ rotulo: rotulo as RotuloPagamentoFolha, tipo_pagamento: TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha], valor_centavos: valor, ...(holerite ? { holerite } : {}) })
   }
 
   try {
