@@ -1,3 +1,4 @@
+import { listarTodos } from './repositories/d1'
 import { parcelasDoRateio } from './baixasRateio'
 import { dadosRascunhoEmail, destinatariosSelecionadosEmail, reconciliarEmailRascunho } from "./envioPagamentoEmail"
 import { Hono } from "hono"
@@ -160,9 +161,8 @@ enviosPagamentoRoutes.get('/envios-pagamento', async (c) => {
   }
   const query = `SELECT e.*, COALESCE(u.nome_exibicao, u.nome_completo, u.email, e.criado_por) AS solicitante_nome
     FROM envio_despesas e LEFT JOIN user_profiles u ON u.id = e.criado_por
-    ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY e.criado_em DESC LIMIT 200`
-  const result = await c.env.SHARE_DB.prepare(query).bind(...parametros).all()
-  return c.json({ envios: result.results ?? [] })
+    ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY e.criado_em DESC, e.id DESC, e.rowid DESC`
+  return c.json({ envios: await listarTodos(c.env.SHARE_DB, query, ...parametros) })
 })
 
 enviosPagamentoRoutes.get('/envios-pagamento/opcoes', async (c) => {

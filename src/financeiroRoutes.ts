@@ -415,18 +415,51 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
       const abastecimentosPendentes = await listar(db, consultaAbastecimentosPendentes)
       return c.json({ abastecimentos_pendentes: abastecimentosPendentes })
     }
-    const [abastecimentos, recibos, reembolsos, relatorios, abastecimentosPendentes] = await Promise.all([
+    const [abastecimentos, recibos, reembolsos, relatorios, abastecimentosPendentes, enviosCliente, notasCliente] = await Promise.all([
       listar(db, `SELECT a.id, a.numero_voo, a.data, a.numero_nf, a.numero_comanda, a.valor_total, a.status, COALESCE(NULLIF(TRIM(a.observacao), ''), 'Abastecimento') AS descricao, f.nome_fornecedor AS fornecedor_nome, 'abastecimento' AS origem, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, a.cliente_id, a.socio_id, 'Cotista não informado') AS cotista_nome, 'CLIENTE' AS tipo_caixa FROM abastecimentos a LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id LEFT JOIN cliente cl ON cl.id = a.cliente_id LEFT JOIN hold_socios hs ON hs.id = a.socio_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = a.aeronave_id AND (ca.cliente_id = a.cliente_id OR ca.socio_id = a.socio_id) ORDER BY date(a.data) DESC, a.id DESC LIMIT 1000`),
       listar(db, `SELECT r.id, NULL AS numero_voo, r.data_emissao AS data, COALESCE(r.numero_documento_anexo, r.numero_recibo) AS numero_doc, r.descricao, r.valor, r.status, r.tipo_caixa, 'recibo' AS origem, COALESCE(cl.razao_social, hs.nome, r.nome_pagador, 'Cotista não informado') AS cotista_nome FROM recibos r LEFT JOIN cliente cl ON cl.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN hold_socios hs ON hs.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_emissao) DESC, r.id DESC LIMIT 1000`),
       listar(db, `SELECT r.id, NULL AS numero_voo, r.criado_em AS data, NULL AS numero_doc, 'Reembolso' AS descricao, r.valor_centavos, r.status, 'CLIENTE' AS tipo_caixa, 'reembolso' AS origem, COALESCE(cl.razao_social, hs.nome, r.cotista_id, 'Cotista não informado') AS cotista_nome FROM reembolsos r LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.id = r.lancamento_origem_id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.criado_em) DESC, r.id DESC LIMIT 1000`),
       listar(db, `SELECT r.id, r.numero_voo, r.data_inicio AS data, r.numero_relatorio AS numero_doc, 'Relatório de despesa de viagem' AS descricao, r.total_valor AS valor, r.status, 'CLIENTE' AS tipo_caixa, 'relatorio_despesa_viagem' AS origem, CASE WHEN r.socio_id IS NOT NULL THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente) ELSE COALESCE(NULLIF(cl.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), ca.codigo_cliente) END AS cotista_nome FROM relatorio_despesa_viagem r LEFT JOIN cliente cl ON cl.id = r.cliente_id LEFT JOIN holdings h ON h.id = r.cliente_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = r.aeronave_id AND ((r.socio_id IS NOT NULL AND ca.socio_id = r.socio_id) OR (r.cliente_id IS NOT NULL AND (ca.cliente_id = r.cliente_id OR ca.id = r.cliente_id))) LEFT JOIN hold_socios hs ON hs.id = COALESCE(r.socio_id, ca.socio_id) LEFT JOIN holdings hs_holding ON hs_holding.id = hs.holding_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_inicio) DESC, r.id DESC LIMIT 1000`),
       listar(db, consultaAbastecimentosPendentes),
+      listarTodos(db, `SELECT e.id, e.numero_voo, COALESCE(e.data_despesa,e.criado_em) AS data,
+      (SELECT COALESCE(NULLIF(rd.numero_nf,''),NULLIF(rd.numero_recibo,''),NULLIF(rd.numero_doc,''),NULLIF(rd.documento_numero,'')) FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' ORDER BY rd.id LIMIT 1) AS numero_doc,
+      e.descricao,e.valor,e.status,'CLIENTE' AS tipo_caixa,'envio_despesa' AS origem,e.aeronave_id,ar.matricula_registro,
+      COALESCE(ff.nome_completo,e.fornecedor) AS fornecedor_nome,
+      COALESCE((SELECT group_concat(DISTINCT COALESCE(c2.razao_social,hs.nome,ca2.codigo_cliente))
+        FROM cotista_aeronave ca2 LEFT JOIN cliente c2 ON c2.id=ca2.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca2.socio_id
+        WHERE ca2.aeronave_id=e.aeronave_id AND (ca2.id=e.cotista_id OR
+          ca2.id IN (SELECT rd.cotista_id FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO')
+          OR ca2.id IN (SELECT json_extract(j.value,'$.cotista_id') FROM json_each(CASE WHEN json_valid(e.rateio_linhas_json) THEN e.rateio_linhas_json ELSE '[]' END) j)
+          OR ca2.id IN (SELECT value FROM json_each(CASE WHEN json_valid(e.cotista_ids) THEN e.cotista_ids ELSE '[]' END)))),cl.razao_social,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,
+      CASE WHEN e.email_enviado=1 THEN 'enviado' ELSE NULL END AS status_email
+    FROM envio_despesas e
+    LEFT JOIN aeronave ar ON ar.id=e.aeronave_id
+    LEFT JOIN cotista_aeronave ca ON ca.id=e.cotista_id
+    LEFT JOIN cliente cl ON cl.id=ca.cliente_id
+    LEFT JOIN fornecedores_favoritos ff ON ff.id=e.fornecedor_id
+    WHERE UPPER(COALESCE(e.tipo_caixa,e.tipo,''))='CLIENTE'
+      AND COALESCE(e.escopo_financeiro,'FINANCEIRO')='FINANCEIRO'
+      AND UPPER(COALESCE(e.status,'')) NOT IN ('CANCELADO','CANCELADA')
+      AND NOT EXISTS(SELECT 1 FROM lancamentos l WHERE (l.id=e.lancamento_id OR (l.origem_tipo='ENVIO_DESPESA' AND l.origem_id=e.id)) AND l.abastecimentos_id IS NOT NULL)
+      AND NOT EXISTS(SELECT 1 FROM financeiro_vinculos fv WHERE fv.destino_id=e.id AND fv.destino_tipo='ENVIO_DESPESA' AND fv.origem_tipo IN ('RECIBO','RELATORIO_DESPESA_VIAGEM','ABASTECIMENTO','REEMBOLSO'))
+    ORDER BY date(COALESCE(e.data_despesa,e.criado_em)) DESC,e.id DESC,e.rowid DESC`),
+      listarTodos(db, `SELECT l.id,l.numero_voo,l.data_emissao AS data,COALESCE(l.numero_nf,l.numero_doc,l.numero_recibo) AS numero_doc,l.descricao,
+ l.valor_centavos/100.0 AS valor,l.status,'CLIENTE' AS tipo_caixa,'nf_saida_cliente' AS origem,l.aeronave_id,ar.matricula_registro,
+ l.fornecedor_nome,COALESCE((SELECT group_concat(DISTINCT COALESCE(cl.razao_social,hs.nome,ca.codigo_cliente)) FROM rateio_despesas rd JOIN cotista_aeronave ca ON ca.id=rd.cotista_id LEFT JOIN cliente cl ON cl.id=ca.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca.socio_id WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO'),'Cotista não informado') AS cotista_nome,
+ CASE WHEN l.email_enviado_em IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email
+ FROM lancamentos l LEFT JOIN aeronave ar ON ar.id=l.aeronave_id
+ WHERE l.tipo_caixa='CLIENTE' AND l.fluxo='SAIDA' AND l.origem_tipo='NF_SAIDA' AND COALESCE(l.escopo_financeiro,'FINANCEIRO')='FINANCEIRO' AND l.status NOT IN ('CANCELADO','ESTORNO')
+ AND EXISTS(SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO')
+ AND NOT EXISTS(SELECT 1 FROM envio_despesas e WHERE e.lancamento_id=l.id OR e.id=l.origem_id)
+ ORDER BY date(l.data_emissao) DESC,l.id DESC`),
     ])
     const rows: Record<string, unknown>[] = [
       ...abastecimentos.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor_total || 0), numero_doc: row.numero_nf || row.numero_comanda || null })),
       ...recibos.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) / 100 })),
       ...reembolsos.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor_centavos || 0) / 100 })),
       ...relatorios.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
+      ...enviosCliente.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
+      ...notasCliente.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
     ]
     const pastas = new Map<string, { id: string; nome: string; quantidade: number; voos: Map<string, { id: string; numero_voo: string; periodo: string | null; quantidade: number; despesas: Record<string, unknown>[] }> }>()
     for (const row of rows) {
