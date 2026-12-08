@@ -1,4 +1,5 @@
 /** Valores em centavos. Custos por competência; pagamentos até a data de corte.
+ * O estado atual do rateio é a única fonte de pagamento; o histórico é auditoria.
  * Não usa lançamentos de caixa como despesas e não considera zero como ausente.
  */
 export type ParticipanteBalanco = { id: string; nome: string; dominio: string }
@@ -21,7 +22,7 @@ function centavos(n: number) {
 }
 const ativos = (s: string) => !['CANCELADO', 'ESTORNO'].includes(s.toUpperCase())
 export function calcularBalancoMensal(
-  participantes: ParticipanteBalanco[], rateios: RateioBalanco[], pagamentos: PagamentoBalanco[],
+  participantes: ParticipanteBalanco[], rateios: RateioBalanco[], _pagamentos: PagamentoBalanco[],
   ajustes: AjusteBalanco[], inicio: string, fim: string, meses?: string[],
 ) {
   const avisos = new Set<string>()
@@ -66,17 +67,8 @@ export function calcularBalancoMensal(
     const chave = `${r.dominio}|${r.origemChave}`
     const grupo = grupos.get(chave) || []; grupo.push(r); grupos.set(chave, grupo)
   }
-  const ledgerPorRateio = new Map<string, PagamentoBalanco[]>()
-  for (const p of pagamentos) {
-    // A presença de histórico impede reutilizar o agregado legado, inclusive após estorno.
-    const arr = ledgerPorRateio.get(p.rateioId) || []; arr.push(p); ledgerPorRateio.set(p.rateioId, arr)
-  }
   const despesas: Array<{ chave: string; dominio: string; competencia: string; descricao: string; categoria: string; tipo: string; totalCentavos: number; pagoCentavos: number; pendenteCentavos: number; excessoCentavos: number; rateios: Array<{ id: string; participanteId: string; valorCentavos: number; percentual: number }>; pagamentos: Array<{ pagadorId: string; valorCentavos: number }>; cobertura: Array<{ pagadorId: string; beneficiarioId: string; valorCentavos: number }> }> = []
   for (const grupo of grupos.values()) {
-    const comLedger = grupo.filter(r => ledgerPorRateio.has(r.id))
-    if (comLedger.length && comLedger.length !== grupo.length && grupo.some(r => !ledgerPorRateio.has(r.id) && r.pagoReal > 0)) {
-      avisos.add('Despesa mistura pagamentos por evento e campos legados; conciliar antes de fechar.')
-    }
     const pagos = new Map<string, number>()
     const aplicacoes: Array<{ pagadorId: string; rateio: typeof grupo[number]; valor: number; legado: boolean }> = []
     const registrar = (pagador: string | null, valor: number, rateio: typeof grupo[number], legado = false) => {
@@ -84,34 +76,18 @@ export function calcularBalancoMensal(
       pagos.set(pagador!, (pagos.get(pagador!) || 0) + valor)
       aplicacoes.push({ pagadorId: pagador!, rateio, valor, legado })
     }
-    // O rateio do evento identifica a obrigação coberta. Somar por pagador
-    // antes de aplicar o pagamento perderia o beneficiário de pagamentos parciais.
-    for (const r of comLedger) for (const p of ledgerPorRateio.get(r.id)!) {
-      if (p.status.toUpperCase() !== 'CONFIRMADO' || p.data > fim) continue
-      // SHARE/HOLDING são fontes coletivas conhecidas: não são desembolso pessoal
-      // nem inconsistência de identidade. O ledger também impede fallback legado.
-      if (['SHARE', 'HOLDING'].includes(String(p.tipoPagador || '').toUpperCase())) continue
-      registrar(p.pagadorId, centavos(p.valor), r)
-    }
-    for (const r of grupo.filter(r => !ledgerPorRateio.has(r.id))) {
+    // A baixa atual pode substituir uma baixa anterior. Nunca somar eventos de auditoria.
+    const custoGrupo = grupo.reduce((s, r) => s + r.devido, 0)
+    for (const r of grupo) {
       const v = centavos(r.pagoReal)
-      if (!v) continue
-      if (!r.dataPagamento) { avisos.add('Pagamento legado sem data: não incluído no corte.'); continue }
+      if (!v || !r.direto) continue
+      if (!r.dataPagamento) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
       if (r.dataPagamento > fim) continue
-      // Pagamentos não diretos são liquidados por caixa comum; não são crédito pessoal.
-      if (!r.direto) continue
-      registrar(r.pagadorId, v, r, true)
+      // Um desembolso integral pode cobrir as outras parcelas da mesma despesa.
+      registrar(r.pagadorId, v, r, v >= custoGrupo)
     }
     const totalPago = [...pagos.values()].reduce((s, v) => s + v, 0)
     const totalDevido = grupo.reduce((s, r) => s + r.devido, 0)
-    // Não comparar um agregado atual com pagamentos de um corte histórico incompleto.
-    const divergentes = comLedger.filter(r => {
-      if (!['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO','CONFIRMADO'].includes(r.status.toUpperCase())) return false
-      const eventos = ledgerPorRateio.get(r.id)!.filter(p => p.status.toUpperCase() === 'CONFIRMADO')
-      if (eventos.some(p => !p.data || p.data > fim)) return false
-      return eventos.reduce((s,p) => s + centavos(p.valor), 0) !== r.pagoReal
-    })
-    if (divergentes.length && totalPago <= totalDevido) avisos.add('Histórico de baixas diverge do valor pago registrado: confira a conciliação da despesa.')
     const detalhe = { chave: `${grupo[0].dominio}|${grupo[0].origemChave}`, dominio: grupo[0].dominio, competencia: grupo[0].competencia, descricao: grupo[0].descricao, categoria: grupo[0].categoria, tipo: grupo[0].tipo, totalCentavos: totalDevido, pagoCentavos: totalPago, pendenteCentavos: Math.max(0, totalDevido-totalPago), excessoCentavos: Math.max(0, totalPago-totalDevido), rateios: grupo.map(r => ({ id: r.id, participanteId: r.participanteId, valorCentavos: r.devido, percentual: totalDevido ? r.devido/totalDevido*100 : 0 })), pagamentos: [...pagos].map(([pagadorId, valorCentavos]) => ({ pagadorId, valorCentavos })), cobertura: [] as Array<{ pagadorId: string; beneficiarioId: string; valorCentavos: number }> }
     despesas.push(detalhe)
     const disponivel = new Map(grupo.map(r => [r.id, r.devido]))
@@ -124,7 +100,7 @@ export function calcularBalancoMensal(
       coberturas.set(pagadorId, beneficiarios)
     }
     // Primeiro preservar TODAS as aplicações identificadas, inclusive de outro
-    // pagador, antes de examinar totais integrais legados ou ajustes de responsabilidade.
+    // pagador, antes de examinar pagamentos integrais atuais ou ajustes de responsabilidade.
     const excedentes = aplicacoes.map(aplicacao => {
       const aplicado = Math.min(aplicacao.valor, disponivel.get(aplicacao.rateio.id)!)
       cobrir(aplicacao.pagadorId, aplicacao.rateio, aplicado)
@@ -134,7 +110,7 @@ export function calcularBalancoMensal(
     for (const aplicacao of excedentes) {
       if (!aplicacao.valor) continue
       if (!totalDevido) { avisos.add('Pagamento sem custo correspondente.'); continue }
-      // Um evento só muda de beneficiário mediante ajuste explícito daquele
+      // Um pagamento parcial só muda de beneficiário mediante ajuste explícito daquele
       // rateio. O destino e o valor transferido vêm do ajuste, nunca das cotas.
       const pesos = grupo.map(r => aplicacao.legado ? disponivel.get(r.id)!
         : Math.min(disponivel.get(r.id)!, Math.max(0,
