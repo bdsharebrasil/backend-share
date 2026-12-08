@@ -9,6 +9,8 @@ fallthrough = true
 
 # ============= VARS (não sensíveis) =============
 [vars]
+# Recebimento externo: exige também RESEND_WEBHOOK_SECRET configurado no Worker.
+CENTRAL_EMAIL_INBOUND_ENABLED = "true"
 QUIZ_ALLOWED_ORIGINS = "https://conheca.share-brasil.com,https://conheca-share.pages.dev"
 EMAIL_FROM = "Financeiro Share Brasil <financeiro@share-brasil.com>"
 SUPABASE_URL = "https://jilmlmdgeyzubylncpjy.supabase.co"
