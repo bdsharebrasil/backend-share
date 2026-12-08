@@ -444,8 +444,27 @@ recibosRoutes.post('/recibos/:id/programar-contas-apagar', async (c) => {
       : await c.env.SHARE_DB.prepare(`SELECT id FROM rateio_hold WHERE origem_id = ? AND origem_tipo = 'RECIBO' LIMIT 1`).bind(reciboId).first<{ id: string }>().catch(() => null)
     if (existingRateio || existingRateioHold) {
       if (existingRateioHold?.id) await c.env.SHARE_DB.prepare(`UPDATE rateio_hold SET email_enviado_em = COALESCE(email_enviado_em, ?, CURRENT_TIMESTAMP) WHERE id = ?`).bind(emailEnviadoEmRateio, existingRateioHold.id).run()
-      if (existing?.id) await c.env.SHARE_DB.prepare(`UPDATE contas_apagar SET boleto_url = COALESCE(?, boleto_url), fornecedor_id = ?, cotista_id = COALESCE(cotista_id, ?), escopo_financeiro = 'CAIXA_SHARE' WHERE id = ?`).bind(body.boleto_url ? String(body.boleto_url) : null, fornecedorIdConta, cotistaIdConta, existing.id).run()
-      return c.json({ ok: true, conta_pagar_id: existing?.id ?? null, rateio_ids: [existingRateio?.id ?? existingRateioHold!.id], idempotent: true })
+      let contaPagarId = existing?.id ?? null
+      if (contaPagarId) {
+        await c.env.SHARE_DB.prepare(`UPDATE contas_apagar SET boleto_url = COALESCE(?, boleto_url), fornecedor_id = ?, cotista_id = COALESCE(cotista_id, ?), escopo_financeiro = 'CAIXA_SHARE' WHERE id = ?`).bind(body.boleto_url ? String(body.boleto_url) : null, fornecedorIdConta, cotistaIdConta, contaPagarId).run()
+      } else {
+        // A programação pode ter sido interrompida depois de criar os rateios.
+        // Não retorna sucesso enquanto a obrigação Share estiver ausente.
+        if (existingRateioHold) return c.json({error:'programacao_holding_incompleta'},409)
+        if (await c.env.SHARE_DB.prepare("SELECT id FROM contas_apagar WHERE lancamentos_id=? AND status='CANCELADO' LIMIT 1").bind(lancamentoId).first()) return c.json({error:'conta_pagar_cancelada_exige_conciliacao'},409)
+        const grupo = await c.env.SHARE_DB.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(valor_rateado_centavos),0) AS total
+          FROM rateio_despesas WHERE lancamento_id=? AND status<>'CANCELADO'`).bind(lancamentoClienteRateioId).first<{n:number;total:number}>()
+        if (!grupo?.n || Number(grupo.total)!==Number(lancamento.valor_centavos)) return c.json({error:'rateio_total_divergente'},409)
+        const vencimento = String(body.data_vencimento_boleto ?? body.data_vencimento ?? lancamento.data_vencimento ?? receipt.data_vencimento ?? '').trim()
+        if (!vencimento) return c.json({error:'data_vencimento_obrigatoria'},400)
+        const novoId = crypto.randomUUID()
+        await c.env.SHARE_DB.prepare(`INSERT INTO contas_apagar(id,data_vencimento,valor_centavos,categoria_id,categoria_nome,descricao,aeronave_id,lancamentos_id,boleto_url,criado_por,origem_tipo,idempotency_key,status,fornecedor_id,cotista_id,escopo_financeiro)
+          SELECT ?,?,?,?,?,?,?,?,?,?,'RECIBO',?,'EM_ABERTO',?,?,'CAIXA_SHARE'
+          WHERE NOT EXISTS(SELECT 1 FROM contas_apagar WHERE lancamentos_id=? AND status<>'CANCELADO')`).bind(novoId,vencimento,lancamento.valor_centavos,lancamento.categoria_share_id??null,lancamento.categoria_nome??null,lancamento.descricao??receipt.descricao,lancamento.aeronave_id??receipt.aeronave_id,lancamentoId,body.boleto_url??null,c.get('userId')||null,`recibo:${reciboId}`,fornecedorIdConta,cotistaIdConta,lancamentoId).run()
+        contaPagarId = (await c.env.SHARE_DB.prepare("SELECT id FROM contas_apagar WHERE lancamentos_id=? AND status<>'CANCELADO' LIMIT 1").bind(lancamentoId).first<{id:string}>())?.id ?? null
+        if (!contaPagarId) return c.json({error:'programacao_conta_pagar_incompleta'},409)
+      }
+      return c.json({ ok: true, conta_pagar_id: contaPagarId, rateio_ids: existingRateioHold ? [existingRateioHold.id] : rateiosDoCliente.map(r=>r.id), idempotent: true })
     }
     const aeronaveId = String(body.aeronave_id ?? lancamento.aeronave_id ?? receipt.aeronave_id ?? '').trim()
     const dataVencimento = String(body.data_vencimento_boleto ?? body.data_vencimento ?? lancamento.data_vencimento ?? receipt.data_vencimento ?? lancamento.data_emissao ?? receipt.data_emissao ?? '').trim()
