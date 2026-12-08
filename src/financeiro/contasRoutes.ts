@@ -105,11 +105,12 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     const recebimentoDiretoRelatorio = origemConta === 'RELATORIO_DESPESA_VIAGEM'
       && Boolean(allocation?.shareLancamentoId)
       && allocation?.rateios.length === 0
-    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA'].includes(origemConta)))
+    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA', 'ENTRADA_AVULSA'].includes(origemConta)))
     return {
       ...conta,
       ...(recebimentoDiretoRelatorio ? { lancamentoId: allocation!.shareLancamentoId, tipoCaixa: 'SHARE' } : {}),
       fonteLancamento,
+      origemTipo: origemConta,
       rateios: (allocation?.rateios || []).map((rateio) => ({ ...rateio, cotista_nome: rateio.cotista_id ? rateioNomes.get(String(rateio.cotista_id)) ?? null : null })),
       conciliacaoErro: fonteLancamento ? null : allocation?.erro || (allocation?.rateios.length ? null : 'Obrigação sem rateio vinculado.'),
     }
