@@ -71,12 +71,17 @@ function banco() {
       numero_voo TEXT, numero_nf TEXT, url_nf TEXT, url_doc TEXT, email_enviado_em TEXT
     );
     CREATE TABLE rateio_despesas (
-      id TEXT PRIMARY KEY, lancamento_id TEXT REFERENCES lancamentos(id), categoria_id TEXT, categoria_nome TEXT,
-      subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT, cotista_id TEXT, aeronave_id TEXT,
+      id TEXT PRIMARY KEY, lancamento_id TEXT, categoria_id TEXT REFERENCES categoria_movimentacao_cliente(id), categoria_nome TEXT,
+      subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT, cotista_id TEXT, aeronave_id TEXT REFERENCES aeronave(id),
       tipo_rateio TEXT, periodicidade TEXT, data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, fornecedor_id TEXT,
       descricao_despesa TEXT, pago_por TEXT, pago_diretamente INTEGER, percentual_sociedade REAL, percentual_uso REAL,
       valor_total_centavos INTEGER, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT,
       numero_recibo TEXT, url_recibo TEXT, numero_nf TEXT, url_nf TEXT, email_enviado_em TEXT, origem_tipo TEXT, url_doc TEXT, atualizado_em TEXT
+    );
+    CREATE TABLE envio_despesas (
+      id TEXT PRIMARY KEY, aeronave_id TEXT REFERENCES aeronave(id), tipo TEXT, tipo_caixa TEXT,
+      descricao TEXT, valor REAL, valor_total_despesa REAL, status TEXT, data_despesa TEXT,
+      lancamento_id TEXT, movimentacao_id TEXT, movimentos_holding_id TEXT, criado_por TEXT, atualizado_em TEXT
     );
     CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT, valor_anterior_centavos INTEGER, valor_novo_centavos INTEGER, usuario_id TEXT, motivo TEXT, idempotency_key TEXT);
     CREATE TABLE financeiro_vinculos (id TEXT PRIMARY KEY, origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT, tipo_vinculo TEXT);
@@ -359,25 +364,42 @@ test('saldo bancário da holding considera só a parcela DGA e sua data efetiva'
   }
 });
 
-test('converter envio de cliente vincula as parcelas a um único lançamento com FK real', async () => {
+test('converter envio direto de cliente cria rateios vinculados ao envio, sem lançamento no caixa', async () => {
   const { sqlite, db } = banco();
+  sqlite.exec("INSERT INTO envio_despesas(id,aeronave_id,tipo,tipo_caixa,descricao,valor,status) VALUES ('envio','av','cliente','CLIENTE','Hangar',150,'EMAIL_ENVIADO')");
   const envio = { lancamento_id: 'envio', data: '2026-11-24', descricao: 'Hangar', valor_centavos: 15000,
     cotista_aeronave_id: 'ca-cliente', aeronave_id: 'av', categoria_cliente_id: 'despesa' };
   const criado = await createClientExpenseRateios(db, envio, 'admin', { internal: true });
   const repetido = await createClientExpenseRateios(db, envio, 'admin', { internal: true });
   assert.deepEqual(repetido.rateio_ids, criado.rateio_ids);
-  const pai = sqlite.prepare('SELECT l.* FROM lancamentos l JOIN rateio_despesas r ON l.id=r.lancamento_id').get();
-  assert.equal(pai.tipo_caixa, 'CLIENTE');
-  assert.equal(pai.origem_id, 'envio');
-  assert.equal(pai.status, 'EM_ABERTO');
-  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n, 1);
+  assert.equal(repetido.idempotent,true);
+  const registro = sqlite.prepare('SELECT * FROM rateio_despesas WHERE lancamento_id=?').all('envio');
+  assert.equal(registro.length,1);
+  assert.equal(registro[0].status,'EM_ABERTO');
+  assert.equal(registro[0].valor_rateado_centavos,15000);
+  assert.equal(registro[0].cotista_id,'ca-cliente');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n,0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n,0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM contas_areceber').get().n,0);
+  assert.equal(sqlite.prepare('PRAGMA foreign_keys').get().foreign_keys,1);
+  assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(),[]);
+});
+
+test('não converte rateio de cliente se o envio não existir ou for de outra aeronave', async()=>{
+  const {sqlite,db}=banco();
+  const envio={lancamento_id:'envio',data:'2026-11-24',descricao:'Hangar',valor_centavos:15000,
+    cotista_aeronave_id:'ca-cliente',aeronave_id:'av',categoria_cliente_id:'despesa'};
+  await assert.rejects(createClientExpenseRateios(db,envio,'admin',{internal:true}),{code:'envio_despesa_invalido'});
+  sqlite.exec("INSERT INTO aeronave VALUES ('outra'); INSERT INTO envio_despesas(id,aeronave_id,tipo,tipo_caixa) VALUES ('envio','outra','cliente','CLIENTE')");
+  await assert.rejects(createClientExpenseRateios(db,envio,'admin',{internal:true}),{code:'envio_despesa_invalido'});
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM rateio_despesas').get().n,0);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n,0);
 });
 
 for (const holding of [false, true]) {
   test(`despesa paga diretamente pelo cotista usa o caixa correto (holding=${holding})`, async () => {
     const { sqlite, db } = banco();
-    sqlite.exec(`CREATE TABLE envio_despesas(id TEXT PRIMARY KEY, aeronave_id TEXT, lancamento_id TEXT, movimentacao_id TEXT, movimentos_holding_id TEXT);
-      INSERT INTO envio_despesas(id,aeronave_id) VALUES ('envio','av');`);
+    sqlite.prepare('INSERT INTO envio_despesas(id,aeronave_id,tipo,tipo_caixa,valor,valor_total_despesa,status) VALUES (?,?,?,?,?,?,?)').run('envio','av','cliente',holding?'HOLDING':'CLIENTE',150,150,'EMAIL_ENVIADO');
     const cotista = holding ? 'ca-hold' : 'ca-cliente';
     const comando = { lancamento_id: 'envio', data: '2026-11-24', descricao: 'Despesa direta', valor_centavos: 15000,
       idempotency_key: 'direta', tipo_caixa: holding ? 'HOLDING' : 'CLIENTE', aeronave_id: 'av', categoria_cliente_id: 'despesa',
@@ -387,12 +409,26 @@ for (const holding of [false, true]) {
     assert.equal(replay.idempotent, true);
     assert.equal(replay.lancamento_id, criado.lancamento_id);
     assert.equal(replay.movimento_holding_id, criado.movimento_holding_id);
-    const origem = holding ? 'movimentos_holding' : 'lancamentos';
     const rateio = holding ? 'rateio_hold' : 'rateio_despesas';
     const vinculo = holding ? 'movimento_id' : 'lancamento_id';
-    const registro = sqlite.prepare(`SELECT m.*, r.valor_pago_real_centavos FROM ${origem} m JOIN ${rateio} r ON r.${vinculo}=m.id`).get();
-    assert.equal(registro.pago_diretamente, 1);
-    assert.equal(registro.comprovante_url, 'pago.pdf');
+    const registro = sqlite.prepare(`SELECT * FROM ${rateio} WHERE ${vinculo}=?`).get('envio');
+    assert.equal(registro.pago_diretamente,1);
+    assert.equal(registro.status,'PAGO_DIRETAMENTE');
+    assert.equal(registro.valor_rateado_centavos,15000);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n,0);
+    if (holding) {
+      const movimento=sqlite.prepare("SELECT * FROM movimentos_holding WHERE id='envio'").get();
+      assert.equal(movimento.pago_diretamente,1);
+      assert.equal(movimento.comprovante_url,'pago.pdf');
+      assert.equal(movimento.conta_bancaria_id,null);
+    } else {
+      assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n,0);
+      const fonte=sqlite.prepare("SELECT * FROM envio_despesas WHERE id='envio'").get();
+      assert.equal(fonte.lancamento_id,'envio');
+      assert.equal(fonte.movimentacao_id,null);
+    }
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM contas_areceber').get().n,0);
+    assert.deepEqual(sqlite.prepare('PRAGMA foreign_key_check').all(),[]);
     const parcelas = JSON.parse(sqlite.prepare(`SELECT baixas_json FROM ${rateio}`).get().baixas_json);
     assert.equal(parcelas.length, 1);
     assert.equal(parcelas[0].pagador_cotista_id, cotista);
