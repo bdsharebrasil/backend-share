@@ -12,6 +12,7 @@ import {
   allocateCentsByPercentages,
   enqueueFinance,
   issueRevenue,
+  criarEntradaAvulsaShare,
   processFinanceQueue,
   settlePayable,
   settleShareExpense,
@@ -499,6 +500,15 @@ financeiroRoutes.post('/lancamentos/despesa', async (c) => {
   } catch (error) {
     return errorResponse(c, error)
   }
+})
+
+financeiroRoutes.post('/lancamentos/entrada-avulsa', async c => {
+  try {
+    const userId=c.get('userId')||null
+    if(!userId || !await usuarioPodeAcessarCaixaShare(c.env.SHARE_DB,userId)) return c.json({error:'nao_autorizado'},403)
+    const result=await criarEntradaAvulsaShare(c.env.SHARE_DB,await c.req.json(),userId)
+    return c.json(result,result.idempotent?200:201)
+  } catch(error){return errorResponse(c,error)}
 })
 
 financeiroRoutes.post('/lancamentos/receita', async (c) => {
