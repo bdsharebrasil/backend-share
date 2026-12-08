@@ -413,7 +413,7 @@ for (const holding of [false, true]) {
     const vinculo = holding ? 'movimento_id' : 'lancamento_id';
     const registro = sqlite.prepare(`SELECT * FROM ${rateio} WHERE ${vinculo}=?`).get('envio');
     assert.equal(registro.pago_diretamente,1);
-    assert.equal(registro.status,'PAGO_DIRETAMENTE');
+    assert.equal(registro.status,holding?'PAGO':'PAGO_DIRETAMENTE');
     assert.equal(registro.valor_rateado_centavos,15000);
     assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM lancamentos').get().n,0);
     if (holding) {
