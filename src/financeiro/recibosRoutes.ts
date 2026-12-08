@@ -451,6 +451,7 @@ recibosRoutes.post('/recibos/:id/programar-contas-apagar', async (c) => {
         // A programação pode ter sido interrompida depois de criar os rateios.
         // Não retorna sucesso enquanto a obrigação Share estiver ausente.
         if (existingRateioHold) return c.json({error:'programacao_holding_incompleta'},409)
+        if (await c.env.SHARE_DB.prepare("SELECT id FROM contas_apagar WHERE lancamentos_id=? AND status='CANCELADO' LIMIT 1").bind(lancamentoId).first()) return c.json({error:'conta_pagar_cancelada_exige_conciliacao'},409)
         const grupo = await c.env.SHARE_DB.prepare(`SELECT COUNT(*) AS n, COALESCE(SUM(valor_rateado_centavos),0) AS total
           FROM rateio_despesas WHERE lancamento_id=? AND status<>'CANCELADO'`).bind(lancamentoClienteRateioId).first<{n:number;total:number}>()
         if (!grupo?.n || Number(grupo.total)!==Number(lancamento.valor_centavos)) return c.json({error:'rateio_total_divergente'},409)
