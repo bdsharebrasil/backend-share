@@ -28,7 +28,9 @@ test('confirmação valida e grava os dados alterados do agendamento antes de ap
     assert.match(routeSource, new RegExp(field), `${field} deve fazer parte da confirmação`)
   }
   assert.match(routeSource, /calcularDiasPeriodoAgendamento\(dataAgendada, dataFim\)/)
-  assert.match(routeSource, /validarElegibilidadeTripulante\(c, assigned, aeronaveId\)/)
+  assert.match(routeSource, /validarElegibilidadeComandante\(c,piloto,aeronaveId,dataFim\)/)
+  assert.doesNotMatch(routeSource, /validarElegibilidadeComandante\(c,\s*copiloto/)
+  assert.match(routeSource, /alertas: avaliacao\.alertas/)
   assert.match(routeSource, /cedente_nao_vinculado_a_aeronave/)
   assert.match(routeSource, /SET status = 'aprovada'.*aeronave_id = \?, cliente_emprestimo_id = \?, socio_emprestimo_id = \?, voo_emprestado = \?, data_agendada = \?, horario_previsto_agendamento = \?, dias_duracao = \?, numero_passageiros = \?/)
 })
