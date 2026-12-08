@@ -159,7 +159,23 @@ enviosPagamentoRoutes.get('/envios-pagamento', async (c) => {
     filtros.push('e.tipo = ?')
     parametros.push(tipo)
   }
-  const query = `SELECT e.*, COALESCE(u.nome_exibicao, u.nome_completo, u.email, e.criado_por) AS solicitante_nome
+  const query = `SELECT e.*, COALESCE(u.nome_exibicao, u.nome_completo, u.email, e.criado_por) AS solicitante_nome,
+    CASE
+      WHEN UPPER(COALESCE(e.status, '')) IN ('CONCLUIDO', 'PAGO', 'PAGO_DIRETAMENTE', 'LIQUIDADO', 'QUITADO') THEN 'PAGO'
+      WHEN EXISTS (SELECT 1 FROM contas_apagar cp WHERE cp.lancamentos_id = COALESCE(e.movimentacao_id, e.lancamento_id, e.id) AND UPPER(COALESCE(cp.status, '')) = 'PAGO') THEN 'PAGO'
+      WHEN EXISTS (SELECT 1 FROM movimentos_holding mh WHERE mh.id = COALESCE(e.movimentos_holding_id, e.movimentacao_id) AND UPPER(COALESCE(mh.status, '')) = 'PAGO') THEN 'PAGO'
+      WHEN EXISTS (SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id = COALESCE(e.lancamento_id, e.id) AND UPPER(COALESCE(rd.status, '')) <> 'CANCELADO')
+        AND NOT EXISTS (SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id = COALESCE(e.lancamento_id, e.id) AND UPPER(COALESCE(rd.status, '')) NOT IN ('CANCELADO', 'PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'LIQUIDADO', 'QUITADO') AND COALESCE(rd.valor_pago_real_centavos, 0) < COALESCE(rd.valor_rateado_centavos, 0)) THEN 'PAGO'
+      WHEN e.lancamento_id IS NOT NULL OR e.movimentacao_id IS NOT NULL OR UPPER(COALESCE(e.status, '')) = 'CONVERTIDO' THEN 'PROGRAMACAO_FEITA'
+      ELSE 'PENDENTE'
+    END AS status_pagamento,
+    COALESCE(
+      (SELECT MAX(rd.data_pagamento) FROM rateio_despesas rd WHERE rd.lancamento_id = COALESCE(e.lancamento_id, e.id) AND UPPER(COALESCE(rd.status, '')) IN ('PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'LIQUIDADO', 'QUITADO')),
+      (SELECT MAX(cp.data_pagamento) FROM contas_apagar cp WHERE cp.lancamentos_id = COALESCE(e.movimentacao_id, e.lancamento_id, e.id) AND UPPER(COALESCE(cp.status, '')) = 'PAGO'),
+      (SELECT l.data_pagamento FROM lancamentos l WHERE l.id = COALESCE(e.movimentacao_id, e.lancamento_id, e.id)),
+      (SELECT mh.data_pagamento FROM movimentos_holding mh WHERE mh.id = COALESCE(e.movimentos_holding_id, e.movimentacao_id))
+    ) AS data_pagamento,
+    CASE WHEN e.email_enviado = 1 THEN 'ENVIADO' ELSE 'PENDENTE' END AS status_email
     FROM envio_despesas e LEFT JOIN user_profiles u ON u.id = e.criado_por
     ${filtros.length ? `WHERE ${filtros.join(' AND ')}` : ''} ORDER BY e.criado_em DESC, e.id DESC, e.rowid DESC`
   return c.json({ envios: await listarTodos(c.env.SHARE_DB, query, ...parametros) })
