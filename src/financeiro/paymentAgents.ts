@@ -40,6 +40,7 @@ export type PaymentRequest = {
   data_vencimento: string | null
   aeronave_id: string | null
   numero_voo: string | null
+  solicitacao_relatorio_id?: string | null
   rateio_linhas: Array<{ cotista_id: string; percentual: number; percentual_sociedade: number; percentual_uso?: number; valor_centavos: number }>
   anexos: Array<{ id: string; tipo: string; numero: string; url: string | null; cotista_id?: string }>
   periodicidade: string | null
@@ -65,7 +66,9 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   const valor = Number(body.valor_centavos)
   const linhas = Array.isArray(body.rateio_linhas) ? body.rateio_linhas : []
   const anexos = Array.isArray(body.anexos) ? body.anexos : []
-  const categoriaClienteId = tipo !== 'share' ? String(body.categoria_cliente_id || body.categoria_id || '').trim() || null : null
+  const solicitacaoRelatorioId = String(body.solicitacao_relatorio_id ?? '').trim() || null
+  if (solicitacaoRelatorioId && (tipo !== 'reembolso' || !body.numero_voo || !body.aeronave_id || body.colaborador_id)) throw new Error('adiantamento_share_voo_invalido')
+  const categoriaClienteId = tipo !== 'share' && !solicitacaoRelatorioId ? String(body.categoria_cliente_id || body.categoria_id || '').trim() || null : null
   const abastecimento = body.abastecimento && typeof body.abastecimento === 'object' ? body.abastecimento as Row : null
   const totalInformado = body.valor_total_despesa_centavos == null || body.valor_total_despesa_centavos === ''
     ? null
@@ -107,6 +110,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     }
   }
   return {
+    solicitacao_relatorio_id: solicitacaoRelatorioId,
     tipo: tipo as PaymentRequest['tipo'], descricao: String(body.descricao).trim(), valor_centavos: valor,
     valor_total_despesa_centavos: totalInformado,
     cotista_pagador_id: body.cotista_pagador_id ? String(body.cotista_pagador_id) : null,
@@ -165,6 +169,20 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
   if (ehHolding && (!titular?.holding_id || titulares.some((item) => item.holding_id !== titular.holding_id))) {
     throw new Error('socios_devem_pertencer_a_mesma_holding')
   }
+  if (input.solicitacao_relatorio_id) {
+    if (ehHolding || !titular || input.rateio_linhas.length !== 1 || Math.abs(input.rateio_linhas[0].percentual - 100) > 0.01 ||
+      (input.valor_total_despesa_centavos != null && input.valor_total_despesa_centavos !== input.valor_centavos)) {
+      throw new Error('adiantamento_share_voo_exige_cotista_do_voo_e_valor_integral')
+    }
+    const voo = await db.prepare(`SELECT s.id FROM solicitacoes_reserva_voo s
+      WHERE s.id = ? AND s.numero_voo = ? AND s.aeronave_id = ? AND s.cliente_id = ?
+      AND COALESCE(TRIM(s.socio_id), '') = '' AND s.solicitacao_origem_id IS NULL
+      AND NOT EXISTS (SELECT 1 FROM holdings h WHERE h.id = s.cliente_id)`)
+      .bind(input.solicitacao_relatorio_id, input.numero_voo, aeronaveId, titular.cliente_id).first<{ id: string }>()
+    if (!voo) throw new Error('adiantamento_share_voo_incompativel')
+    const categoria = await db.prepare("SELECT id FROM categoria_movimentacao_share WHERE id = ? AND UPPER(TRIM(tipo)) = 'SAIDA'").bind(input.categoria_id).first()
+    if (!categoria) throw new Error('categoria_share_obrigatoria')
+  }
   const id = crypto.randomUUID()
   const solicitacaoCompraId = input.tipo === 'share' && userId ? crypto.randomUUID() : null
   // O fluxo de cliente não define pagador antes da baixa; os demais preservam o responsável informado.
@@ -178,8 +196,13 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     statements.unshift(db.prepare(`INSERT INTO solicitacoes_compra (id, numero_solicitacao, tipo, descricao, observacoes, user_id, data_solicitacao, data_necessaria, status, solicitante_nome) VALUES (?, ?, 'DESPESA', ?, ?, ?, ?, ?, 'RASCUNHO', ?)`)
       .bind(solicitacaoCompraId, `ENV-${id.slice(0, 8).toUpperCase()}`, input.descricao, input.observacoes, userId, input.data_despesa, input.data_vencimento, userId))
   }
+  if (input.solicitacao_relatorio_id) {
+    statements.push(db.prepare('UPDATE envio_despesas SET numero_voo = ?, solicitacao_relatorio_id = ? WHERE id = ?')
+      .bind(input.numero_voo, input.solicitacao_relatorio_id, id))
+  } else if (input.numero_voo) {
+    statements.push(db.prepare('UPDATE envio_despesas SET numero_voo = ? WHERE id = ?').bind(input.numero_voo, id))
+  }
   await db.batch(statements)
-  if (input.numero_voo) await db.prepare('UPDATE envio_despesas SET numero_voo = ? WHERE id = ?').bind(input.numero_voo, id).run()
   const request = await db.prepare('SELECT * FROM envio_despesas WHERE id = ?').bind(id).first<Row>()
   if (!request) throw new Error('solicitacao_pagamento_nao_encontrada')
   return { ...request, idempotent: false }
@@ -239,13 +262,15 @@ export async function convertPaymentRequest(
   const totalDespesa = Number(request.valor_total_despesa || 0)
   const totalDespesaCentavos = totalDespesa > 0 ? Math.round(totalDespesa * 100) : null
   const pagador = request.tipo === 'cliente' ? null : String(request.pago_por || linhas[0]?.cotista_id || cotistaAeronaveId || '').trim() || null
+  const noRelatorio = request.tipo === 'reembolso' && Boolean(request.solicitacao_relatorio_id)
+  if (noRelatorio && ehHolding) throw new Error('adiantamento_share_voo_holding_nao_suportado')
   const semRateio = request.tipo === 'share' || (request.tipo === 'reembolso' && !ehHolding)
 
   const comando: Row = {
     idempotency_key: `envio:${request.id}`,
     lancamento_id: request.id,
     ...(ehHolding ? { id: request.id, origem_tipo: 'ENVIO_DESPESA', origem_id: request.id } : {}),
-    tipo: request.tipo,
+    tipo: noRelatorio ? 'share' : request.tipo,
     descricao: request.descricao,
     valor_centavos: valorCentavos,
     valor_total_despesa_centavos: totalDespesaCentavos,
@@ -258,7 +283,7 @@ export async function convertPaymentRequest(
     socio_id: titular?.socio_id || null,
     holding_id: titular?.holding_id || null,
     categoria_id: request.categoria_id,
-    categoria_cliente_id: request.categoria_cliente_id || (request.tipo !== 'share' ? request.categoria_id : null),
+    categoria_cliente_id: noRelatorio ? null : request.categoria_cliente_id || (request.tipo !== 'share' ? request.categoria_id : null),
     colaborador_id: request.colaborador_id,
     fornecedor_id: request.fornecedor_id,
     fornecedor_nome: request.fornecedor || request.fornecedor_nome,
@@ -274,7 +299,8 @@ export async function convertPaymentRequest(
     tipo_rateio: request.tipo_rateio,
     pago_diretamente: false,
     tipo_caixa: ehHolding ? 'HOLDING' : request.tipo === 'cliente' ? 'CLIENTE' : 'SHARE',
-    reembolsavel: request.tipo === 'reembolso',
+    // O relatório cria a cobrança única; não acionar o reembolso automático do kernel.
+    reembolsavel: request.tipo === 'reembolso' && !noRelatorio,
     // Marca a conta a pagar gerada: não aparece em "Contas a pagar" da empresa.
     origem_tipo_conta: request.tipo === 'share' ? 'SOLICITACAO_COMPRA' : 'SOLICITACAO_PAGAMENTO',
   }
@@ -299,7 +325,7 @@ export async function convertPaymentRequest(
     const lancamentoId = String(lancamento.lancamento_id ?? lancamento.id)
 
     let reimbursement: Row | null = null
-    if (request.tipo === 'reembolso' && handlers.createReimbursement && !ehHolding) {
+    if (request.tipo === 'reembolso' && handlers.createReimbursement && !ehHolding && !noRelatorio) {
       reimbursement = await handlers.createReimbursement(db, {
       idempotency_key: `reembolso:${request.id}`,
       lancamento_origem_id: lancamentoId,
