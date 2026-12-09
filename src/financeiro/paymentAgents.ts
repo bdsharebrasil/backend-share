@@ -1,3 +1,5 @@
+import { CATEGORIA_SHARE_DESPESA_RELATORIO } from '../relatorioFinanceiro'
+
 type Row = Record<string, unknown>
 
 export async function findMatchingClientRateios(db: D1Database, input: PaymentRequest): Promise<Row[]> {
@@ -77,7 +79,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   if (!['share', 'cliente', 'reembolso'].includes(tipo)) throw new Error('tipo de solicitação inválido')
   if (!String(body.descricao ?? '').trim() || !Number.isInteger(valor) || valor <= 0) throw new Error('descrição e valor_centavos são obrigatórios')
   if (!String(body.data_despesa ?? '').match(/^\d{4}-\d{2}-\d{2}/)) throw new Error('data_despesa inválida')
-  if (!String(body.categoria_id ?? '').trim()) throw new Error('categoria_id é obrigatório')
+  if (!solicitacaoRelatorioId && !String(body.categoria_id ?? '').trim()) throw new Error('categoria_id é obrigatório')
   if (totalInformado !== null && (!Number.isInteger(totalInformado) || totalInformado < valor)) {
     throw new Error('valor_total_despesa_centavos deve ser um inteiro maior ou igual ao valor')
   }
@@ -116,9 +118,9 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     cotista_pagador_id: body.cotista_pagador_id ? String(body.cotista_pagador_id) : null,
     data_despesa: String(body.data_despesa), data_vencimento: body.data_vencimento ? String(body.data_vencimento) : null,
     aeronave_id: body.aeronave_id ? String(body.aeronave_id) : null, numero_voo: body.numero_voo ? String(body.numero_voo) : null, rateio_linhas: rateioLinhas,
-    anexos: anexos.map((anexo) => ({ id: String(anexo.id ?? ''), tipo: String(anexo.tipo ?? 'outro'), numero: String(anexo.numero ?? ''), url: anexo.url ? String(anexo.url) : null, ...(anexo.cotista_id ? { cotista_id: String(anexo.cotista_id) } : {}) })),
+    anexos: anexos.map((anexo) => ({ id: String(anexo.id ?? ''), tipo: String(anexo.tipo ?? 'outro'), numero: String(anexo.numero ?? ''), url: anexo.url ? String(anexo.url) : null, ...(!solicitacaoRelatorioId && anexo.cotista_id ? { cotista_id: String(anexo.cotista_id) } : {}) })),
     periodicidade: body.periodicidade ? String(body.periodicidade) : null, tipo_rateio: body.tipo_rateio ? String(body.tipo_rateio) : null,
-    categoria_id: String(body.categoria_id), categoria_cliente_id: categoriaClienteId, colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null, fornecedor_id: body.fornecedor_id ? String(body.fornecedor_id) : null,
+    categoria_id: solicitacaoRelatorioId ? CATEGORIA_SHARE_DESPESA_RELATORIO.categoria_share_id : String(body.categoria_id), categoria_cliente_id: categoriaClienteId, colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null, fornecedor_id: body.fornecedor_id ? String(body.fornecedor_id) : null,
     fornecedor: (body.fornecedor ?? body.fornecedor_nome) ? String(body.fornecedor ?? body.fornecedor_nome) : null, categoria_nome: body.categoria_nome ? String(body.categoria_nome) : null, grupo_categoria: body.grupo_categoria ? String(body.grupo_categoria) : null,
     subcategoria_1: body.subcategoria_1 ? String(body.subcategoria_1) : null, subcategoria_2: body.subcategoria_2 ? String(body.subcategoria_2) : null, subcategoria_3: body.subcategoria_3 ? String(body.subcategoria_3) : null, subcategoria_4: body.subcategoria_4 ? String(body.subcategoria_4) : null,
     observacoes: body.observacoes ? String(body.observacoes) : null,
@@ -181,8 +183,19 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
       AND NOT EXISTS (SELECT 1 FROM holdings h WHERE h.id = s.cliente_id)`)
       .bind(input.solicitacao_relatorio_id, input.numero_voo, aeronaveId, titular.cliente_id).first<{ id: string }>()
     if (!voo) throw new Error('adiantamento_share_voo_incompativel')
-    const categoria = await db.prepare("SELECT id FROM categoria_movimentacao_share WHERE id = ? AND UPPER(TRIM(tipo)) = 'SAIDA'").bind(input.categoria_id).first()
+    const fechado = await db.prepare(`SELECT 1 FROM relatorio_despesa_viagem r JOIN solicitacoes_reserva_voo s
+      ON r.numero_voo = s.numero_voo AND r.aeronave_id = s.aeronave_id AND r.cliente_id = s.cliente_id
+      AND COALESCE(NULLIF(TRIM(r.socio_id), ''), '') = COALESCE(NULLIF(TRIM(s.socio_id), ''), '')
+      WHERE s.id = ? AND LOWER(COALESCE(r.status, 'rascunho')) NOT IN ('rascunho', 'ajuste_necessario') LIMIT 1`).bind(input.solicitacao_relatorio_id).first()
+    if (fechado) throw new Error('relatorio_voo_ja_finalizado')
+    const categoria = await db.prepare("SELECT id, nome, grupo_categoria FROM categoria_movimentacao_share WHERE id = ? AND UPPER(TRIM(tipo)) = 'SAIDA'").bind(CATEGORIA_SHARE_DESPESA_RELATORIO.categoria_share_id).first<{id: string; nome: string; grupo_categoria: string}>()
     if (!categoria) throw new Error('categoria_share_obrigatoria')
+    input.categoria_id = categoria.id
+    input.categoria_nome = categoria.nome
+    input.grupo_categoria = categoria.grupo_categoria
+    input.categoria_cliente_id = null
+    input.anexos = input.anexos.map(({cotista_id: _cotista, ...anexo}) => anexo)
+    input.subcategoria_1 = input.subcategoria_2 = input.subcategoria_3 = input.subcategoria_4 = null
   }
   const id = crypto.randomUUID()
   const solicitacaoCompraId = input.tipo === 'share' && userId ? crypto.randomUUID() : null
@@ -203,7 +216,10 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
   } else if (input.numero_voo) {
     statements.push(db.prepare('UPDATE envio_despesas SET numero_voo = ? WHERE id = ?').bind(input.numero_voo, id))
   }
-  await db.batch(statements)
+  try { await db.batch(statements) } catch (error) {
+    if (input.solicitacao_relatorio_id && error instanceof Error && error.message.includes('relatorio_voo_ja_finalizado')) throw new Error('relatorio_voo_ja_finalizado')
+    throw error
+  }
   const request = await db.prepare('SELECT * FROM envio_despesas WHERE id = ?').bind(id).first<Row>()
   if (!request) throw new Error('solicitacao_pagamento_nao_encontrada')
   return { ...request, idempotent: false }
