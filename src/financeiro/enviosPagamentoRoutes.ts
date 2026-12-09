@@ -149,17 +149,9 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
 })
 
 enviosPagamentoRoutes.get('/envios-pagamento', async (c) => {
-  const userId = c.get('userId')
   const tipo = c.req.query('tipo')
-  const podeConsultarTodos = userId
-    ? await usuarioPodeGerenciarFinanceiro(c.env.SHARE_DB, userId)
-    : false
   const filtros: string[] = []
   const parametros: string[] = []
-  if (!podeConsultarTodos) {
-    filtros.push('e.criado_por = ?')
-    parametros.push(userId ?? '')
-  }
   if (tipo) {
     filtros.push('e.tipo = ?')
     parametros.push(tipo)

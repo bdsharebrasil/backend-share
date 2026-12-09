@@ -7,9 +7,10 @@ const inicio = source.indexOf("enviosPagamentoRoutes.get('/envios-pagamento',");
 const fim = source.indexOf("enviosPagamentoRoutes.get('/envios-pagamento/opcoes',", inicio);
 const rota = source.slice(inicio, fim);
 
-test("histórico pessoal é filtrado pelo usuário e papel financeiro mantém a visão global", () => {
-  assert.match(rota, /await usuarioPodeGerenciarFinanceiro\(c\.env\.SHARE_DB, userId\)/);
-  assert.match(rota, /if \(!podeConsultarTodos\)\s*\{\s*filtros\.push\('e\.criado_por = \?'\)/);
+test("histórico lista envios de todas as aeronaves para usuários autenticados", () => {
+  assert.doesNotMatch(rota, /e\.criado_por\s*=\s*\?/);
+  assert.doesNotMatch(rota, /usuarioPodeGerenciarFinanceiro/);
   assert.match(rota, /if \(tipo\)\s*\{\s*filtros\.push\('e\.tipo = \?'\)/);
   assert.match(rota, /WHERE \$\{filtros\.join\(' AND '\)\}/);
+  assert.match(rota, /listarTodos\(c\.env\.SHARE_DB, query, \.\.\.parametros\)/);
 });
