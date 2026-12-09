@@ -47,6 +47,9 @@ jobs:
       - name: Type-check
         run: pnpm type-check
 
+      - name: Testes da API única de operações financeiras
+        run: node --import tsx --test tests/financeiro-operacoes.test.mjs tests/financeiro-holding-cash.test.mjs tests/baixa-movimento-holding-origem.test.mjs
+
       - name: Testes de calendário e filtro de período
         run: node --import tsx --test tests/agendamentoPeriodoListagem.test.mjs tests/agendamentoDelete.test.mjs
 
@@ -247,6 +250,12 @@ jobs:
             pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261208_balanco_origem_envio_direto.sql
             pnpm exec wrangler d1 execute bd_sharebrasil --remote --command="INSERT INTO d1_migrations(name) VALUES ('20261208_balanco_origem_envio_direto.sql')"
           fi
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+
+      - name: Preparar fechamento imutável do balanço financeiro
+        run: pnpm exec wrangler d1 execute bd_sharebrasil --remote --file=migrations/20261209_financeiro_operacoes.sql
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}

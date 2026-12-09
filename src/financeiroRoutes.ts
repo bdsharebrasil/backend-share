@@ -49,6 +49,7 @@ import { requireCaixaShareAccess } from './financeiro/access'
 import { portalClienteRoutes } from './financeiro/portalClienteRoutes'
 import { portalBaixasRoutes } from './financeiro/portalBaixasRoutes'
 import { usuarioPodeDarBaixaDireta, usuarioPodeEditarLancamentoPago } from './financeiro/financeiroAuth'
+import { financeiroOperationsRoutes } from './financeiro/FinanceiroOperationsRoutes'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -74,6 +75,7 @@ export const financeiroRoutes = new Hono<{
 financeiroRoutes.route('/', pagamentosFolhaRoutes)
 financeiroRoutes.route('/', configuracoesRoutes)
 financeiroRoutes.route('/', contasRoutes)
+financeiroRoutes.route('/', financeiroOperationsRoutes)
 financeiroRoutes.route('/', dashboardCotistaRoutes)
 financeiroRoutes.route('/', balancoMensalRoutes)
 financeiroRoutes.route('/', dashboardShareRoutes)

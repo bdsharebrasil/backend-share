@@ -6,41 +6,45 @@ const routes = await readFile(new URL('../src/financeiro/movimentosHoldingRoutes
 const financeiro = await readFile(new URL('../src/financeiroRoutes.ts', import.meta.url), 'utf8');
 const kernel = await readFile(new URL('../src/financeiro/FinanceiroKernel.ts', import.meta.url), 'utf8');
 const dashboard = await readFile(new URL('../src/financeiro/dashboardCotistaRoutes.ts', import.meta.url), 'utf8');
+const operations = await readFile(new URL('../src/financeiro/FinanceiroOperations.ts', import.meta.url), 'utf8');
+const settlement = await readFile(new URL('../src/financeiro/baixarMovimentoHolding.ts', import.meta.url), 'utf8');
 
 test('criação de movimento Holding grava no caixa HOLD e aceita os fluxos financeiros próprios', () => {
   assert.match(routes, /post\('\/movimentos-holding'/);
-  assert.match(routes, /\['ENTRADA', 'SAIDA', 'APORTE', 'ESTORNO', 'REEMBOLSO'\]\.includes\(fluxo\)/);
-  assert.match(routes, /INSERT INTO movimentos_holding[\s\S]*VALUES \(\?, \?, \?, \?, 'HOLD'/);
-  assert.match(routes, /data_emissao, data_vencimento, periodicidade, descricao, numero_doc/);
-  assert.match(routes, /nullable\(body\.numero_doc\)/);
-  assert.match(routes, /const periodicidade = text\(body\.periodicidade \?\? 'ÚNICO'\)/);
-  assert.match(routes, /periodicidadesValidas\.includes\(periodicidade\)/);
-  assert.match(routes, /fornecedor_id, fornecedor_nome, categoria_id, categoria_nome/);
-  assert.match(routes, /INSERT INTO rateio_hold[\s\S]*\(id, movimento_id,/);
-  assert.match(routes, /rateio_nao_confere_com_movimento/);
+  assert.match(routes, /registrarMovimentacaoHolding\(c\.env\.SHARE_DB, body, c\.get\('userId'\) \|\| null\)/);
+  assert.match(operations, /\['ENTRADA', 'SAIDA', 'APORTE', 'ESTORNO', 'REEMBOLSO'\]\.includes\(fluxo\)/);
+  assert.match(operations, /INSERT INTO movimentos_holding[\s\S]*VALUES \(\?, \?, \?, \?, 'HOLD'/);
+  assert.match(operations, /data_emissao, data_vencimento, periodicidade, descricao, numero_doc/);
+  assert.match(operations, /nullable\(data\.numero_doc\)/);
+  assert.match(operations, /const periodicidade = text\(data\.periodicidade \|\| 'ÚNICO'\)/);
+  assert.match(operations, /PERIODICIDADES_RATEIO[\s\S]*periodicidade_holding_invalida/);
+  assert.match(operations, /fornecedor_id, fornecedor_nome, categoria_id, categoria_nome/);
+  assert.match(operations, /INSERT INTO rateio_hold[\s\S]*\(id, movimento_id,/);
+  assert.match(operations, /rateio_nao_confere_com_movimento/);
   assert.match(kernel, /'movimentos_holding',[\s\S]{0,500}\.\.\.buildDocumentFields\(command\.anexos_json\)/);
   assert.match(kernel, /holdingAllocationStatements\([\s\S]*buildDocumentFields\(command\.anexos_json, line\.cotistaId\)/);
   assert.match(kernel, /status: direct \? 'PAGO' : 'EM_ABERTO'/);
 });
 
 test('fornecedor é validado contra fornecedores_favoritos e nome é resolvido pelo cadastro', () => {
-  assert.match(routes, /FROM fornecedores_favoritos WHERE id = \? LIMIT 1/);
+  assert.match(operations, /FROM fornecedores_favoritos WHERE id = \? LIMIT 1/);
   assert.match(routes, /COALESCE\(NULLIF\(TRIM\(mh\.fornecedor_nome\), ''\), NULLIF\(TRIM\(ff\.apelido\), ''\), ff\.nome_completo\) AS fornecedor_nome/);
-  assert.match(routes, /fornecedor_holding_invalido/);
+  assert.match(operations, /fornecedor_holding_invalido/);
 });
 
 test('baixa converte entradas em RECEBIDO e saídas em PAGO e aceita somente conta da mesma Holding', () => {
-  assert.match(routes, /const statusFinal = entrada \? 'RECEBIDO' : 'PAGO'/);
-  assert.match(routes, /SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = \? AND ativo = 1/);
-  assert.match(routes, /\['HOLDING', 'HOLD'\]\.includes\(String\(conta\?\.tipo_caixa\)\.toUpperCase\(\)\)/);
-  assert.match(routes, /conta\?\.holding_id === movimento\.holding_id/);
-  assert.match(routes, /SET status = \?, data_pagamento = \?, conta_bancaria_id = \?/);
-  assert.ok(routes.includes('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?'));
+  assert.match(routes, /baixarMovimentoHolding\(c\.env\.SHARE_DB, movimentoId, body, userId\)/);
+  assert.match(settlement, /const statusFinal = entrada \? 'RECEBIDO' : 'PAGO'/);
+  assert.match(settlement, /SELECT id, tipo_caixa, holding_id FROM contas_bancarias WHERE id = \? AND ativo = 1 LIMIT 1/);
+  assert.match(settlement, /\['HOLDING', 'HOLD'\]\.includes\(String\(conta\?\.tipo_caixa \?\? ''\)\.toUpperCase\(\)\)/);
+  assert.match(settlement, /conta\?\.holding_id === movimento\.holding_id/);
+  assert.match(settlement, /SET status = \?, data_pagamento = \?, conta_bancaria_id = \?/);
+  assert.ok(settlement.includes('UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?'));
 });
 
 test('documento e comprovante Holding são atualizáveis separadamente e o comprovante anterior não é apagado na baixa', () => {
   assert.match(financeiro, /if \(origem === 'movimentos_holding'\)[\s\S]*\['numero_doc', 'url_doc', 'numero_nf', 'url_nf', 'numero_recibo', 'url_recibo', 'numero_boleto', 'url_boleto', 'numero_demonstrativo', 'url_demonstrativo', 'comprovante_url'\]/);
-  assert.match(routes, /comprovante_url = COALESCE\(\?, comprovante_url\)/);
+  assert.match(settlement, /comprovante_url = COALESCE\(\?, comprovante_url\)/);
   assert.match(routes, /mh\.numero_doc, mh\.url_doc, mh\.numero_nf, mh\.url_nf, mh\.numero_recibo, mh\.url_recibo, mh\.numero_boleto, mh\.url_boleto, mh\.numero_demonstrativo, mh\.url_demonstrativo, mh\.comprovante_url/);
   assert.match(kernel, /export async function settlePayable[\s\S]*?nullableText\(row\.comprovante_pagamento_url\)[\s\S]*?nullableText\(movimentoHolding\?\.comprovante_url\)[\s\S]*?nullableText\(lancamento\?\.comprovante_url\)/);
 });
