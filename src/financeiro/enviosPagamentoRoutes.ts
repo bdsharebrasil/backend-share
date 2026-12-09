@@ -188,8 +188,8 @@ enviosPagamentoRoutes.get('/envios-pagamento/opcoes', async (c) => {
     read('SELECT id, COALESCE(apelido, nome_completo) AS label FROM fornecedores_favoritos ORDER BY label'),
     read('SELECT * FROM fornecedores_combustivel ORDER BY nome_cidade, nome_fornecedor'),
     read('SELECT id, matricula_registro, fabricante, modelo FROM aeronave ORDER BY matricula_registro'),
-    read("SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino FROM solicitacoes_reserva_voo s WHERE NULLIF(TRIM(s.numero_voo), '') IS NOT NULL AND s.id = (SELECT s2.id FROM solicitacoes_reserva_voo s2 WHERE s2.numero_voo = s.numero_voo AND s2.aeronave_id = s.aeronave_id ORDER BY date(s2.data_agendada) DESC, s2.id DESC LIMIT 1) ORDER BY date(s.data_agendada) DESC, s.numero_voo"),
-    read('SELECT id, nome, grupo_categoria FROM categoria_movimentacao_share ORDER BY nome'),
+    read("SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino, (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(s3.id) END FROM solicitacoes_reserva_voo s3 WHERE s3.numero_voo = s.numero_voo AND s3.aeronave_id = s.aeronave_id AND s3.solicitacao_origem_id IS NULL) AS solicitacao_relatorio_id, s.cliente_id, s.socio_id FROM solicitacoes_reserva_voo s WHERE NULLIF(TRIM(s.numero_voo), '') IS NOT NULL AND s.id = (SELECT s2.id FROM solicitacoes_reserva_voo s2 WHERE s2.numero_voo = s.numero_voo AND s2.aeronave_id = s.aeronave_id ORDER BY date(s2.data_agendada) DESC, s2.id DESC LIMIT 1) ORDER BY date(s.data_agendada) DESC, s.numero_voo"),
+    read('SELECT id, nome, grupo_categoria, tipo FROM categoria_movimentacao_share ORDER BY nome'),
     read('SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM categoria_movimentacao_cliente ORDER BY nome'),
   ])
   return c.json({ fornecedores, fornecedores_combustivel: fornecedoresCombustivel, aeronaves, voos, categorias, categorias_cliente: categoriasCliente })
@@ -327,7 +327,7 @@ enviosPagamentoRoutes.delete('/envios-pagamento/cotistas/:id', async (c) => {
 
 async function atualizarStatusEnvioPagamento(c: any, id: string, requested: string, somenteProprietario = false) {
   const db = c.env.SHARE_DB
-  const current = await db.prepare('SELECT id, tipo, status, criado_por FROM envio_despesas WHERE id = ?').bind(id).first() as { id: string; tipo: string; status: string; criado_por: string | null } | null
+  const current = await db.prepare('SELECT id, tipo, status, criado_por, solicitacao_relatorio_id FROM envio_despesas WHERE id = ?').bind(id).first() as { id: string; tipo: string; status: string; criado_por: string | null; solicitacao_relatorio_id?: string | null } | null
   if (!current) return c.json({ error: 'solicitacao_nao_encontrada' }, 404)
   if (somenteProprietario) {
     const userId = c.get('userId') as string | null
@@ -335,6 +335,7 @@ async function atualizarStatusEnvioPagamento(c: any, id: string, requested: stri
     if (!podeGerenciar && current.criado_por !== userId) return c.notFound()
     if (requested !== 'EMAIL_ENVIADO') return c.json({ error: 'transicao_status_solicitacao_invalida' }, 400)
   }
+  if (current.solicitacao_relatorio_id && requested === 'EMAIL_ENVIADO') return c.json({ error: 'reembolso_será_enviado_no_relatorio' }, 409)
   const currentStatus = String(current.status ?? '').toUpperCase()
   if (['EMAIL_ENVIADO', 'CONVERTIDO', 'CONCLUIDO'].includes(currentStatus) && requested === 'EMAIL_ENVIADO') {
     await db.prepare(`UPDATE envio_despesas
@@ -402,7 +403,7 @@ enviosPagamentoRoutes.post('/envios-pagamento/:id/converter', async (c) => {
     if (!podeGerenciar && (request.criado_por !== userId || !['cliente', 'reembolso'].includes(String(request.tipo)))) return c.notFound()
     const envioHolding = String(request.tipo_caixa ?? '').toUpperCase() === 'HOLDING'
       || Boolean(request.movimentos_holding_id)
-    if (!podeGerenciar && request.tipo === 'reembolso' && !envioHolding && !['EMAIL_ENVIADO', 'CONVERTIDO'].includes(String(request.status).toUpperCase())) {
+    if (!podeGerenciar && request.tipo === 'reembolso' && !envioHolding && !request.solicitacao_relatorio_id && !['EMAIL_ENVIADO', 'CONVERTIDO'].includes(String(request.status).toUpperCase())) {
       return c.json({ error: 'envie_o_email_antes_de_converter' }, 409)
     }
     if (request.tipo === 'share' && !['APROVADO', 'CONVERTIDO'].includes(String(request.status))) return c.json({ error: 'solicitacao_nao_aprovada' }, 409)
