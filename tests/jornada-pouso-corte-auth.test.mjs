@@ -146,20 +146,62 @@ test('preserva POU e COR das jornadas PIC/SIC e rejeita saltar de AC para pouso'
   }
 })
 
-test('a operação só encerra quando o próximo agendamento é concluído ou cancelado', async t => {
+test('finalizar a solicitação raiz encerra todas as jornadas e pernas agendadas vinculadas', async t => {
   const originalFetch = globalThis.fetch
   t.after(() => { globalThis.fetch = originalFetch })
   globalThis.fetch = async () => Response.json({ id: 'gestor-teste' })
   const { sqlite, env, token } = fixture()
   t.after(() => sqlite.close())
-  sqlite.exec(`INSERT INTO solicitacoes_reserva_voo(id,status,solicitacao_origem_id)
-    VALUES ('trecho-futuro','aprovada','solicitacao-teste'); UPDATE jornadas_voo SET status = 'encerrada'`)
+  sqlite.exec(`
+    INSERT INTO jornadas_voo (id, solicitacao_id, jornada_principal_id, status)
+      VALUES ('jornada-2', 'solicitacao-teste', NULL, 'em_rota');
+    INSERT INTO jornadas_voo (id, solicitacao_id, jornada_principal_id, status)
+      VALUES ('jornada-2-sic', 'solicitacao-teste', 'jornada-2', 'em_solo');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id)
+      VALUES ('trecho-futuro', 'aprovada', 'solicitacao-teste');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id)
+      VALUES ('trecho-em-rota', 'em_rota', 'solicitacao-teste');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id)
+      VALUES ('trecho-em-voo-legado', 'em voo', 'solicitacao-teste');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id)
+      VALUES ('trecho-cancelado', 'cancelada', 'solicitacao-teste');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id, excluida_em)
+      VALUES ('trecho-excluido', 'aprovada', 'solicitacao-teste', '2026-12-01');
+    INSERT INTO solicitacoes_reserva_voo (id, status, solicitacao_origem_id)
+      VALUES ('trecho-outra-raiz', 'aprovada', 'outra-solicitacao');
+  `)
   const finalizar = () => jornadasRoutes.request('/api/interno/agendamento/solicitacao-teste/finalizar', {
     method: 'POST', headers: { Authorization: `Bearer ${token}` },
   }, env)
-  const bloqueada = await finalizar()
-  assert.equal(bloqueada.status, 409)
-  assert.equal((await bloqueada.json()).error, 'agendamentos_pendentes')
-  sqlite.exec("UPDATE solicitacoes_reserva_voo SET status = 'cancelada' WHERE id = 'trecho-futuro'")
-  assert.equal((await finalizar()).status, 200)
+  const response = await finalizar()
+  assert.equal(response.status, 200)
+  assert.equal((await response.json()).status, 'encerrada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'solicitacao-teste'").get().status, 'encerrada')
+  assert.deepEqual(sqlite.prepare("SELECT status FROM jornadas_voo WHERE solicitacao_id = 'solicitacao-teste' ORDER BY id").all().map(row => row.status), [
+    'encerrada', 'encerrada', 'encerrada',
+  ])
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-futuro'").get().status, 'encerrada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-em-rota'").get().status, 'encerrada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-em-voo-legado'").get().status, 'encerrada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-cancelado'").get().status, 'cancelada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-excluido'").get().status, 'aprovada')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'trecho-outra-raiz'").get().status, 'aprovada')
+  const pernaReal = sqlite.prepare('SELECT status, horario_dep FROM pernas_jornada_voo WHERE id = ?').get(pernaId)
+  assert.equal(pernaReal.status, 'em_voo')
+  assert.equal(pernaReal.horario_dep, '2026-11-19T17:15:00.000Z')
+})
+
+test('finalizar continua exigindo pelo menos uma jornada da solicitação raiz', async t => {
+  const originalFetch = globalThis.fetch
+  t.after(() => { globalThis.fetch = originalFetch })
+  globalThis.fetch = async () => Response.json({ id: 'gestor-teste' })
+  const { sqlite, env, token } = fixture()
+  t.after(() => sqlite.close())
+  sqlite.exec('DELETE FROM jornadas_voo')
+  const response = await jornadasRoutes.request('/api/interno/agendamento/solicitacao-teste/finalizar', {
+    method: 'POST', headers: { Authorization: `Bearer ${token}` },
+  }, env)
+  assert.equal(response.status, 409)
+  assert.equal((await response.json()).error, 'jornada_obrigatoria')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = 'solicitacao-teste'").get().status, 'decolado')
 })

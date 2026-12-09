@@ -610,22 +610,34 @@ jornadasRoutes.post('/api/interno/agendamento/:id/finalizar', async c => {
   if (!agendamento) return c.notFound()
   if (!agendamentoPermiteIniciarJornada(agendamento.status)) return c.json({ error: 'agendamento_fora_da_operacao' }, 409)
   const db = c.env.SHARE_DB
-  const resultado = await db.prepare(`UPDATE solicitacoes_reserva_voo
-    SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP
-    WHERE id = ?1 AND excluida_em IS NULL
-      AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_voo', 'em_rota', 'em_solo')
-      AND EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ?1)
-      AND NOT EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ?1 AND status <> 'encerrada')
-      AND NOT EXISTS (SELECT 1 FROM solicitacoes_reserva_voo
-        WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'aprovada')`).bind(id).run()
-  if (!resultado.meta.changes) {
-    const planejada = await db.prepare(`SELECT 1 FROM solicitacoes_reserva_voo
-      WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'aprovada' LIMIT 1`).bind(id).first()
-    if (planejada) return c.json({ error: 'agendamentos_pendentes', detail: 'Conclua ou cancele os próximos agendamentos antes de encerrar a operação.' }, 409)
-    const jornadas = await db.prepare('SELECT status FROM jornadas_voo WHERE solicitacao_id = ?1').bind(id).all<any>()
-    if (!jornadas.results?.length) return c.json({ error: 'jornada_obrigatoria', detail: 'Registre e encerre pelo menos uma jornada antes de finalizar a operação.' }, 409)
-    if (jornadas.results.some(j => j.status !== 'encerrada')) return c.json({ error: 'jornadas_pendentes', detail: 'Encerre todas as jornadas antes de finalizar a operação.' }, 409)
-    return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a operação e tente novamente.' }, 409)
+  const jornadas = await db.prepare('SELECT id FROM jornadas_voo WHERE solicitacao_id = ?1').bind(id).all<any>()
+  if (!jornadas.results?.length) return c.json({ error: 'jornada_obrigatoria', detail: 'Registre pelo menos uma jornada antes de finalizar a operação.' }, 409)
+
+  // A solicitação raiz define o escopo: finalizar uma vez encerra a operação e
+  // todos os registros ativos de jornada/agendamento de perna associados.
+  const resultados = await db.batch([
+    db.prepare(`UPDATE solicitacoes_reserva_voo
+      SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP
+      WHERE id = ?1 AND excluida_em IS NULL AND solicitacao_origem_id IS NULL
+        AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_voo', 'em_rota', 'em_solo')
+        AND EXISTS (SELECT 1 FROM jornadas_voo WHERE solicitacao_id = ?1)`).bind(id),
+    db.prepare(`UPDATE jornadas_voo
+      SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP
+      WHERE solicitacao_id = ?1
+        AND EXISTS (SELECT 1 FROM solicitacoes_reserva_voo
+          WHERE id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'encerrada')`).bind(id),
+    db.prepare(`UPDATE solicitacoes_reserva_voo
+      SET status = 'encerrada', atualizado_em = CURRENT_TIMESTAMP
+      WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
+        AND lower(trim(status)) IN ('aprovada', 'acionado', 'decolado', 'em_voo', 'em voo', 'em_rota', 'em_solo', 'pousado')
+        AND EXISTS (SELECT 1 FROM solicitacoes_reserva_voo
+          WHERE id = ?1 AND excluida_em IS NULL AND lower(trim(status)) = 'encerrada')`).bind(id),
+  ])
+  if (!resultados[0]?.meta.changes) {
+    const raizAtual = await db.prepare('SELECT status FROM solicitacoes_reserva_voo WHERE id = ?1 AND excluida_em IS NULL').bind(id).first<any>()
+    if (String(raizAtual?.status || '').trim().toLowerCase() !== 'encerrada') {
+      return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a operação e tente novamente.' }, 409)
+    }
   }
   return c.json({ success: true, status: 'encerrada', id, numero_voo: agendamento.numero_voo })
 })
