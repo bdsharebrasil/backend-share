@@ -47,8 +47,9 @@ import { FinanceError, processFinanceQueue } from './financeiro/FinanceiroKernel
 import { CATEGORIA_CLIENTE_RELATORIO_ID, CATEGORIA_SHARE_DESPESA_RELATORIO, CATEGORIA_SHARE_ENTRADA_RELATORIO_ID, calcularVencimentoReembolsoTripulante, cotistasElegiveisRelatorio, reservarProgramacaoEmailRelatorio, resumoFinanceiroRelatorio, findLancamentoClientId, registrarDespesaDiretaRelatorioViagem, selectCotistas, sincronizarRelatorioViagemFinanceiro } from './relatorioFinanceiro'
 import { ensureRelatorioContaAReceber, repairRelatorioContaReceberLinkStatements } from './financeiro/relatorioContaReceber'
 import { lotesIcaoRelatorio, nomearRotaRelatorio, sequenciaRotaRelatorio, type PernaRotaRelatorio } from './relatorioViagemRota'
-import { calcularTotaisDespesasTripulante, dataFimProvisoriaVoo, normalizarDespesasTripulante, type PosicaoTripulante } from './relatorioDespesaViagemTripulante'
+import { dataFimProvisoriaVoo, normalizarDespesasTripulante, type PosicaoTripulante } from './relatorioDespesaViagemTripulante'
 import { semSegredos } from './relatorioDespesaViagemResposta'
+import { consultarDespesasShareVoo, despesaImportadaShare, mesclarDespesasShareVoo, totaisDespesasShareVoo, validarDespesasShareVooProntas } from './despesasShareVoo'
 import { validateWorkerSchema } from './lib/schema'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from './lib/flightStatus'
 import { escapeHtml } from './lib/format'
@@ -4228,6 +4229,7 @@ async function sincronizarReembolsoAprovado(
 ) {
   const db = c.env.SHARE_DB
   await executarSincronizacaoReembolso(db, relatorio.id, usuarioId, origem, async () => {
+    await validarDespesasShareVooProntas(db, { numero_voo: relatorio.numero_voo, aeronave_id: relatorio.aeronave_id, cliente_id: relatorio.cliente_id, socio_id: relatorio.socio_id }, relatorio.despesas)
     const dataVencimentoReembolso = calcularVencimentoReembolsoTripulante(relatorio)
     await persistirMetadadosFinanceirosRelatorio(db, relatorio.id, usuarioId, null, false, dataVencimentoReembolso)
     await sincronizarRelatorioViagemFinanceiro(db, { ...relatorio, data_vencimento_reembolso: dataVencimentoReembolso }, usuarioId)
@@ -4652,6 +4654,8 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
     const rota = await montarRotaRelatorioViagem(db, voo.id, voo.origem, voo.destino)
     const numeroRelatorio = await gerarNumeroRelatorioViagem(db, voo.cliente_id, voo.socio_id || null, voo.aeronave_id, dataInicio)
     const id = uuid()
+    const origemShare = await consultarDespesasShareVoo(db, { numero_voo: voo.numero_voo, aeronave_id: voo.aeronave_id, cliente_id: voo.cliente_id, socio_id: voo.socio_id })
+    const totaisShare = totaisDespesasShareVoo(origemShare.despesas)
     await db.prepare(`INSERT INTO relatorio_despesa_viagem (
         id, numero_relatorio, numero_voo, cliente_id, socio_id, aeronave_id, matricula_aeronave,
         rota, data_inicio, data_fim, quantidade_dias, tripulacao_id, nome_tripulante,
@@ -4663,7 +4667,10 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
       id, numeroRelatorio, voo.numero_voo, voo.cliente_id, voo.socio_id || null, voo.aeronave_id,
       voo.matricula_aeronave, rota.rota_nome, dataInicio, dataFim, quantidadeDias,
       voo.piloto_id, voo.tripulante_nome || null, voo.copiloto_id || null, voo.tripulante_nome_2 || null,
-      '[]', 'rascunho', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, user.id, user.id, 'tripulante',
+      JSON.stringify(origemShare.despesas), 'rascunho', totaisShare.total_valor, totaisShare.total_combustivel,
+      totaisShare.total_hospedagem, totaisShare.total_alimentacao, totaisShare.total_transporte, totaisShare.total_outros,
+      totaisShare.total_tripulacao, totaisShare.total_tripulante_1, totaisShare.total_tripulante_2, totaisShare.total_cliente,
+      totaisShare.total_sharebrasil, user.id, user.id, 'tripulante',
     ).run()
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.json({ error: 'falha_ao_carregar_relatorio_criado' }, 500)
@@ -4690,6 +4697,22 @@ app.post('/api/financeiro/relatorios-despesa-viagem/iniciar-do-voo', async c => 
     log.error('[relatorio-despesa-viagem:iniciar-do-voo]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_iniciar_relatorio_do_voo' }, 400)
   }
+})
+
+app.get('/api/financeiro/relatorios-despesa-viagem/despesas-share', async c => {
+  const user = await authenticatedColaborador(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const db = c.env.SHARE_DB
+  const voo = { numero_voo: c.req.query('numero_voo'), aeronave_id: c.req.query('aeronave_id'), cliente_id: c.req.query('cliente_id'), socio_id: c.req.query('socio_id') }
+  if (!voo.numero_voo || !voo.aeronave_id || !voo.cliente_id) return c.json({ error: 'dados_do_voo_incompletos' }, 400)
+  const acesso = await usuarioPodeGerenciarFinanceiro(db, user.id) || Boolean(await db.prepare(`SELECT s.id FROM solicitacoes_reserva_voo s
+    LEFT JOIN tripulacao t1 ON t1.id = s.piloto_id LEFT JOIN tripulacao t2 ON t2.id = s.copiloto_id
+    WHERE s.numero_voo = ? AND s.aeronave_id = ? AND s.cliente_id = ? AND COALESCE(NULLIF(TRIM(s.socio_id), ''), '') = ?
+      AND (t1.user_id = ? OR t2.user_id = ?) AND s.solicitacao_origem_id IS NULL LIMIT 1`)
+    .bind(voo.numero_voo, voo.aeronave_id, voo.cliente_id, voo.socio_id || '', user.id, user.id).first())
+  if (!acesso) return c.json({ error: 'voo_nao_autorizado' }, 403)
+  const resultado = await consultarDespesasShareVoo(db, voo)
+  return c.json({ despesas: resultado.despesas, pendentes: resultado.pendentes.length })
 })
 
 app.get('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
@@ -4741,6 +4764,11 @@ app.post('/api/financeiro/relatorios-despesa-viagem', async c => {
     if (!rota) return c.json({ error: 'trecho_obrigatorio' }, 400)
     const status = statusRelatorioViagem(body.status || 'rascunho')
     if (!['rascunho', 'finalizado'].includes(status)) return c.json({ error: 'estado_inicial_relatorio_invalido' }, 400)
+    const origemShare = await consultarDespesasShareVoo(db, { numero_voo: numeroVoo, cliente_id: clienteId, socio_id: socioId, aeronave_id: aeronaveId })
+    const entradaDespesas = despesasRelatorioViagem(body.despesas)
+    const despesasComShare = mesclarDespesasShareVoo(entradaDespesas, origemShare.despesas)
+    if (origemShare.despesas.length || entradaDespesas.some(despesaImportadaShare)) Object.assign(body, totaisDespesasShareVoo(despesasComShare))
+    if (status === 'finalizado' && origemShare.pendentes.length) return c.json({ error: 'despesas_share_voo_pendentes_de_pagamento' }, 409)
     const numero = await gerarNumeroRelatorioViagem(db, clienteId, socioId, aeronaveId, dataInicio)
     await db.prepare(`
       INSERT INTO relatorio_despesa_viagem (
@@ -4756,7 +4784,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem', async c => {
       aeronave?.matricula_registro || body.matricula_aeronave || null, rota, dataInicio, dataFim,
       Number(body.quantidade_dias || 1), tripulacaoId || null, nomeTripulante || null,
       body.tripulante_id_2 || null, body.nome_tripulante_2 || null, body.observacoes || null,
-      JSON.stringify(despesasRelatorioViagem(body.despesas)), status,
+      JSON.stringify(despesasComShare), status,
       Number(body.total_valor || 0), Number(body.total_combustivel || 0), Number(body.total_hospedagem || 0),
       Number(body.total_alimentacao || 0), Number(body.total_transporte || 0), Number(body.total_outros || 0),
       Number(body.total_tripulacao || 0), Number(body.total_tripulante_1 || 0), Number(body.total_tripulante_2 || 0),
@@ -4798,7 +4826,7 @@ app.patch('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
       ...despesa,
       id: String(despesa.id || `${id}-despesa-${index}`),
     }))
-    const despesasNovas = body.despesas === undefined ? null : despesasRelatorioViagem(body.despesas).map((despesa, index) => ({
+    let despesasNovas = body.despesas === undefined ? null : despesasRelatorioViagem(body.despesas).map((despesa, index) => ({
       ...despesa,
       id: String(despesa.id || `${id}-despesa-${index}`),
     }))
@@ -4846,7 +4874,13 @@ app.patch('/api/financeiro/relatorios-despesa-viagem/:id', async c => {
       : identificadoresAlterados && statusAtual === 'rascunho'
         ? await gerarNumeroRelatorioViagem(db, clienteId, socioId, aeronaveId, dataInicio)
         : undefined
-    const despesas = body.despesas === undefined ? undefined : JSON.stringify(despesasRelatorioViagem(body.despesas))
+    const origemShare = await consultarDespesasShareVoo(db, { numero_voo: numeroVoo, cliente_id: clienteId, socio_id: socioId, aeronave_id: aeronaveId })
+    const entradaDespesas = despesasNovas ?? despesasAnteriores
+    if (origemShare.despesas.length || entradaDespesas.some(despesaImportadaShare) || despesasAnteriores.some(despesaImportadaShare)) {
+      despesasNovas = mesclarDespesasShareVoo(entradaDespesas, origemShare.despesas).map(item => ({ ...item, id: String(item.id) }))
+      Object.assign(body, totaisDespesasShareVoo(despesasNovas))
+    }
+    const despesas = despesasNovas === null ? undefined : JSON.stringify(despesasNovas)
     const novoStatus = statusAtual
     const updateResult = await db.prepare(`UPDATE relatorio_despesa_viagem SET
         numero_relatorio = COALESCE(?1, numero_relatorio), numero_voo = ?2, cliente_id = ?3, socio_id = ?4,
@@ -4924,7 +4958,7 @@ app.put('/api/financeiro/relatorios-despesa-viagem/:id/despesas-tripulante', asy
     await garantirTabelaRelatorioDespesaViagem(c)
     const id = c.req.param('id')
     const db = c.env.SHARE_DB
-    const atual = await db.prepare(`SELECT id, status, despesas, tripulante_id_2
+    const atual = await db.prepare(`SELECT id, status, despesas, tripulante_id_2, numero_voo, aeronave_id, cliente_id, socio_id
       FROM relatorio_despesa_viagem WHERE id = ?1`).bind(id).first<any>()
     if (!atual) return c.notFound()
     const posicao = await buscarPosicaoTripulanteRelatorio(db, id, user.id)
@@ -4935,8 +4969,10 @@ app.put('/api/financeiro/relatorios-despesa-viagem/:id/despesas-tripulante', asy
     const despesasComId = body.despesas.map((despesa, indice) => despesa && typeof despesa === 'object' && !Array.isArray(despesa)
       ? { ...despesa, id: (despesa as Record<string, unknown>).id || `${id}-despesa-${indice}` }
       : despesa)
-    const despesas = normalizarDespesasTripulante(despesasComId, posicao, Boolean(atual.tripulante_id_2))
-    const totais = calcularTotaisDespesasTripulante(despesas)
+    const manuais = normalizarDespesasTripulante(despesasComId.filter(item => !despesaImportadaShare(item as Record<string, any>)), posicao, Boolean(atual.tripulante_id_2))
+    const origemShare = await consultarDespesasShareVoo(db, atual)
+    const despesas = mesclarDespesasShareVoo(manuais, origemShare.despesas).map(item => ({ ...item, id: String(item.id) }))
+    const totais = totaisDespesasShareVoo(despesas)
     const resultado = await db.prepare(`UPDATE relatorio_despesa_viagem SET
         despesas = ?1, total_valor = ?2, total_combustivel = ?3, total_hospedagem = ?4,
         total_alimentacao = ?5, total_transporte = ?6, total_outros = ?7,
@@ -5076,6 +5112,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/finalizar', async c => {
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.notFound()
     if (!['rascunho', 'ajuste_necessario'].includes(statusRelatorioViagem(relatorio.status))) return c.json({ error: 'relatorio_ja_finalizado' }, 409)
+    await validarDespesasShareVooProntas(db, { numero_voo: relatorio.numero_voo, aeronave_id: relatorio.aeronave_id, cliente_id: relatorio.cliente_id, socio_id: relatorio.socio_id }, relatorio.despesas)
     if (!despesasRelatorioViagem(relatorio.despesas).some((item: any) => Number(item?.valor ?? item?.amount) > 0)) return c.json({ error: 'relatorio_sem_despesas' }, 400)
     const numero = String(relatorio.numero_relatorio || '').trim()
     if (!numero) return c.json({ error: 'numero_relatorio_obrigatorio' }, 409)
@@ -5144,9 +5181,12 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-aprovacao', async
     const relatorio = await buscarRelatorioViagemComNomes(c, id)
     if (!relatorio) return c.notFound()
     if (statusRelatorioViagem(relatorio.status) === 'rascunho') return c.json({ error: 'relatorio_precisa_ser_finalizado' }, 409)
+    await validarDespesasShareVooProntas(c.env.SHARE_DB, { numero_voo: relatorio.numero_voo, aeronave_id: relatorio.aeronave_id, cliente_id: relatorio.cliente_id, socio_id: relatorio.socio_id }, relatorio.despesas)
     const tripulanteId = pos === 1 ? relatorio.tripulacao_id : relatorio.tripulante_id_2
     if (!tripulanteId) return c.json({ error: 'tripulante_nao_informado' }, 400)
-    const escolha = relatorio.reembolso_holding ? false : body?.reembolso_caixa_share
+    const temAdiantamentoShare = relatorio.despesas.some(despesaImportadaShare)
+    if (temAdiantamentoShare && body?.reembolso_caixa_share === false) return c.json({ error: 'despesas_share_exigem_reembolso_pelo_caixa_share' }, 409)
+    const escolha = relatorio.reembolso_holding ? false : temAdiantamentoShare ? true : body?.reembolso_caixa_share
     if (relatorio.reembolso_caixa_share == null && escolha === undefined) {
       return c.json({ error: 'reembolso_caixa_share_obrigatorio' }, 400)
     }
