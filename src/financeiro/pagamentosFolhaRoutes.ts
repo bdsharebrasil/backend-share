@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { extrairHolerite, extrairIdentidadeHolerite } from './holeriteOcr'
-import { identidadeHoleriteCorresponde } from './holerite'
+import { identidadeHoleriteCorresponde, validarHolerite } from './holerite'
 import { usuarioPodeAcessarCaixaShare } from './access'
 import { checkRateLimit } from '../lib/cache'
 import {
@@ -126,6 +126,17 @@ function itemKey(requestKey: string, empresaId: string, rotulo: RotuloPagamentoF
 
 function holeriteEfetivo(item: RegistrarPagamentoFolha['itens'][number], payload: RegistrarPagamentoFolha): HoleritePagamentoFolha {
   return item.holerite ?? { url: payload.holerite_url, dados: payload.holerite_dados }
+}
+
+/** Só reutiliza documento já persistido para a mesma rubrica, valor e competência.
+ * Nunca aceita uma leitura ou arquivo diferente como se fosse o documento anterior. */
+function mesmoHoleriteSalvo(row: PagamentoAtual, item: RegistrarPagamentoFolha['itens'][number], holerite: HoleritePagamentoFolha) {
+  if (!holerite.url || !holerite.dados || !row.holerite_dados_json || row.status === 'CANCELADO'
+    || row.rotulo !== item.rotulo || row.tipo_pagamento !== item.tipo_pagamento
+    || Number(row.valor_centavos) !== item.valor_centavos || row.holerite_url !== holerite.url) return false
+  try {
+    return JSON.stringify(validarHolerite(JSON.parse(row.holerite_dados_json))) === JSON.stringify(holerite.dados)
+  } catch { return false }
 }
 
 function primeiroDiaCompetencia(ano: number, mes: number) {
@@ -255,18 +266,25 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
       || !validarUrlAnexo(payload.comprovante_url, 'comprovante', contexto, payload)
       || payload.itens.some(item => !validarUrlAnexo(holeriteEfetivo(item, payload).url, 'holerite', contexto, payload))
       || (payload.comprovantes ?? []).some(item => !validarUrlAnexo(item.url, 'comprovante', contexto, payload))) return erro(c, 'url_de_anexo_invalida', 400)
-    if (payload.holerite_dados && !identidadeHoleriteCorresponde(payload.holerite_dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
-    if (payload.holerite_dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
-    for (const item of payload.itens) {
-      const dados = holeriteEfetivo(item, payload).dados
-      if (dados && !identidadeHoleriteCorresponde(dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
-      if (dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
-    }
-
     const rotuloSolicitado = c.req.query('rotulo')
     if (rotuloSolicitado && (!ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha) || payload.itens.length !== 1 || payload.itens[0].rotulo !== rotuloSolicitado)) return erro(c, 'rotulo_pagamento_invalido', 400)
     const rotulo = rotuloSolicitado as RotuloPagamentoFolha | undefined
     const atuais = (await carregarAtuais(db, contexto.empresaId, payload)).filter(row => !rotulo || row.rotulo === rotulo)
+    const documentosPreservados = new Map<RotuloPagamentoFolha, PagamentoAtual>()
+    for (const item of payload.itens) {
+      const holerite = holeriteEfetivo(item, payload)
+      const existente = payload.status_pagamento === 'PAGO'
+        ? atuais.find(row => mesmoHoleriteSalvo(row, item, holerite)) : undefined
+      if (existente) { documentosPreservados.set(item.rotulo, existente); continue }
+      const dados = holerite.dados
+      if (dados && !identidadeHoleriteCorresponde(dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
+      if (dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
+    }
+    // Se todos os itens especificaram documento próprio, a leitura global não é gravada.
+    if (payload.holerite_dados && payload.itens.every(item => item.holerite !== undefined)) {
+      if (!identidadeHoleriteCorresponde(payload.holerite_dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
+      if (!await empresaDoHoleriteCorresponde(db, contexto.empresaId, payload.holerite_dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
+    }
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
       const ativos = atuais.filter(row=>row.status !== 'CANCELADO')
       const replay = payload.status_pagamento === 'PAGO' && ativos.length === payload.itens.length && payload.itens.every(item=>ativos.some(row=>
@@ -277,7 +295,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         && row.conta_pagamento_id===payload.conta_pagamento_id && row.holerite_url===holeriteEfetivo(item, payload).url
         && row.comprovante_url===payload.comprovante_url && row.observacoes===payload.observacoes
         && (payload.comprovantes === null || JSON.stringify(urlsComprovantes(row.comprovantes_json)) === JSON.stringify(payload.comprovantes.filter(doc => doc.rotulo === row.rotulo).map(doc => doc.url).sort()))
-        && row.holerite_dados_json===(holeriteEfetivo(item, payload).dados ? JSON.stringify(holeriteEfetivo(item, payload).dados) : null)))
+        && (documentosPreservados.get(item.rotulo)?.id === row.id || row.holerite_dados_json===(holeriteEfetivo(item, payload).dados ? JSON.stringify(holeriteEfetivo(item, payload).dados) : null))))
       if (replay) return c.json({ ok:true, pagamentos: (await db.prepare(queryPagamentos(contexto.empresaId,payload.ano,payload.mes)).bind(contexto.empresaId,payload.ano,payload.mes).all()).results ?? [], idempotent:true })
       return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
     }
@@ -295,6 +313,18 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     if (await idempotencyConflitante(db, keys, contexto.empresaId, payload)) return erro(c, 'idempotency_key_reutilizada', 409)
 
     const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,payload,rotulo)]
+    // Confere o documento salvo novamente dentro da transação, evitando baixa
+    // de uma versão que outro usuário alterou entre leitura e gravação.
+    for (const row of documentosPreservados.values()) {
+      statements.push(db.prepare(`SELECT CASE WHEN EXISTS (
+        SELECT 1 FROM pagamentos_folha WHERE id=? AND empresa_id=? AND user_id=?
+          AND competencia_ano=? AND competencia_mes=? AND rotulo=? AND tipo_pagamento=?
+          AND valor_centavos=? AND holerite_url IS ? AND holerite_dados_json IS ?
+          AND status=? AND status NOT IN ('PAGO','CANCELADO')
+      ) THEN 1 ELSE json('pagamento_concorrente') END`).bind(
+        row.id, contexto.empresaId, payload.user_id, payload.ano, payload.mes, row.rotulo,
+        row.tipo_pagamento, row.valor_centavos, row.holerite_url, row.holerite_dados_json, row.status))
+    }
     const removidos = atuais.filter((row) => row.rotulo && ROTULOS.has(row.rotulo) && !novosRotulos.has(row.rotulo))
     const rotulos13Removidos = removidos.map((row) => row.rotulo && parcelaDecimoTerceiro(row.rotulo)).filter((parcela): parcela is 'PRIMEIRA' | 'SEGUNDA' => Boolean(parcela))
     if (rotulos13Removidos.length) {
@@ -316,7 +346,8 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     const dataPrevista = payload.data_prevista || payload.data_pagamento || primeiroDiaCompetencia(payload.ano, payload.mes)
     for (const item of payload.itens) {
       const holerite = holeriteEfetivo(item, payload)
-      const pagamentoId = await idDeterministicoPagamentoFolha(`${contexto.empresaId}|${payload.user_id}|${payload.ano}|${payload.mes}|${item.rotulo}`)
+      const preservado = documentosPreservados.get(item.rotulo)
+      const pagamentoId = preservado?.id ?? await idDeterministicoPagamentoFolha(`${contexto.empresaId}|${payload.user_id}|${payload.ano}|${payload.mes}|${item.rotulo}`)
       const chave = itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo)
       const descricao = `Pagamento de folha - ${item.rotulo.replace('_', ' ')} - ${contexto.colaborador.nome_exibicao || contexto.colaborador.nome_completo} (${String(payload.mes).padStart(2, '0')}/${payload.ano})`
       statements.push(db.prepare(`
@@ -347,7 +378,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
         payload.ano, payload.mes, item.valor_centavos, dataPrevista,
         payload.status_pagamento === 'PAGO' ? payload.data_pagamento : null, payload.status_pagamento,
         payload.comprovante_url, holerite.url, payload.conta_pagamento_id, payload.observacoes, chave, acesso.userId,
-        holerite.dados ? JSON.stringify(holerite.dados) : null,
+        preservado ? preservado.holerite_dados_json : holerite.dados ? JSON.stringify(holerite.dados) : null,
         payload.status_pagamento === 'PAGO' ? acesso.userId : null, payload.status_pagamento === 'PAGO' ? new Date().toISOString() : null,
       ))
 
