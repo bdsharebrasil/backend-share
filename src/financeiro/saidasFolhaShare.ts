@@ -1,4 +1,5 @@
 import { listarTodos } from './repositories/d1'
+import { EMPRESA_FOLHA_SHARE } from './pagamentosFolhaRoutes'
 
 /** Espelho financeiro da folha: uma linha por pagamento, sem copiar valores para outra tabela.
  * IDs com prefixo impedem que operações genéricas de lançamento alterem a folha.
@@ -7,11 +8,12 @@ import { listarTodos } from './repositories/d1'
 export async function listarSaidasFolhaShare(db: D1Database, inicio?: string, fim?: string) {
   const data = "COALESCE(CASE WHEN p.status = 'PAGO' THEN p.data_pagamento END, p.data_prevista, printf('%04d-%02d-01', p.competencia_ano, p.competencia_mes))"
   const filtros = [
+    "p.empresa_id = ?",
     "p.status IN ('PENDENTE','AGUARDANDO_APROVACAO','APROVADO','AGENDADO','PAGO')",
     "p.valor_centavos > 0",
     "NOT EXISTS (SELECT 1 FROM lancamentos l WHERE upper(l.origem_tipo) = 'PAGAMENTO_FOLHA' AND l.origem_id = p.id AND upper(COALESCE(l.status,'')) <> 'CANCELADO')",
   ]
-  const params: unknown[] = []
+  const params: unknown[] = [EMPRESA_FOLHA_SHARE]
   if (inicio) { filtros.push(`date(${data}) >= date(?)`); params.push(inicio) }
   if (fim) { filtros.push(`date(${data}) <= date(?)`); params.push(fim) }
   const rows = await listarTodos(db, `SELECT p.id AS pagamento_id, p.user_id AS colaborador_id,

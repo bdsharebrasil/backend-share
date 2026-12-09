@@ -44,7 +44,7 @@ export const pagamentosFolhaRoutes = new Hono<{ Bindings: Bindings; Variables: V
 const ROTULOS = new Set<RotuloPagamentoFolha>(['SALARIO', 'FERIAS', '13_P1', '13_P2', 'BENEFICIO', 'HORAS_VOO', 'EXTRA', 'RESCISAO', 'ADIANTAMENTO'])
 const EXTENSOES: Record<string, string> = { 'application/pdf': 'pdf', 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }
 const TAMANHO_MAXIMO_ANEXO = 10 * 1024 * 1024
-const EMPRESA_FOLHA_SHARE = 'de09adbe-953a-45eb-b5a1-c24656b59b77'
+export const EMPRESA_FOLHA_SHARE = 'de09adbe-953a-45eb-b5a1-c24656b59b77'
 
 function erro(c: any, error: string, status: 400 | 401 | 403 | 404 | 409 | 413 | 415 | 429 | 503) {
   return c.json({ error }, status)
