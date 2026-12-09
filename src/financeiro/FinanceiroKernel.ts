@@ -354,6 +354,7 @@ export async function loadSchema(db: Database): Promise<SchemaCache> {
     'lancamentos',
     'abastecimentos',
     'lancamentos_diario_bordo',
+    'relatorio_despesa_viagem',
     'contas_apagar',
     'contas_areceber',
     'rateio_despesas',
