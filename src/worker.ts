@@ -54,6 +54,7 @@ import { validateWorkerSchema } from './lib/schema'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from './lib/flightStatus'
 import { escapeHtml } from './lib/format'
 import { buscarConflitoReserva, CONFLITO_RESERVA_SQL, parametrosReserva } from './lib/conflitosAgendamento'
+import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada, type ReservaDuplicadaParametros } from './lib/reservaDuplicada'
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento, remarcarHorarioAgendamento } from './lib/schedule'
 import { AGENDAMENTO_SOBREPOE_PERIODO_SQL } from './lib/agendamentoPeriodoSql'
 import { checkRateLimit, clientIp } from './lib/cache'
@@ -1915,6 +1916,10 @@ app.post('/api/interno/agendamento', async c => {
   if (!cliente && !socio) return c.json({ error: 'cliente_ou_socio_obrigatorio' }, 400)
   if (cliente && socio) return c.json({ error: 'selecione_cliente_ou_socio' }, 400)
   const clienteId = cliente?.id || null
+  const id = uuid()
+  const parametrosDuplicidade: ReservaDuplicadaParametros = [id, aeronaveId, clienteId, socio?.id || null, dataAgendada, diasDuracao]
+  const duplicada = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+  if (duplicada) return c.json(respostaReservaDuplicada(duplicada), 409)
   const clienteEmprestimoId = body?.cliente_emprestimo_id?.trim() || null
   const socioEmprestimoId = body?.socio_emprestimo_id?.trim() || null
   if (clienteEmprestimoId && socioEmprestimoId) return c.json({ error: 'selecione_apenas_um_cedente' }, 400)
@@ -1941,9 +1946,12 @@ app.post('/api/interno/agendamento', async c => {
   const quantidade = Number(body?.numero_passageiros ?? 1)
   const lista = validarPassageirosAgendamento(body?.passageiros ?? [], quantidade)
   if (!lista.ok) return c.json({ error: lista.error }, 400)
-  const id = uuid()
-  await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, passageiros_json, status, observacoes, piloto_id, copiloto_id, numero_voo, aprovado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-    .bind(id, clienteId, socio?.id || null, clienteEmprestimoId, socioEmprestimoId, aeronaveId, vooEmprestado, origem, destino, dataAgendada, horarioPrevisto, diasDuracao, quantidade,JSON.stringify(lista.nomes), 'pendente', body?.observacoes?.trim() || null, piloto?.id || null, copiloto?.id || null, null, null).run()
+  const gravacao = await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, passageiros_json, status, observacoes, piloto_id, copiloto_id, numero_voo, aprovado_em) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE NOT EXISTS (${RESERVA_DUPLICADA_SQL})`)
+    .bind(id, clienteId, socio?.id || null, clienteEmprestimoId, socioEmprestimoId, aeronaveId, vooEmprestado, origem, destino, dataAgendada, horarioPrevisto, diasDuracao, quantidade,JSON.stringify(lista.nomes), 'pendente', body?.observacoes?.trim() || null, piloto?.id || null, copiloto?.id || null, null, null, ...parametrosDuplicidade).run()
+  if (!gravacao.meta.changes) {
+    const conflito = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+    return c.json(conflito ? respostaReservaDuplicada(conflito) : { error: 'reserva_duplicada_cotista' }, 409)
+  }
   return c.json({ id, status: 'pendente', numero_voo: null, alertas: avaliacao.alertas }, 201)
 })
 
@@ -2050,11 +2058,16 @@ app.patch('/api/interno/agendamento/:id', async c => {
     horario: horarioPrevisto,
   }
   const validarConflito = alterouEscala && statusAtual === 'aprovada'
+  const validarDuplicidade = !atual.solicitacao_origem_id && (mudancaAeronave || dataFoiAlterada)
+  const parametrosDuplicidade: ReservaDuplicadaParametros = [id, aeronaveId, atual.cliente_id ?? null, atual.socio_id ?? null, dataAgendada, reserva.dias]
   const gravacao = await db.prepare(`UPDATE solicitacoes_reserva_voo SET ${updates.join(', ')}
     WHERE id = ? AND excluida_em IS NULL AND status IS ? AND atualizado_em IS ?
-    ${validarConflito ? `AND NOT EXISTS (${CONFLITO_RESERVA_SQL})` : ''}`)
-    .bind(...values, id, atual.status, atual.atualizado_em ?? null, ...(validarConflito ? parametrosReserva(reserva) : [])).run()
+    ${validarConflito ? `AND NOT EXISTS (${CONFLITO_RESERVA_SQL})` : ''}
+    ${validarDuplicidade ? `AND NOT EXISTS (${RESERVA_DUPLICADA_SQL})` : ''}`)
+    .bind(...values, id, atual.status, atual.atualizado_em ?? null, ...(validarConflito ? parametrosReserva(reserva) : []), ...(validarDuplicidade ? parametrosDuplicidade : [])).run()
   if (!gravacao.meta.changes) {
+    const duplicada = validarDuplicidade ? await buscarReservaDuplicada(db, parametrosDuplicidade) : null
+    if (duplicada) return c.json(respostaReservaDuplicada(duplicada), 409)
     const conflito = validarConflito ? await buscarConflitoReserva(db, reserva) : null
     if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
     return c.json({ error: 'agendamento_alterado', detail: 'O agendamento foi alterado. Atualize a página e tente novamente.' }, 409)
@@ -2174,6 +2187,9 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
 
   const reservaEscala = { operacaoId: id, aeronaveId, pilotoId: piloto.id, copilotoId: copiloto?.id || null,
     data: dataAgendada, dias: diasDuracao, horario: horarioPrevisto }
+  const parametrosDuplicidade: ReservaDuplicadaParametros = [id, aeronaveId, reservation.cliente_id ?? null, reservation.socio_id ?? null, dataAgendada, diasDuracao]
+  const duplicada = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+  if (duplicada) return c.json(respostaReservaDuplicada(duplicada), 409)
   const conflito = await buscarConflitoReserva(c.env.SHARE_DB, reservaEscala)
   if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
 
@@ -2181,8 +2197,12 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
     ? await portalLoanFlightSequence(c, cotista.codigo_cliente, aeronave.matricula_registro)
     : await portalFlightSequence(c, cotista.codigo_cliente)
   const aprovadoPor = extractSupabaseUserId(c)
-  const result = await c.env.SHARE_DB.prepare(`UPDATE solicitacoes_reserva_voo SET status = 'aprovada', numero_voo = ?, piloto_id = ?, copiloto_id = ?, aeronave_id = ?, cliente_emprestimo_id = ?, socio_emprestimo_id = ?, voo_emprestado = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, aprovado_por = ?, aprovado_em = CURRENT_TIMESTAMP, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pendente' AND excluida_em IS NULL AND NOT EXISTS (${CONFLITO_RESERVA_SQL})`)
-    .bind(numeroVoo, piloto.id, copiloto?.id || null, aeronaveId, clienteEmprestimoId, socioEmprestimoId, vooEmprestado ? 'sim' : 'nao', dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, aprovadoPor, id, ...parametrosReserva(reservaEscala)).run()
+  const result = await c.env.SHARE_DB.prepare(`UPDATE solicitacoes_reserva_voo SET status = 'aprovada', numero_voo = ?, piloto_id = ?, copiloto_id = ?, aeronave_id = ?, cliente_emprestimo_id = ?, socio_emprestimo_id = ?, voo_emprestado = ?, data_agendada = ?, horario_previsto_agendamento = ?, dias_duracao = ?, numero_passageiros = ?, aprovado_por = ?, aprovado_em = CURRENT_TIMESTAMP, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status = 'pendente' AND excluida_em IS NULL AND NOT EXISTS (${CONFLITO_RESERVA_SQL}) AND NOT EXISTS (${RESERVA_DUPLICADA_SQL})`)
+    .bind(numeroVoo, piloto.id, copiloto?.id || null, aeronaveId, clienteEmprestimoId, socioEmprestimoId, vooEmprestado ? 'sim' : 'nao', dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, aprovadoPor, id, ...parametrosReserva(reservaEscala), ...parametrosDuplicidade).run()
+  if (!result.meta.changes) {
+    const conflitoDuplicado = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+    if (conflitoDuplicado) return c.json(respostaReservaDuplicada(conflitoDuplicado), 409)
+  }
   if (!result.meta.changes && await buscarConflitoReserva(c.env.SHARE_DB, reservaEscala)) {
     return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.' }, 409)
   }
