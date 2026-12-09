@@ -15,6 +15,23 @@ export function minutosEntreHorarios(inicio: unknown, fim: unknown): number | nu
   return ((b - a + 86400) % 86400) / 60
 }
 
+/** Apenas totais por categoria, sem expor descrições ou documentos dos relatórios. */
+export function categoriasRelatorioViagem(valor: unknown): Record<string, number> | null {
+  let itens: unknown;
+  try { itens = Array.isArray(valor) ? valor : JSON.parse(String(valor ?? 'null')); } catch { return null }
+  if (!Array.isArray(itens)) return null
+  const totais = new Map<string, number>()
+  const nomes: Record<string,string> = { ALIMENTACAO:'Alimentação', HOSPEDAGEM:'Hospedagem', TRANSPORTE:'Transporte', COMBUSTIVEL:'Combustível', OUTROS:'Outros' }
+  for (const item of itens) {
+    if (!item || item.valor == null || item.valor === '' || !Number.isFinite(Number(item.valor))) return null
+    const categoria = String(item.categoria || 'Outros').trim() || 'Outros'
+    const chave = categoria.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()
+    const nome = Object.hasOwn(nomes, chave) ? nomes[chave] : categoria
+    totais.set(nome, (totais.get(nome) ?? 0) + Math.round(Number(item.valor) * 100))
+  }
+  return Object.fromEntries(totais)
+}
+
 /** Dados complementares do fechamento. Não grava, não recalcula rateios e não consulta outra aeronave. */
 export async function carregarBalancoOperacional(
   db: D1Database,
@@ -90,7 +107,8 @@ export async function carregarBalancoOperacional(
       ${opcional('relatorio_despesa_viagem', 'r', 'cliente_id')} AS cliente_id,
       ${opcional('relatorio_despesa_viagem', 'r', 'socio_id')} AS socio_id,
       ${opcional('relatorio_despesa_viagem', 'r', 'numero_relatorio')} AS numero,
-      ${opcional('relatorio_despesa_viagem', 'r', 'rota')} AS rota
+      ${opcional('relatorio_despesa_viagem', 'r', 'rota')} AS rota,
+      ${opcional('relatorio_despesa_viagem', 'r', 'despesas')} AS despesas
       FROM relatorio_despesa_viagem r WHERE ${r.where.join(' AND ')} ORDER BY r.data_inicio, r.id`, ...r.params) : Promise.resolve([]),
   ])
   const str = (v: unknown) => v == null ? null : String(v)
@@ -107,7 +125,7 @@ export async function carregarBalancoOperacional(
       clienteTomadorId: str(v.cliente_tomador_id), socioTomadorId: str(v.socio_tomador_id), natureza: str(v.natureza) })),
     abastecimentos: abastecimentos.map(a => ({ id: String(a.id), data: String(a.data), litros: num(a.litros), clienteId: str(a.cliente_id), socioId: str(a.socio_id) })),
     viagens: viagens.map(r => ({ id: String(r.id), data: String(r.data), numero: str(r.numero), rota: str(r.rota),
-      clienteId: str(r.cliente_id), socioId: str(r.socio_id), valorCentavos: num(r.total_valor) === null ? null : Math.round(Number(r.total_valor) * 100) })),
+      clienteId: str(r.cliente_id), socioId: str(r.socio_id), valorCentavos: num(r.total_valor) === null ? null : Math.round(Number(r.total_valor) * 100), categoriasCentavos: categoriasRelatorioViagem(r.despesas) })),
   }
 }
 
