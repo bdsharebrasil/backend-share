@@ -116,7 +116,7 @@ test('pouso e corte atualizam o trecho vinculado e preservam os autores anterior
   assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = ?").get(pernaId).status, 'em_solo')
   const corte = await request(true, { ...payload, horario_ac: '2026-11-19T17:00:00Z', horario_dep: '2026-11-19T17:15:00Z' })
   assert.equal(corte.status, 200)
-  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = ?").get(pernaId).status, 'concluida')
+  assert.equal(sqlite.prepare("SELECT status FROM solicitacoes_reserva_voo WHERE id = ?").get(pernaId).status, 'em_solo')
   const perna = sqlite.prepare("SELECT * FROM pernas_jornada_voo").get()
   assert.equal(perna.horario_ac_user_id, 'autor-ac')
   assert.equal(perna.horario_dep_user_id, 'autor-dep')

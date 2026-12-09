@@ -160,6 +160,13 @@ export function statusPerna(p: { horario_ac?: string | null; horario_corte?: str
   return 'programada'
 }
 
+export function statusAgendamentoDaPerna(fase: string) {
+  if (fase === 'cortado' || fase === 'em_solo' || fase === 'pousado') return 'em_solo'
+  if (fase === 'em_voo') return 'decolado'
+  if (fase === 'programada') return 'aprovada'
+  return fase
+}
+
 export function determinarStatusAgendamentoVoo(statusAtual: string, faseAtual?: string | null) {
   const status = String(statusAtual || '').trim().toLowerCase()
   if (['encerrada', 'concluida', 'cancelada', 'reprovada', 'pendente'].includes(status)) return status
@@ -756,7 +763,7 @@ jornadasRoutes.patch('/api/interno/jornadas/:jornadaId/pernas/:pernaId', async c
       AND horario_pouso IS ?${campos.length + 4} AND horario_corte IS ?${campos.length + 5}`)
     .bind(...campos.map(campo => valores[campo] ?? null), perna.id, ...encadeamento.map(campo => perna[campo] ?? null)).run()
   if (!gravacao.meta.changes) return c.json({ error: 'horarios_alterados', detail: 'Os horários foram alterados por outra pessoa. Recarregue a jornada.' }, 409)
-  const faseVinculada = fase === 'cortado' ? 'concluida' : fase === 'em_voo' ? 'decolado' : fase === 'programada' ? 'aprovada' : fase
+  const faseVinculada = statusAgendamentoDaPerna(fase)
   await db.prepare(`UPDATE solicitacoes_reserva_voo SET status = ?1, atualizado_em = CURRENT_TIMESTAMP
     WHERE id = ?2 AND solicitacao_origem_id = ?3 AND excluida_em IS NULL
       AND lower(trim(status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')

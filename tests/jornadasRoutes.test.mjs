@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { readFile } from 'node:fs/promises'
-import { agendamentoPermiteCompletarHorarios, agendamentoPermiteIniciarJornada, agruparJornadasVoo, checklistPreVooConcluido, derivarHorarioApresentacao, determinarStatusAgendamentoVoo, statusPerna } from '../src/routes/jornadasRoutes.ts'
+import { agendamentoPermiteCompletarHorarios, agendamentoPermiteIniciarJornada, agruparJornadasVoo, checklistPreVooConcluido, derivarHorarioApresentacao, determinarStatusAgendamentoVoo, statusAgendamentoDaPerna, statusPerna } from '../src/routes/jornadasRoutes.ts'
 
 test('apresentação é calculada 30 minutos antes do horário de acionamento, inclusive na virada do dia', () => {
   assert.equal(derivarHorarioApresentacao('2026-10-25T00:15:00.000Z'), '2026-10-24T23:45:00.000Z')
@@ -13,6 +13,13 @@ test('status da perna acompanha acionamento, decolagem e pouso em ordem operacio
   assert.equal(statusPerna({ horario_ac: '2026-10-24T12:00:00Z', horario_dep: '2026-10-24T12:10:00Z' }), 'em_voo')
   assert.equal(statusPerna({ horario_ac: '2026-10-24T12:00:00Z', horario_dep: '2026-10-24T12:10:00Z', horario_pouso: '2026-10-24T13:00:00Z' }), 'em_solo')
   assert.equal(statusPerna({ horario_ac: '2026-10-24T12:00:00Z', horario_corte: '2026-10-24T13:30:00Z' }), 'cortado')
+})
+
+test('pouso e corte mantêm a reserva em solo até o encerramento manual da jornada', () => {
+  assert.equal(statusAgendamentoDaPerna('em_solo'), 'em_solo')
+  assert.equal(statusAgendamentoDaPerna('cortado'), 'em_solo')
+  assert.notEqual(statusAgendamentoDaPerna('cortado'), 'concluida')
+  assert.equal(statusAgendamentoDaPerna('em_voo'), 'decolado')
 })
 
 test('preserva cada jornada legada sem jornada principal como registro independente', () => {
