@@ -73,7 +73,7 @@ export function validarDados(v: any): Preparacao {
       for(const [k,value] of Object.entries(s.dados||{})) { if(/^[a-z0-9_]{1,60}$/.test(k))dados[k]=texto(value); }
       if(tipo.id!=='HOTEL'||!tipoValorAcordado(dados.valor_acordado_tipo))delete dados.valor_acordado_tipo;
       if(tipo.id==='COMBUSTIVEL'){for(const k of Object.keys(dados))if(!['codigo_icao','nome_fornecedor','pessoa_contato','telefone','preco_avgas','preco_jet'].includes(k))delete dados[k];}
-      return {...resposta(s),id:`${id}:${tipo.id}`,tipo:tipo.id,cadastro_id:texto(s.cadastro_id,100),origem:texto(s.origem,50),dados};
+      return {...resposta(s),...(tipo.id==='HOTEL' && itens.reservas?.estado==='NAO_APLICAVEL'?{estado:'NAO_APLICAVEL' as const}:{}),id:`${id}:${tipo.id}`,tipo:tipo.id,cadastro_id:texto(s.cadastro_id,100),origem:texto(s.origem,50),dados};
     })};
   });
   for(const t of trechos)for(const lado of ['origem','destino'] as const){const e=escalas.find((e:any)=>e.id===t[lado+'_escala_id']);if(!e||e.icao!==t[lado])throw new Error('roteiro_escalas_invalidos');}
@@ -94,9 +94,9 @@ export function resumo(dados: Preparacao) {
     // Serviço de combustível sem solicitação é opcional. A conferência de origem
     // continua sendo representada pelo item obrigatório "abastecimento".
     if(s.tipo==='COMBUSTIVEL' && s.estado==='PENDENTE' && !s.cadastro_id && !s.observacao?.trim() && !s.dados?.nome_fornecedor)continue;
-    linhas.push({grupo:'tripulacao',secao:e.icao,item:TIPOS_SERVICO.find(t=>t.id===s.tipo)?.nome,...s});
+    linhas.push({grupo:'tripulacao',secao:e.icao,item:TIPOS_SERVICO.find(t=>t.id===s.tipo)?.nome,...s,...(s.tipo==='HOTEL' && dados.itens.reservas?.estado==='NAO_APLICAVEL'?{estado:'NAO_APLICAVEL'}:{})});
   }
-  for(const e of dados.escalas)for(const s of e.servicos)if(s.tipo==='HOTEL'&&s.estado==='CONCLUIDO'&&!['INCLUIDO','A_PARTE','NAO_OFERECE'].includes(s.dados.cafe_estado))linhas.push({grupo:'tripulacao',secao:e.icao,item:'Café da manhã: condição a confirmar',estado:'PENDENTE',observacao:'Confirmar se o café está incluído, é cobrado à parte ou não é oferecido.'});
+  for(const e of dados.escalas)for(const s of e.servicos)if(s.tipo==='HOTEL'&&dados.itens.reservas?.estado!=='NAO_APLICAVEL'&&s.estado==='CONCLUIDO'&&!['INCLUIDO','A_PARTE','NAO_OFERECE'].includes(s.dados.cafe_estado))linhas.push({grupo:'tripulacao',secao:e.icao,item:'Café da manhã: condição a confirmar',estado:'PENDENTE',observacao:'Confirmar se o café está incluído, é cobrado à parte ou não é oferecido.'});
   // Óleo omitido é uma pendência visível, nunca um impedimento à conclusão.
   if(!dados.nivel_oleo.trim())linhas.push({grupo:'aeronave',secao:'Check externo',item:'Nível de óleo',estado:'PENDENTE',observacao:''});
   const pendencias=linhas.filter(l=>!['CONCLUIDO','NAO_APLICAVEL'].includes(l.estado));
