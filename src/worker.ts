@@ -1776,12 +1776,22 @@ app.get('/api/interno/agendamento', async c => {
   const [agendamentos, aeronave, tripulacao, freelancers, disponibilidades] = await Promise.all([
     db.prepare(`SELECT s.id, s.solicitacao_origem_id, s.cliente_id, s.socio_id, s.cliente_emprestimo_id, s.socio_emprestimo_id, s.aeronave_id, s.origem, s.destino, s.data_agendada, date(s.data_agendada, '+' || (COALESCE(s.dias_duracao, 1) - 1) || ' days') AS data_fim, s.horario_previsto_agendamento, s.dias_duracao, s.numero_passageiros, s.passageiros_json, s.voo_emprestado, CASE WHEN perna_vinculada.id IS NOT NULL
           AND lower(trim(s.status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')
-          THEN CASE WHEN perna_vinculada.horario_corte IS NOT NULL THEN 'concluida'
+          THEN CASE WHEN perna_vinculada.horario_corte IS NOT NULL AND perna_vinculada.horario_pouso IS NOT NULL
+              AND EXISTS (SELECT 1 FROM jornadas_voo j WHERE j.id = perna_vinculada.jornada_id AND j.status = 'encerrada'
+                AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp WHERE jp.jornada_principal_id = j.id AND jp.status <> 'encerrada'))
+              THEN 'concluida'
             WHEN perna_vinculada.horario_pouso IS NOT NULL THEN 'em_solo'
             WHEN perna_vinculada.horario_dep IS NOT NULL THEN 'decolado'
             WHEN perna_vinculada.horario_ac IS NOT NULL THEN 'acionado'
             ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status = 'encerrada') AS jornadas_encerradas,
+        s.status AS status_persistido,
+        perna_original.origem AS trecho_agendado_origem, perna_original.destino AS trecho_agendado_destino,
+        perna_original.horario_dep AS trecho_agendado_dep, perna_original.horario_pouso AS trecho_agendado_pouso,
+        CASE WHEN perna_original.horario_pouso IS NOT NULL AND perna_original.horario_corte IS NOT NULL
+          AND EXISTS (SELECT 1 FROM jornadas_voo j WHERE j.id = perna_original.jornada_id AND j.status = 'encerrada'
+            AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp WHERE jp.jornada_principal_id = j.id AND jp.status <> 'encerrada'))
+          THEN 'concluida' END AS trecho_agendado_status,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status <> 'encerrada') AS jornadas_abertas,
         (SELECT COALESCE(j.horario_apresentacao, j.horario_acionamento, j.horario_decolagem, j.horario_pouso, j.criado_em) FROM jornadas_voo j
           WHERE j.solicitacao_id = s.id AND j.jornada_principal_id IS NULL
@@ -1810,6 +1820,12 @@ app.get('/api/interno/agendamento', async c => {
       -- Última perna efetivamente cadastrada, inclusive quando já existe COR.
       -- A rota da solicitação permanece como alternativa quando não há jornadas/pernas.
       LEFT JOIN pernas_jornada_voo perna_vinculada ON s.solicitacao_origem_id IS NOT NULL AND perna_vinculada.id = s.id
+      LEFT JOIN pernas_jornada_voo perna_original ON perna_original.id = (
+        SELECT p.id FROM jornadas_voo j JOIN pernas_jornada_voo p ON p.jornada_id = j.id
+        WHERE s.solicitacao_origem_id IS NULL AND j.solicitacao_id = s.id AND j.jornada_principal_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM solicitacoes_reserva_voo filho WHERE filho.id = p.id AND filho.solicitacao_origem_id = s.id)
+        ORDER BY j.numero_jornada ASC, p.numero ASC, j.criado_em ASC, p.id ASC LIMIT 1
+      )
       LEFT JOIN pernas_jornada_voo perna_agendada ON perna_agendada.id = (
         SELECT p.id
         FROM jornadas_voo j
