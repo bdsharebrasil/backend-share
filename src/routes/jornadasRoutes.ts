@@ -544,11 +544,22 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
       .bind(apresentacao, acionamento, corteInicio, corteFinal, data,
         item.id === atual.id ? (body.observacoes ?? atual.observacoes) : item.observacoes,
         limites.minutos_jornada, limites.nivel_alerta, item.id, raizId))
-    const encerradas = await db.batch(encerrar)
-    if (encerradas.some(resultado => !resultado.meta.changes)) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a jornada e confira os horários.' }, 409)
+    const encerradas = await db.batch([...encerrar, db.prepare(`UPDATE solicitacoes_reserva_voo
+      SET status = 'concluida', atualizado_em = CURRENT_TIMESTAMP
+      WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
+        AND lower(trim(status)) IN ('aprovada','acionado','decolado','em_voo','em_rota','em_solo')
+        AND EXISTS (
+          SELECT 1 FROM pernas_jornada_voo p JOIN jornadas_voo j ON j.id = p.jornada_id
+          WHERE p.id = solicitacoes_reserva_voo.id AND j.solicitacao_id = ?1
+            AND j.id = ?2 AND j.status = 'encerrada'
+            AND p.horario_pouso IS NOT NULL AND p.horario_corte IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp
+              WHERE (jp.id = j.id OR jp.jornada_principal_id = j.id) AND jp.status <> 'encerrada')
+        )`).bind(atual.solicitacao_id, raizId)])
+    if (encerradas.slice(0, encerrar.length).some(resultado => !resultado.meta.changes)) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a jornada e confira os horários.' }, 409)
     const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, atual.solicitacao_id)
-    // Encerrar uma jornada não finaliza o agendamento. A solicitação permanece
-    // aprovada para permitir outra jornada no mesmo número de voo.
+    // O trecho vinculado é concluído; a solicitação raiz permanece aberta
+    // para permitir outra jornada até o encerramento explícito da operação.
     const atualizada = await db.prepare('SELECT * FROM jornadas_voo WHERE id = ?1').bind(atual.id).first<any>()
     return c.json({ ...atualizada, status_agendamento: statusAgendamento, limites: await avaliarLimitesJornada(c, atualizada),
       tripulantes: avaliacoes.map(({ item, limites }) => ({ id: item.id, tripulante_id: item.tripulante_id, funcao: item.funcao_tripulante, limites })) })
