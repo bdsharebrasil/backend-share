@@ -3,6 +3,7 @@ import { Hono, Context } from "hono"
 import { carregarCustosPortal, mesesAte, premissasHistoricasPortal, calcularCamadasPortal } from "../financeiro/portalCustos"
 import { checkRateLimit, clientIp } from "../lib/cache"
 import { normalizarHorarioAgendamento } from "../lib/schedule"
+import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada, type ReservaDuplicadaParametros } from "../lib/reservaDuplicada"
 import { haversineKm } from "../lib/geo"
 import { buscarPosicoes, configurarProvedor, type PosicaoAeronave } from "../lib/adsbProvider"
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from "../lib/flightStatus"
@@ -941,10 +942,17 @@ portalRoutes.post('/api/portal/solicitacoes', async c => {
   const dataFim = portalReservationEnd(dataAgendada, diasDuracao)
   const aircraft = await c.env.SHARE_DB.prepare("SELECT DISTINCT a.id, a.status FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id = a.id WHERE a.id = ?1 AND lower(a.status) = 'ativa' AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)").bind(String(body.aeronave_id), user?.cliente_id, user?.socio_id).first<{ id: string; status: string }>()
   if (!aircraft) return c.json({ error: 'aeronave_indisponivel' }, 409)
-  const conflict = await c.env.SHARE_DB.prepare("SELECT id FROM solicitacoes_reserva_voo WHERE aeronave_id = ?1 AND lower(trim(COALESCE(status, ''))) IN ('pendente', 'aprovada', 'acionado', 'decolado', 'em_voo', 'em_solo') AND date(data_agendada) <= date(?2) AND date(data_agendada, '+' || (COALESCE(dias_duracao, 1) - 1) || ' days') >= date(?3) LIMIT 1").bind(aircraft.id, dataFim, dataAgendada).first<{ id: string }>()
-  if (conflict) return c.json({ error: 'aeronave_indisponivel_no_periodo' }, 409)
   const id = crypto.randomUUID()
-  await c.env.SHARE_DB.prepare("INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, status, observacoes, criado_em, atualizado_em) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)").bind(id, clientId, user?.socio_id || null, String(body.aeronave_id), String(body.voo_emprestado || 'nao'), String(body.origem), String(body.destino), dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, body.observacoes ? String(body.observacoes) : null).run()
+  const parametrosDuplicidade: ReservaDuplicadaParametros = [id, aircraft.id, clientId, user?.socio_id || null, dataAgendada, diasDuracao]
+  const duplicada = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+  if (duplicada) return c.json(respostaReservaDuplicada(duplicada), 409)
+  const conflict = await c.env.SHARE_DB.prepare("SELECT id FROM solicitacoes_reserva_voo WHERE aeronave_id = ?1 AND excluida_em IS NULL AND lower(trim(COALESCE(status, ''))) IN ('pendente', 'aprovada', 'acionado', 'decolado', 'em_voo', 'em_solo') AND date(data_agendada) <= date(?2) AND date(data_agendada, '+' || (COALESCE(dias_duracao, 1) - 1) || ' days') >= date(?3) LIMIT 1").bind(aircraft.id, dataFim, dataAgendada).first<{ id: string }>()
+  if (conflict) return c.json({ error: 'aeronave_indisponivel_no_periodo' }, 409)
+  const gravacao = await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, status, observacoes, criado_em, atualizado_em) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP WHERE NOT EXISTS (${RESERVA_DUPLICADA_SQL})`).bind(id, clientId, user?.socio_id || null, String(body.aeronave_id), String(body.voo_emprestado || 'nao'), String(body.origem), String(body.destino), dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, body.observacoes ? String(body.observacoes) : null, ...parametrosDuplicidade).run()
+  if (!gravacao.meta.changes) {
+    const conflito = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
+    return c.json(conflito ? respostaReservaDuplicada(conflito) : { error: 'reserva_duplicada_cotista' }, 409)
+  }
   const row = await c.env.SHARE_DB.prepare("SELECT s.*, c.razao_social AS cliente_razao_social, a.matricula_registro, a.fabricante, a.modelo FROM solicitacoes_reserva_voo s LEFT JOIN cliente c ON c.id = s.cliente_id LEFT JOIN aeronave a ON a.id = s.aeronave_id WHERE s.id = ?1").bind(id).first<Record<string, unknown>>()
   let notificationSent = true
   try {
