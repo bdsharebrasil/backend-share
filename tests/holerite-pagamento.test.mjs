@@ -452,3 +452,29 @@ test('pagamento individual permite décimo terceiro após salário pago, preserv
     assert.deepEqual(sqlite.prepare("SELECT * FROM pagamentos_folha WHERE rotulo='SALARIO'").get(),original)
   }finally{sqlite.close()}
 })
+
+test('baixa de salário já cadastrado preserva holerite mesmo quando cadastro de identidade mudou; documento novo continua validado', async()=>{
+  const {sqlite,app,env,post}=banco()
+  try {
+    assert.equal((await post(payload())).status,200)
+    const antes=sqlite.prepare('SELECT * FROM pagamentos_folha').get()
+    // Simula registro que foi aceito anteriormente, mas cuja identificação não
+    // passa mais pela regra atual (nome cadastral mudou).
+    sqlite.exec("UPDATE user_profiles SET nome_completo='ANA MARIA SOUZA' WHERE id='emp'")
+    const pagar=payload({status_pagamento:'PAGO',data_pagamento:'2026-12-09',conta_pagamento_id:'banco',idempotency_key:'baixa-existente'})
+    const enviar=body=>app.request('/pagamentos-folha?rotulo=SALARIO',{method:'POST',headers:{authorization:'Bearer teste','content-type':'application/json'},body:JSON.stringify(body)},env)
+    assert.equal((await enviar({...pagar,holerite_url:anexo.replace('abc.pdf','novo.pdf')})).status,409)
+    assert.equal((await enviar({...pagar,holerite_dados:{...leitura(),matricula:'outra'}})).status,409)
+    assert.equal(sqlite.prepare('SELECT status FROM pagamentos_folha').get().status,'PENDENTE')
+    const res=await enviar(pagar);assert.equal(res.status,200,await res.text())
+    const depois=sqlite.prepare('SELECT * FROM pagamentos_folha').get()
+    assert.equal(depois.id,antes.id)
+    assert.equal(depois.holerite_url,antes.holerite_url)
+    assert.equal(depois.holerite_dados_json,antes.holerite_dados_json)
+    assert.equal(depois.valor_centavos,antes.valor_centavos)
+    assert.equal(depois.status,'PAGO')
+    assert.equal(sqlite.prepare('SELECT status FROM lancamentos_financeiros_rh').get().status,'PAGO')
+    assert.equal((await enviar(pagar)).status,200)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,1)
+  }finally{sqlite.close()}
+})
