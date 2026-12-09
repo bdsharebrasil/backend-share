@@ -140,7 +140,12 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
     }
     const result = await createPaymentRequest(c.env.SHARE_DB, input, c.get('userId') || null)
     return c.json(result, result.idempotent ? 200 : 201)
-  } catch (error) { return errorResponse(c, error) }
+  } catch (error) {
+    const code = error instanceof Error ? error.message : ''
+    if (code === 'relatorio_voo_ja_finalizado') return c.json({ error: code, code, detail: 'O relatório deste voo já foi finalizado ou enviado. Não é possível incluir uma nova despesa automaticamente.' }, 409)
+    if (['adiantamento_share_voo_incompativel', 'adiantamento_share_voo_exige_cotista_do_voo_e_valor_integral', 'categoria_share_obrigatoria'].includes(code)) return c.json({ error: code, code }, 409)
+    return errorResponse(c, error)
+  }
 })
 
 enviosPagamentoRoutes.get('/envios-pagamento', async (c) => {
@@ -207,7 +212,8 @@ enviosPagamentoRoutes.get('/envios-pagamento/opcoes', async (c) => {
     SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino,
       (SELECT CASE WHEN COUNT(DISTINCT v.raiz_id) = 1 THEN MAX(v.raiz_id) END
         FROM voos_validos v WHERE v.numero_voo = s.numero_voo AND v.aeronave_id = s.aeronave_id) AS solicitacao_relatorio_id,
-      s.titular_cliente_id AS cliente_id, s.titular_socio_id AS socio_id
+      s.titular_cliente_id AS cliente_id, s.titular_socio_id AS socio_id,
+      EXISTS (SELECT 1 FROM relatorio_despesa_viagem r WHERE r.numero_voo = s.numero_voo AND r.aeronave_id = s.aeronave_id AND r.cliente_id = s.titular_cliente_id AND COALESCE(NULLIF(TRIM(r.socio_id), ''), '') = COALESCE(NULLIF(TRIM(s.titular_socio_id), ''), '') AND LOWER(COALESCE(r.status, 'rascunho')) NOT IN ('rascunho', 'ajuste_necessario')) AS relatorio_fechado
     FROM voos_ordenados s WHERE s.ordem = 1
     ORDER BY date(s.data_agendada) DESC, s.numero_voo`),
     read('SELECT id, nome, grupo_categoria, tipo FROM categoria_movimentacao_share ORDER BY nome'),
