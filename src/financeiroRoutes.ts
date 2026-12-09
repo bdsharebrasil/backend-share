@@ -28,6 +28,7 @@ import {
   holdingMovementColumn,
 } from './financeiro/FinanceiroKernel'
 import { pagamentosFolhaRoutes } from './financeiro/pagamentosFolhaRoutes'
+import { listarSaidasFolhaShare } from './financeiro/saidasFolhaShare'
 import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
 import { listar, listarTodos } from './financeiro/repositories/d1'
@@ -295,7 +296,13 @@ financeiroRoutes.get('/lancamentos', async (c) => {
     if (fim) { filtros.push('date(COALESCE(l.data_emissao, l.criado_em)) <= date(?)'); params.push(fim) }
     if (caixa) { filtros.push('l.tipo_caixa = ?'); params.push(caixa.toUpperCase()) }
     const rows = await listarTodos(c.env.SHARE_DB, `SELECT l.*, cb.banco AS banco_pagamento_nome, COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome FROM lancamentos l LEFT JOIN contas_bancarias cb ON cb.id = l.conta_bancaria_id LEFT JOIN user_profiles up_colaborador ON up_colaborador.id = l.colaborador_id${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(COALESCE(l.data_emissao, l.criado_em)) DESC, l.criado_em DESC, l.id DESC`, ...params)
-    return c.json({ lancamentos: await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows)) })
+    const lancamentos = await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))
+    // Espelho somente leitura: a baixa e os documentos continuam sob controle da folha.
+    const userId = c.get('userId')
+    const folha = caixa?.toUpperCase() === 'SHARE' && userId && await usuarioPodeAcessarCaixaShare(c.env.SHARE_DB, userId)
+      ? await listarSaidasFolhaShare(c.env.SHARE_DB, inicio, fim)
+      : []
+    return c.json({ lancamentos: [...lancamentos, ...folha] })
   } catch (error) { return errorResponse(c, error) }
 })
 

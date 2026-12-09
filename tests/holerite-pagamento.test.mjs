@@ -433,3 +433,22 @@ test('replay pago compara holerite efetivo por item, mantendo replay legado vál
     assert.equal(antigo.sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha').get().n,2)
   }finally{antigo.sqlite.close()}
 })
+
+
+test('pagamento individual permite décimo terceiro após salário pago, preservando anexos e baixa', async()=>{
+  const {sqlite,app,env,post}=banco()
+  try {
+    const salario=payload({status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco'})
+    assert.equal((await post(salario)).status,200)
+    const original=sqlite.prepare("SELECT * FROM pagamentos_folha WHERE rotulo='SALARIO'").get()
+    const decimo=payload({holerite_url:anexo.replace('abc.pdf','decimo.pdf'),holerite_dados:{...leitura(),tipoPagamento:'DECIMO_TERCEIRO',parcelaDecimoTerceiro:'SEGUNDA',rotuloPagamento:'13_P2'},itens:[{rotulo:'13_P2',tipo_pagamento:'DECIMO_TERCEIRO',valor_centavos:450000}],idempotency_key:'decimo-segunda'})
+    const enviar=(body,rotulo)=>app.request('/pagamentos-folha?rotulo='+rotulo,{method:'POST',headers:{authorization:'Bearer teste','content-type':'application/json'},body:JSON.stringify(body)},env)
+    const res=await enviar(decimo,'13_P2');assert.equal(res.status,200,await res.text())
+    assert.deepEqual(sqlite.prepare("SELECT * FROM pagamentos_folha WHERE rotulo='SALARIO'").get(),original)
+    assert.equal(sqlite.prepare("SELECT status FROM pagamentos_folha WHERE rotulo='13_P2'").get().status,'PENDENTE')
+    assert.equal((await enviar(decimo,'SALARIO')).status,400)
+    const excluir=await app.request('/pagamentos-folha?user_id=emp&ano=2026&mes=12&rotulo=13_P2',{method:'DELETE',headers:{authorization:'Bearer teste'}},env)
+    assert.equal(excluir.status,200,await excluir.text())
+    assert.deepEqual(sqlite.prepare("SELECT * FROM pagamentos_folha WHERE rotulo='SALARIO'").get(),original)
+  }finally{sqlite.close()}
+})
