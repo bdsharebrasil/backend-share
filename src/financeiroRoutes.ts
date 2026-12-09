@@ -27,7 +27,7 @@ import {
   loadSchema,
   holdingMovementColumn,
 } from './financeiro/FinanceiroKernel'
-import { pagamentosFolhaRoutes } from './financeiro/pagamentosFolhaRoutes'
+import { pagamentosFolhaRoutes, EMPRESA_FOLHA_SHARE } from './financeiro/pagamentosFolhaRoutes'
 import { listarSaidasFolhaShare } from './financeiro/saidasFolhaShare'
 import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
@@ -283,6 +283,122 @@ financeiroRoutes.get('/reembolsos/vinculos', async (c) => {
     return c.json({ reembolsos: await carregarVinculosReembolso(c.env.SHARE_DB) })
   }
   catch (error) { return errorResponse(c, error) }
+})
+
+
+// Relatório bancário de pagamentos a colaboradores. A folha é a fonte
+// canônica dos seus pagamentos; contas_apagar só complementa o vínculo
+// com o beneficiário, nunca é somada ao lançamento bancário.
+financeiroRoutes.get('/extrato-bancario/pagamentos', async (c) => {
+  try {
+    const acesso = await requireCaixaShareAccess(c)
+    if (acesso) return acesso
+    const inicio = c.req.query('inicio')?.trim()
+    const fim = c.req.query('fim')?.trim()
+    const colaboradorId = c.req.query('colaborador_id')?.trim()
+    const contaId = c.req.query('conta_bancaria_id')?.trim()
+    const tipo = c.req.query('tipo_pagamento')?.trim().toUpperCase()
+    const categoria = c.req.query('categoria')?.trim()
+    const dataValida = (s: string) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false
+      const d = new Date(s + 'T00:00:00Z')
+      return Number.isFinite(d.getTime()) && d.toISOString().slice(0, 10) === s
+    }
+    if ((inicio && !dataValida(inicio)) || (fim && !dataValida(fim)) || (inicio && fim && inicio > fim)) {
+      return c.json({ error: 'periodo_pagamento_invalido' }, 400)
+    }
+    const filtros: string[] = ['NULLIF(TRIM(p.colaborador_id), \'\') IS NOT NULL', 'p.valor_centavos > 0', 'date(p.data_pagamento) IS NOT NULL']
+    const params: unknown[] = [EMPRESA_FOLHA_SHARE]
+    if (inicio) { filtros.push('date(p.data_pagamento) >= date(?)'); params.push(inicio) }
+    if (fim) { filtros.push('date(p.data_pagamento) <= date(?)'); params.push(fim) }
+    if (colaboradorId) { filtros.push('p.colaborador_id = ?'); params.push(colaboradorId) }
+    if (contaId) { filtros.push('p.conta_bancaria_id = ?'); params.push(contaId) }
+    if (tipo) { filtros.push('p.tipo_pagamento = ?'); params.push(tipo) }
+    if (categoria) { filtros.push('p.categoria_nome = ?'); params.push(categoria) }
+    const rows = await listarTodos(c.env.SHARE_DB, `
+      WITH contas_vinculadas AS (
+        SELECT cp.lancamentos_id, cp.colaborador_id, cp.origem_tipo,
+          cp.comprovante_pagamento_url, t.user_id AS tripulante_user_id,
+          ROW_NUMBER() OVER (PARTITION BY cp.lancamentos_id
+            ORDER BY CASE WHEN NULLIF(TRIM(cp.colaborador_id), '') IS NOT NULL OR t.user_id IS NOT NULL THEN 0 ELSE 1 END,
+            CASE WHEN UPPER(COALESCE(cp.origem_tipo,'')) = 'RELATORIO_DESPESA_VIAGEM' THEN 0 ELSE 1 END, cp.id) AS rn
+        FROM contas_apagar cp
+        LEFT JOIN tripulacao t ON t.id = cp.tripulante_id
+        WHERE UPPER(COALESCE(cp.status,'')) = 'PAGO' AND cp.lancamentos_id IS NOT NULL
+          AND cp.movimentos_id IS NULL
+      ), pagamentos AS (
+        SELECT 'folha:' || f.id AS id, 'PAGAMENTO_FOLHA' AS origem_tipo, f.id AS origem_id,
+          f.user_id AS colaborador_id, UPPER(COALESCE(NULLIF(f.rotulo,''),'FOLHA')) AS tipo_pagamento,
+          CASE UPPER(f.rotulo)
+            WHEN 'SALARIO' THEN 'Salário'
+            WHEN 'FERIAS' THEN 'Férias'
+            WHEN '13_P1' THEN '13º salário — 1ª parcela'
+            WHEN '13_P2' THEN '13º salário — 2ª parcela'
+            WHEN 'BENEFICIO' THEN 'Benefícios'
+            WHEN 'HORAS_VOO' THEN 'Horas de voo'
+            WHEN 'EXTRA' THEN 'Extras'
+            WHEN 'RESCISAO' THEN 'Rescisão'
+            WHEN 'ADIANTAMENTO' THEN 'Adiantamento'
+            ELSE 'Folha de pagamento' END AS categoria_nome,
+          'FOLHA' AS grupo_categoria, 'Pagamento de folha' AS descricao,
+          f.valor_centavos, f.data_pagamento, f.conta_pagamento_id AS conta_bancaria_id,
+          f.competencia_ano, f.competencia_mes, NULL AS numero_voo, NULL AS numero_doc,
+          f.comprovante_url, NULL AS lancamento_id
+        FROM pagamentos_folha f
+        WHERE f.empresa_id = ? AND UPPER(f.status) = 'PAGO'
+        UNION ALL
+        SELECT 'lancamento:' || l.id, UPPER(COALESCE(NULLIF(l.origem_tipo,''),cp.origem_tipo,'DESPESA')), l.origem_id,
+          COALESCE(NULLIF(TRIM(l.colaborador_id),''), NULLIF(TRIM(cp.colaborador_id),''), cp.tripulante_user_id),
+          CASE
+            WHEN UPPER(COALESCE(l.origem_tipo,'')) = 'RELATORIO_DESPESA_VIAGEM'
+              OR UPPER(COALESCE(cp.origem_tipo,'')) = 'RELATORIO_DESPESA_VIAGEM' THEN 'REEMBOLSO_DESPESA_VIAGEM'
+            WHEN UPPER(COALESCE(l.origem_tipo,'')) = 'PAGAMENTO_FOLHA' THEN 'FOLHA'
+            ELSE 'OUTRO_PAGAMENTO_COLABORADOR' END,
+          CASE WHEN UPPER(COALESCE(l.origem_tipo,'')) = 'RELATORIO_DESPESA_VIAGEM'
+              OR UPPER(COALESCE(cp.origem_tipo,'')) = 'RELATORIO_DESPESA_VIAGEM' THEN 'Reembolso de despesa de viagem'
+            ELSE COALESCE(NULLIF(l.categoria_nome,''),'Outros pagamentos ao colaborador') END,
+          l.grupo_categoria, l.descricao, l.valor_centavos, l.data_pagamento, l.conta_bancaria_id,
+          NULL, NULL, l.numero_voo, l.numero_doc,
+          COALESCE(NULLIF(l.comprovante_url,''),cp.comprovante_pagamento_url), l.id
+        FROM lancamentos l
+        LEFT JOIN contas_vinculadas cp ON cp.lancamentos_id = l.id AND cp.rn = 1
+        WHERE UPPER(l.tipo_caixa) = 'SHARE' AND UPPER(l.fluxo) IN ('SAIDA','DESPESA','SAIDA REEMBOLSO')
+          AND UPPER(l.status) = 'PAGO' AND COALESCE(l.pago_diretamente,0) = 0
+          AND NOT (UPPER(COALESCE(l.origem_tipo,'')) = 'PAGAMENTO_FOLHA'
+            AND EXISTS (SELECT 1 FROM pagamentos_folha f WHERE f.id = l.origem_id))
+      )
+      SELECT p.*, 'PAGO' AS status, 'SAIDA' AS fluxo, 'SHARE' AS tipo_caixa,
+        COALESCE(NULLIF(TRIM(u.nome_exibicao),''), NULLIF(TRIM(u.nome_completo),''), 'Colaborador') AS colaborador_nome,
+        cb.banco AS banco_pagamento_nome
+      FROM pagamentos p
+      JOIN contas_bancarias cb ON cb.id = p.conta_bancaria_id AND UPPER(cb.tipo_caixa) = 'SHARE'
+      LEFT JOIN user_profiles u ON u.id = p.colaborador_id
+      WHERE ${filtros.join(' AND ')}
+      ORDER BY date(p.data_pagamento) DESC, p.id DESC
+    `, ...params)
+    const porTipo = new Map<string, { tipo_pagamento: string; quantidade: number; total_centavos: number }>()
+    const porColaborador = new Map<string, { colaborador_id: string; colaborador_nome: string; quantidade: number; total_centavos: number }>()
+    let totalCentavos = 0
+    const pagamentos = rows.map(row => {
+      const valor = Number(row.valor_centavos)
+      totalCentavos += valor
+      const chave = String(row.tipo_pagamento)
+      const grupo = porTipo.get(chave) ?? { tipo_pagamento: chave, quantidade: 0, total_centavos: 0 }
+      grupo.quantidade++
+      grupo.total_centavos += valor
+      porTipo.set(chave, grupo)
+      const id = String(row.colaborador_id)
+      const colaborador = porColaborador.get(id) ?? { colaborador_id: id, colaborador_nome: String(row.colaborador_nome), quantidade: 0, total_centavos: 0 }
+      colaborador.quantidade++
+      colaborador.total_centavos += valor
+      porColaborador.set(id, colaborador)
+      return { ...row, valor_centavos: valor, valor: valor / 100 }
+    })
+    return c.json({ pagamentos, resumo: {
+      quantidade: pagamentos.length, total_centavos: totalCentavos, total: totalCentavos / 100,
+      por_tipo: [...porTipo.values()], por_colaborador: [...porColaborador.values()],
+    } })
+  } catch (error) { return errorResponse(c, error) }
 })
 
 financeiroRoutes.get('/lancamentos', async (c) => {
