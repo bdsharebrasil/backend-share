@@ -130,10 +130,10 @@ function holeriteEfetivo(item: RegistrarPagamentoFolha['itens'][number], payload
 
 /** Só reutiliza documento já persistido para a mesma rubrica, valor e competência.
  * Nunca aceita uma leitura ou arquivo diferente como se fosse o documento anterior. */
-function mesmoHoleriteSalvo(row: PagamentoAtual, item: RegistrarPagamentoFolha['itens'][number], holerite: HoleritePagamentoFolha) {
+function mesmoHoleriteSalvo(row: PagamentoAtual, item: RegistrarPagamentoFolha['itens'][number], holerite: HoleritePagamentoFolha, ignorarValor = false) {
   if (!holerite.url || !holerite.dados || !row.holerite_dados_json || row.status === 'CANCELADO'
     || row.rotulo !== item.rotulo || row.tipo_pagamento !== item.tipo_pagamento
-    || Number(row.valor_centavos) !== item.valor_centavos || row.holerite_url !== holerite.url) return false
+    || (!ignorarValor && Number(row.valor_centavos) !== item.valor_centavos) || row.holerite_url !== holerite.url) return false
   try {
     return JSON.stringify(validarHolerite(JSON.parse(row.holerite_dados_json))) === JSON.stringify(holerite.dados)
   } catch { return false }
@@ -252,7 +252,9 @@ pagamentosFolhaRoutes.get('/pagamentos-folha', async (c) => {
 pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
   const acesso = await autorizar(c)
   if ('resposta' in acesso) return acesso.resposta
-  const validacao = validarRegistroPagamentoFolha(await c.req.json().catch(() => null))
+  const raw = await c.req.json().catch(() => null)
+  const corrigindoPago = c.req.query('corrigir_pago') === '1'
+  const validacao = validarRegistroPagamentoFolha(raw, corrigindoPago)
   if ('erro' in validacao) return erro(c, validacao.erro, 400)
   const payload = validacao.valor
   const db = c.env.SHARE_DB
@@ -270,6 +272,74 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     if (rotuloSolicitado && (!ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha) || payload.itens.length !== 1 || payload.itens[0].rotulo !== rotuloSolicitado)) return erro(c, 'rotulo_pagamento_invalido', 400)
     const rotulo = rotuloSolicitado as RotuloPagamentoFolha | undefined
     const atuais = (await carregarAtuais(db, contexto.empresaId, payload)).filter(row => !rotulo || row.rotulo === rotulo)
+    if (corrigindoPago) {
+      if (!rotulo || payload.status_pagamento !== 'PAGO' || payload.itens.length !== 1) return erro(c, 'correcao_exige_pagamento_individual_pago', 400)
+      const motivo = typeof raw?.motivo_correcao === 'string' ? raw.motivo_correcao.trim() : ''
+      if (!motivo || motivo.length > 1000) return erro(c, 'motivo_correcao_obrigatorio', 400)
+      if (typeof raw?.pagamento_id !== 'string' || !Object.prototype.hasOwnProperty.call(raw, 'versao_pagamento')
+        || (raw.versao_pagamento !== null && typeof raw.versao_pagamento !== 'string')) return erro(c, 'versao_pagamento_obrigatoria', 400)
+      const row = atuais.find(p => p.id === raw.pagamento_id)
+      if (!row || row.status !== 'PAGO' || row.lancamento_status !== 'PAGO') return erro(c, 'pagamento_pago_nao_encontrado', 409)
+      const item = payload.itens[0]
+      const holerite = holeriteEfetivo(item, payload)
+      const preservado = mesmoHoleriteSalvo(row, item, holerite, true)
+      // Uma correção do valor efetivamente pago não reescreve o líquido do documento.
+      // Documento novo exige leitura válida, competência, rubrica e valor compatíveis.
+      const semLeituraAnterior = !row.holerite_dados_json && !holerite.dados && row.holerite_url === holerite.url
+      if (!preservado && !semLeituraAnterior) {
+        if (!holerite.url || !holerite.dados) return erro(c, 'substituicao_holerite_exige_leitura', 400)
+        if (holerite.dados.totalLiquidoCentavos !== item.valor_centavos) return erro(c, 'liquido_ou_destino_divergente_do_holerite', 400)
+        if (!identidadeHoleriteCorresponde(holerite.dados, contexto.colaborador)) return erro(c, 'holerite_de_outro_colaborador', 409)
+        if (!await empresaDoHoleriteCorresponde(db, contexto.empresaId, holerite.dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
+      }
+      const chave = itemKey(payload.idempotency_key, contexto.empresaId, rotulo)
+      const documentos = payload.comprovantes === null ? urlsComprovantes(row.comprovantes_json) : payload.comprovantes.map(d => d.url).sort()
+      const dadosJson = preservado || semLeituraAnterior ? row.holerite_dados_json : JSON.stringify(holerite.dados)
+      const prevista = payload.data_prevista || row.data_prevista
+      const depois = { valor_centavos: item.valor_centavos, data_prevista: prevista, data_pagamento: payload.data_pagamento,
+        conta_pagamento_id: payload.conta_pagamento_id, observacoes: payload.observacoes, holerite_url: holerite.url,
+        holerite_dados_json: dadosJson, comprovante_url: payload.comprovante_url, comprovantes: documentos }
+      const resposta = async () => c.json({ ok: true, pagamentos: (await db.prepare(queryPagamentos(contexto.empresaId,payload.ano,payload.mes)).bind(contexto.empresaId,payload.ano,payload.mes).all()).results ?? [] })
+      const anterior = { valor_centavos: Number(row.valor_centavos), data_prevista: row.data_prevista, data_pagamento: row.data_pagamento,
+        conta_pagamento_id: row.conta_pagamento_id, observacoes: row.observacoes, holerite_url: row.holerite_url,
+        holerite_dados_json: row.holerite_dados_json, comprovante_url: row.comprovante_url, comprovantes: urlsComprovantes(row.comprovantes_json) }
+      if (row.idempotency_key === chave && JSON.stringify(anterior) === JSON.stringify(depois)) return resposta()
+      if (row.idempotency_key !== raw.versao_pagamento || row.idempotency_key === chave) return erro(c, 'pagamento_alterado_recarregue_a_folha', 409)
+      if (await idempotencyConflitante(db, [chave], contexto.empresaId, payload)) return erro(c, 'idempotency_key_reutilizada', 409)
+
+      // O Caixa Share normalmente é espelho da folha. Um lançamento físico
+      // legado pode ter outras conciliações: não alterar silenciosamente.
+      const vinculo = await db.prepare("SELECT id FROM lancamentos WHERE upper(origem_tipo)='PAGAMENTO_FOLHA' AND origem_id=? AND upper(COALESCE(status,''))<>'CANCELADO' LIMIT 1").bind(row.id).first()
+      if (vinculo) return erro(c, 'pagamento_possui_lancamento_financeiro_vinculado', 409)
+      const parcela = parcelaDecimoTerceiro(rotulo)
+      const comandos: D1PreparedStatement[] = [
+        db.prepare(`SELECT CASE WHEN EXISTS (SELECT 1 FROM pagamentos_folha p JOIN lancamentos_financeiros_rh l
+          ON l.origem_tipo='PAGAMENTO_FOLHA' AND l.origem_id=p.id
+          WHERE p.id=? AND p.empresa_id=? AND p.user_id=? AND p.status='PAGO' AND l.status='PAGO'
+          AND p.idempotency_key IS ? AND p.valor_centavos=? AND p.holerite_url IS ? AND p.holerite_dados_json IS ?)
+          AND NOT EXISTS (SELECT 1 FROM lancamentos WHERE upper(origem_tipo)='PAGAMENTO_FOLHA' AND origem_id=? AND upper(COALESCE(status,''))<>'CANCELADO')
+          THEN 1 ELSE json('pagamento_concorrente') END`).bind(row.id,contexto.empresaId,payload.user_id,row.idempotency_key,row.valor_centavos,row.holerite_url,row.holerite_dados_json,row.id),
+      ]
+      if (parcela) comandos.push(db.prepare(`SELECT CASE WHEN EXISTS (SELECT 1 FROM decimo_terceiro WHERE empresa_id=? AND user_id=? AND ano=? AND parcela=? AND status='PAGO') THEN 1 ELSE json('pagamento_concorrente') END`).bind(contexto.empresaId,payload.user_id,payload.ano,parcela))
+      comandos.push(
+        db.prepare(`INSERT INTO pagamentos_folha_correcoes (id,pagamento_id,empresa_id,corrigido_por,motivo,antes_json,depois_json)
+          VALUES (?,?,?,?,?,?,?)`).bind(crypto.randomUUID(),row.id,contexto.empresaId,acesso.userId,motivo,JSON.stringify(anterior),JSON.stringify(depois)),
+        db.prepare(`UPDATE pagamentos_folha SET valor_centavos=?,data_prevista=?,data_pagamento=?,conta_pagamento_id=?,observacoes=?,
+          holerite_url=?,holerite_dados_json=?,comprovante_url=?,idempotency_key=?,atualizado_em=CURRENT_TIMESTAMP WHERE id=?`)
+          .bind(item.valor_centavos,prevista,payload.data_pagamento,payload.conta_pagamento_id,payload.observacoes,holerite.url,dadosJson,payload.comprovante_url,chave,row.id),
+        db.prepare(`UPDATE lancamentos_financeiros_rh SET valor_centavos=?,data_vencimento=?,data_pagamento=?,conta_pagamento_id=?,idempotency_key=?,atualizado_em=CURRENT_TIMESTAMP
+          WHERE origem_tipo='PAGAMENTO_FOLHA' AND origem_id=? AND empresa_id=?`)
+          .bind(item.valor_centavos,prevista,payload.data_pagamento,payload.conta_pagamento_id,chave,row.id,contexto.empresaId),
+      )
+      if (payload.comprovantes !== null && JSON.stringify(documentos) !== JSON.stringify(anterior.comprovantes)) {
+        comandos.push(db.prepare('DELETE FROM pagamentos_folha_comprovantes WHERE pagamento_id=?').bind(row.id))
+        for (const url of documentos) comandos.push(db.prepare('INSERT INTO pagamentos_folha_comprovantes (id,pagamento_id,url,criado_por) VALUES (?,?,?,?)').bind(crypto.randomUUID(),row.id,url,acesso.userId))
+      }
+      if (parcela) comandos.push(db.prepare(`UPDATE decimo_terceiro SET valor_liquido_centavos=?,data_pagamento=?,atualizado_em=CURRENT_TIMESTAMP
+        WHERE empresa_id=? AND user_id=? AND ano=? AND parcela=? AND status='PAGO'`).bind(item.valor_centavos,payload.data_pagamento,contexto.empresaId,payload.user_id,payload.ano,parcela))
+      await db.batch(comandos)
+      return resposta()
+    }
     const documentosPreservados = new Map<RotuloPagamentoFolha, PagamentoAtual>()
     for (const item of payload.itens) {
       const holerite = holeriteEfetivo(item, payload)
@@ -552,7 +622,9 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/anexos', async (c) => {
     const rotuloSolicitado = String(form.get('rotulo') ?? '')
     if (rotuloSolicitado && !ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha)) return erro(c, 'rotulo_pagamento_invalido', 400)
     const atuais = (await carregarAtuais(c.env.SHARE_DB, contexto.empresaId, { user_id: userId, ano, mes })).filter(row => !rotuloSolicitado || row.rotulo === rotuloSolicitado)
-    if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
+    if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
+      if (form.get('corrigir_pago') !== '1' || !rotuloSolicitado || !await usuarioPodeAcessarCaixaShare(c.env.SHARE_DB, acesso.userId)) return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
+    }
     const bytes = await file.arrayBuffer()
     if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
     const key = `financeiro/pagamentos-folha/${contexto.empresaId}/${ano}/${String(mes).padStart(2, '0')}/${userId}/${tipo}/${crypto.randomUUID()}.${extensao}`

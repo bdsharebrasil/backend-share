@@ -478,3 +478,29 @@ test('baixa de salário já cadastrado preserva holerite mesmo quando cadastro d
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,1)
   }finally{sqlite.close()}
 })
+
+test('correção explícita de folha paga mantém ID, autoria, holerite e saída única; audita e rejeita concorrência',async()=>{
+  const {sqlite,app,env,post}=banco()
+  try {
+    sqlite.exec('CREATE TABLE lancamentos(id TEXT, origem_tipo TEXT, origem_id TEXT, status TEXT)')
+    sqlite.exec(readFileSync(new URL('../migrations/20261209_pagamentos_folha_correcoes.sql',import.meta.url),'utf8'))
+    assert.equal((await post(payload({status_pagamento:'PAGO',data_pagamento:'2026-12-04',conta_pagamento_id:'banco'}))).status,200)
+    const antes=sqlite.prepare('SELECT * FROM pagamentos_folha').get()
+    const corrigir=payload({status_pagamento:'PAGO',data_pagamento:'2026-12-08',conta_pagamento_id:'banco',idempotency_key:'corrigir',pagamento_id:antes.id,versao_pagamento:antes.idempotency_key,motivo_correcao:'Data e valor efetivos',itens:[{rotulo:'SALARIO',tipo_pagamento:'SALARIO',valor_centavos:440000}]})
+    const enviar=(body,actor='admin')=>app.request('/pagamentos-folha?rotulo=SALARIO&corrigir_pago=1',{method:'POST',headers:{authorization:'Bearer teste','content-type':'application/json','x-actor':actor},body:JSON.stringify(body)},env)
+    assert.equal((await enviar(corrigir,'rh')).status,403)
+    assert.equal((await enviar({...corrigir,motivo_correcao:''})).status,400)
+    const res=await enviar(corrigir);assert.equal(res.status,200,await res.text())
+    const depois=sqlite.prepare('SELECT * FROM pagamentos_folha').get()
+    assert.equal(depois.id,antes.id);assert.equal(depois.status,'PAGO')
+    assert.equal(depois.holerite_dados_json,antes.holerite_dados_json)
+    assert.equal(depois.aprovado_em,antes.aprovado_em)
+    assert.equal(depois.valor_centavos,440000)
+    const rh=sqlite.prepare('SELECT * FROM lancamentos_financeiros_rh').get()
+    assert.equal(rh.valor_centavos,440000);assert.equal(rh.data_pagamento,'2026-12-08')
+    assert.equal((await enviar(corrigir)).status,200)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM pagamentos_folha_correcoes').get().n,1)
+    assert.equal((await enviar({...corrigir,idempotency_key:'outra',data_pagamento:'2026-12-09'})).status,409)
+    assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos_financeiros_rh').get().n,1)
+  }finally{sqlite.close()}
+})
