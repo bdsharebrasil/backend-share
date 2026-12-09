@@ -134,13 +134,14 @@ function primeiroDiaCompetencia(ano: number, mes: number) {
 
 // Executada dentro do mesmo batch das alterações: uma baixa concorrente não
 // pode ser desfeita nem permitir inclusão/exclusão parcial da competência.
-function guardarCompetenciaAberta(db: D1Database, empresaId: string, payload: Pick<RegistrarPagamentoFolha,'user_id'|'ano'|'mes'>) {
+function guardarCompetenciaAberta(db: D1Database, empresaId: string, payload: Pick<RegistrarPagamentoFolha,'user_id'|'ano'|'mes'>, rotulo?: RotuloPagamentoFolha) {
   return db.prepare(`SELECT CASE WHEN NOT EXISTS (
     SELECT 1 FROM pagamentos_folha p LEFT JOIN lancamentos_financeiros_rh l
       ON l.origem_tipo='PAGAMENTO_FOLHA' AND l.origem_id=p.id
     WHERE p.empresa_id=? AND p.user_id=? AND p.competencia_ano=? AND p.competencia_mes=?
       AND (p.status='PAGO' OR l.status='PAGO')
-  ) THEN 1 ELSE json('pagamento_concorrente') END`).bind(empresaId,payload.user_id,payload.ano,payload.mes)
+      AND (? IS NULL OR p.rotulo = ?)
+  ) THEN 1 ELSE json('pagamento_concorrente') END`).bind(empresaId,payload.user_id,payload.ano,payload.mes,rotulo ?? null,rotulo ?? null)
 }
 
 async function verificarContaPagamento(db: D1Database, contaId: string | null): Promise<boolean> {
@@ -262,7 +263,10 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
       if (dados && !await empresaDoHoleriteCorresponde(db, contexto.empresaId, dados.cnpj)) return erro(c, 'holerite_de_outra_empresa', 409)
     }
 
-    const atuais = await carregarAtuais(db, contexto.empresaId, payload)
+    const rotuloSolicitado = c.req.query('rotulo')
+    if (rotuloSolicitado && (!ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha) || payload.itens.length !== 1 || payload.itens[0].rotulo !== rotuloSolicitado)) return erro(c, 'rotulo_pagamento_invalido', 400)
+    const rotulo = rotuloSolicitado as RotuloPagamentoFolha | undefined
+    const atuais = (await carregarAtuais(db, contexto.empresaId, payload)).filter(row => !rotulo || row.rotulo === rotulo)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) {
       const ativos = atuais.filter(row=>row.status !== 'CANCELADO')
       const replay = payload.status_pagamento === 'PAGO' && ativos.length === payload.itens.length && payload.itens.every(item=>ativos.some(row=>
@@ -290,7 +294,7 @@ pagamentosFolhaRoutes.post('/pagamentos-folha', async (c) => {
     const keys = payload.itens.map((item) => itemKey(payload.idempotency_key, contexto.empresaId, item.rotulo))
     if (await idempotencyConflitante(db, keys, contexto.empresaId, payload)) return erro(c, 'idempotency_key_reutilizada', 409)
 
-    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,payload)]
+    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,payload,rotulo)]
     const removidos = atuais.filter((row) => row.rotulo && ROTULOS.has(row.rotulo) && !novosRotulos.has(row.rotulo))
     const rotulos13Removidos = removidos.map((row) => row.rotulo && parcelaDecimoTerceiro(row.rotulo)).filter((parcela): parcela is 'PRIMEIRA' | 'SEGUNDA' => Boolean(parcela))
     if (rotulos13Removidos.length) {
@@ -426,7 +430,10 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
   try {
     const contexto = await validarColaboradorAtivo(db, userId, acesso.userId, c.req.query('empresa_id'))
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
-    const atuais = await carregarAtuais(db, contexto.empresaId, { user_id: userId, ano, mes })
+    const rotuloSolicitado = c.req.query('rotulo')
+    if (rotuloSolicitado && !ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha)) return erro(c, 'rotulo_pagamento_invalido', 400)
+    const rotulo = rotuloSolicitado as RotuloPagamentoFolha | undefined
+    const atuais = (await carregarAtuais(db, contexto.empresaId, { user_id: userId, ano, mes })).filter(row => !rotulo || row.rotulo === rotulo)
     if (!atuais.length) return erro(c, 'pagamentos_nao_encontrados', 404)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) return erro(c, 'pagamento_ja_pago_nao_pode_ser_excluido', 409)
 
@@ -438,7 +445,7 @@ pagamentosFolhaRoutes.delete('/pagamentos-folha', async (c) => {
       if ((decimos.results ?? []).some((row) => String(row.status).toUpperCase() === 'PAGO')) return erro(c, 'decimo_terceiro_ja_pago_nao_pode_ser_excluido', 409)
     }
 
-    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,{user_id:userId,ano,mes})]
+    const statements: D1PreparedStatement[] = [guardarCompetenciaAberta(db,contexto.empresaId,{user_id:userId,ano,mes},rotulo)]
     for (const row of atuais) {
       statements.push(db.prepare(`UPDATE lancamentos_financeiros_rh SET status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE origem_tipo = 'PAGAMENTO_FOLHA' AND origem_id = ? AND status <> 'PAGO'`).bind(row.id))
@@ -511,7 +518,9 @@ pagamentosFolhaRoutes.post('/pagamentos-folha/anexos', async (c) => {
     if (file.size < 1 || file.size > TAMANHO_MAXIMO_ANEXO) return erro(c, 'tamanho_de_anexo_invalido', 413)
     const contexto = await validarColaboradorAtivo(c.env.SHARE_DB, userId, acesso.userId, String(form.get('empresa_id') || '').trim())
     if (!contexto) return erro(c, 'colaborador_ou_empresa_nao_encontrado', 404)
-    const atuais = await carregarAtuais(c.env.SHARE_DB, contexto.empresaId, { user_id: userId, ano, mes })
+    const rotuloSolicitado = String(form.get('rotulo') ?? '')
+    if (rotuloSolicitado && !ROTULOS.has(rotuloSolicitado as RotuloPagamentoFolha)) return erro(c, 'rotulo_pagamento_invalido', 400)
+    const atuais = (await carregarAtuais(c.env.SHARE_DB, contexto.empresaId, { user_id: userId, ano, mes })).filter(row => !rotuloSolicitado || row.rotulo === rotuloSolicitado)
     if (atuais.some((row) => String(row.status).toUpperCase() === 'PAGO' || String(row.lancamento_status).toUpperCase() === 'PAGO')) return erro(c, 'pagamento_ja_pago_nao_pode_ser_alterado', 409)
     const bytes = await file.arrayBuffer()
     if (!assinaturaDeArquivoValida(file.type, bytes)) return erro(c, 'conteudo_de_anexo_invalido', 415)
