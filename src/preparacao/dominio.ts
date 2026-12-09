@@ -90,7 +90,12 @@ export function cafeDaManha(value: unknown) {
 export function resumo(dados: Preparacao) {
   const linhas: any[]=[];
   for(const secao of SECOES)for(const i of secao.itens)linhas.push({grupo:secao.segmento,secao:secao.titulo,item:i.label,...dados.itens[i.id]});
-  for(const e of dados.escalas)for(const s of e.servicos)linhas.push({grupo:'tripulacao',secao:e.icao,item:TIPOS_SERVICO.find(t=>t.id===s.tipo)?.nome,...s});
+  for(const e of dados.escalas)for(const s of e.servicos){
+    // Serviço de combustível sem solicitação é opcional. A conferência de origem
+    // continua sendo representada pelo item obrigatório "abastecimento".
+    if(s.tipo==='COMBUSTIVEL' && s.estado==='PENDENTE' && !s.cadastro_id && !s.observacao?.trim() && !s.dados?.nome_fornecedor)continue;
+    linhas.push({grupo:'tripulacao',secao:e.icao,item:TIPOS_SERVICO.find(t=>t.id===s.tipo)?.nome,...s});
+  }
   for(const e of dados.escalas)for(const s of e.servicos)if(s.tipo==='HOTEL'&&s.estado==='CONCLUIDO'&&!['INCLUIDO','A_PARTE','NAO_OFERECE'].includes(s.dados.cafe_estado))linhas.push({grupo:'tripulacao',secao:e.icao,item:'Café da manhã: condição a confirmar',estado:'PENDENTE',observacao:'Confirmar se o café está incluído, é cobrado à parte ou não é oferecido.'});
   // Óleo omitido é uma pendência visível, nunca um impedimento à conclusão.
   if(!dados.nivel_oleo.trim())linhas.push({grupo:'aeronave',secao:'Check externo',item:'Nível de óleo',estado:'PENDENTE',observacao:''});

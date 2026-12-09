@@ -142,3 +142,17 @@ test('trechos incompletos continuam armazenados e não entram na contagem de pen
   assert.equal(saved.body.resumo.linhas.some(l=>l.secao==='Roteiro'),false);
  }finally{t.close();}
 });
+
+test('abastecimento opcional sem solicitação não gera pendência, mas origem continua no checklist',async()=>{
+ const t=setup();try{
+  let r=(await t.call('GET')).body;
+  assert.equal(r.resumo.linhas.filter(l=>l.tipo==='COMBUSTIVEL').length,0);
+  assert.ok(r.resumo.linhas.some(l=>l.item==='Abastecimento verificado'&&l.estado==='PENDENTE'));
+  const destino=r.dados.escalas[1].servicos.find(s=>s.tipo==='COMBUSTIVEL');
+  destino.cadastro_id='f1'; destino.estado='EM_ANDAMENTO';
+  r=(await t.call('POST','',{versao:r.versao,dados:r.dados})).body;
+  assert.ok(r.resumo.linhas.some(l=>l.id==='e2:COMBUSTIVEL'&&l.estado==='EM_ANDAMENTO'));
+  assert.equal(r.dados.itens.abastecimento.estado,'PENDENTE');
+  assert.equal(t.db.prepare('SELECT count(*) n FROM abastecimentos').get().n,0);
+ }finally{t.close();}
+});
