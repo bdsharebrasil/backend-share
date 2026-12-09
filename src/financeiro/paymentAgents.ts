@@ -177,6 +177,7 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     const voo = await db.prepare(`SELECT s.id FROM solicitacoes_reserva_voo s
       WHERE s.id = ? AND s.numero_voo = ? AND s.aeronave_id = ? AND s.cliente_id = ?
       AND COALESCE(TRIM(s.socio_id), '') = '' AND s.solicitacao_origem_id IS NULL
+      AND s.excluida_em IS NULL AND lower(trim(COALESCE(s.status, ''))) NOT IN ('excluida', 'cancelada', 'reprovada')
       AND NOT EXISTS (SELECT 1 FROM holdings h WHERE h.id = s.cliente_id)`)
       .bind(input.solicitacao_relatorio_id, input.numero_voo, aeronaveId, titular.cliente_id).first<{ id: string }>()
     if (!voo) throw new Error('adiantamento_share_voo_incompativel')

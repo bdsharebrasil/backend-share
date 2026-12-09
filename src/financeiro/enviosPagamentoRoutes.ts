@@ -188,7 +188,28 @@ enviosPagamentoRoutes.get('/envios-pagamento/opcoes', async (c) => {
     read('SELECT id, COALESCE(apelido, nome_completo) AS label FROM fornecedores_favoritos ORDER BY label'),
     read('SELECT * FROM fornecedores_combustivel ORDER BY nome_cidade, nome_fornecedor'),
     read('SELECT id, matricula_registro, fabricante, modelo FROM aeronave ORDER BY matricula_registro'),
-    read("SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino, (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(s3.id) END FROM solicitacoes_reserva_voo s3 WHERE s3.numero_voo = s.numero_voo AND s3.aeronave_id = s.aeronave_id AND s3.solicitacao_origem_id IS NULL) AS solicitacao_relatorio_id, s.cliente_id, s.socio_id FROM solicitacoes_reserva_voo s WHERE NULLIF(TRIM(s.numero_voo), '') IS NOT NULL AND s.id = (SELECT s2.id FROM solicitacoes_reserva_voo s2 WHERE s2.numero_voo = s.numero_voo AND s2.aeronave_id = s.aeronave_id ORDER BY date(s2.data_agendada) DESC, s2.id DESC LIMIT 1) ORDER BY date(s.data_agendada) DESC, s.numero_voo"),
+    read(`WITH voos_validos AS (
+      SELECT s.*, raiz.id AS raiz_id, raiz.cliente_id AS titular_cliente_id, raiz.socio_id AS titular_socio_id
+      FROM solicitacoes_reserva_voo s
+      JOIN solicitacoes_reserva_voo raiz ON raiz.id = COALESCE(s.solicitacao_origem_id, s.id)
+      WHERE s.excluida_em IS NULL AND raiz.excluida_em IS NULL
+        AND raiz.solicitacao_origem_id IS NULL
+        AND lower(trim(COALESCE(s.status, ''))) NOT IN ('excluida', 'cancelada', 'reprovada')
+        AND lower(trim(COALESCE(raiz.status, ''))) NOT IN ('excluida', 'cancelada', 'reprovada')
+        AND NULLIF(TRIM(s.numero_voo), '') IS NOT NULL
+        AND s.numero_voo = raiz.numero_voo AND s.aeronave_id = raiz.aeronave_id
+    ), voos_ordenados AS (
+      SELECT v.*, ROW_NUMBER() OVER (
+        PARTITION BY v.numero_voo, v.aeronave_id ORDER BY date(v.data_agendada) DESC, v.id DESC
+      ) AS ordem
+      FROM voos_validos v
+    )
+    SELECT s.numero_voo, s.data_agendada AS ultima_data, s.aeronave_id, s.origem, s.destino,
+      (SELECT CASE WHEN COUNT(DISTINCT v.raiz_id) = 1 THEN MAX(v.raiz_id) END
+        FROM voos_validos v WHERE v.numero_voo = s.numero_voo AND v.aeronave_id = s.aeronave_id) AS solicitacao_relatorio_id,
+      s.titular_cliente_id AS cliente_id, s.titular_socio_id AS socio_id
+    FROM voos_ordenados s WHERE s.ordem = 1
+    ORDER BY date(s.data_agendada) DESC, s.numero_voo`),
     read('SELECT id, nome, grupo_categoria, tipo FROM categoria_movimentacao_share ORDER BY nome'),
     read('SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM categoria_movimentacao_cliente ORDER BY nome'),
   ])
