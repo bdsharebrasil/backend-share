@@ -1781,7 +1781,7 @@ app.get('/api/interno/agendamento', async c => {
             ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status = 'encerrada') AS jornadas_encerradas,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status <> 'encerrada') AS jornadas_abertas,
-        (SELECT COALESCE(j.horario_apresentacao, j.horario_acionamento) FROM jornadas_voo j
+        (SELECT COALESCE(j.horario_apresentacao, j.horario_acionamento, j.horario_decolagem, j.horario_pouso, j.criado_em) FROM jornadas_voo j
           WHERE j.solicitacao_id = s.id AND j.jornada_principal_id IS NULL
             AND lower(trim(j.status)) NOT IN ('encerrada', 'cancelada')
           ORDER BY j.numero_jornada DESC, j.criado_em DESC, j.id DESC LIMIT 1) AS jornada_ativa_inicio,
