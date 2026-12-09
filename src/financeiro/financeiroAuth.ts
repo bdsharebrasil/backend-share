@@ -190,7 +190,7 @@ export async function autorizarRequisicaoFinanceira(
   // anexo exigem vínculo ao relatório ou papel financeiro antes de ler o R2.
   if (usuarioPodeConsultarRelatorio(path, method)) {
     const recurso = path.match(/^\/relatorios-despesa-viagem\/([^/]+)(?:\/pdf|\/anexos(?:-tripulante|-rejeicao)?\/[^/]+\/arquivo)?$/)
-    if (recurso && !['opcoes', 'minhas', 'meus-voos'].includes(recurso[1])) {
+    if (recurso && !['opcoes', 'minhas', 'meus-voos', 'despesas-share'].includes(recurso[1])) {
       let relatorioId: string
       try { relatorioId = decodeURIComponent(recurso[1]) } catch { return { autorizado: false, status: 403 } }
       if (!await usuarioPodeAcessarRelatorio(c.env.SHARE_DB, userId, relatorioId)) return { autorizado: false, status: 403 }
