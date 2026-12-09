@@ -56,7 +56,7 @@ function dataISOValida(valor: unknown): valor is string {
   return Number.isFinite(data.getTime()) && data.toISOString().slice(0, 10) === valor
 }
 
-export function validarRegistroPagamentoFolha(input: unknown): { valor: RegistrarPagamentoFolha } | { erro: string } {
+export function validarRegistroPagamentoFolha(input: unknown, corrigindoPago = false): { valor: RegistrarPagamentoFolha } | { erro: string } {
   if (!input || typeof input !== 'object' || Array.isArray(input)) return { erro: 'payload_invalido' }
   const body = input as Record<string, unknown>
   const userId = typeof body.user_id === 'string' ? body.user_id.trim() : ''
@@ -98,7 +98,7 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
       }
       catch { return { erro: 'campo_texto_invalido' } }
       if (dados && (!url || dados.ano !== ano || dados.mes !== mes)) return { erro: 'holerite_competencia_incompativel' }
-      if (dados && (dados.rotuloPagamento !== rotulo || dados.totalLiquidoCentavos !== valor)) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
+      if (dados && (dados.rotuloPagamento !== rotulo || (!corrigindoPago && dados.totalLiquidoCentavos !== valor))) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
       holerite = { url, dados }
     }
     itens.push({ rotulo: rotulo as RotuloPagamentoFolha, tipo_pagamento: TIPO_POR_ROTULO[rotulo as RotuloPagamentoFolha], valor_centavos: valor, ...(holerite ? { holerite } : {}) })
@@ -130,7 +130,7 @@ export function validarRegistroPagamentoFolha(input: unknown): { valor: Registra
     if (status === 'PAGO' && (!body.data_pagamento || !contaId)) return { erro: 'data_e_conta_obrigatorias_para_pagamento' }
     const holerite = body.holerite_dados == null ? null : validarHolerite(body.holerite_dados)
     if (holerite && (!holeriteUrl || holerite.ano !== ano || holerite.mes !== mes)) return { erro: 'holerite_competencia_incompativel' }
-    if (holerite && !itens.some(item=>item.rotulo===holerite.rotuloPagamento && item.valor_centavos===holerite.totalLiquidoCentavos)) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
+    if (holerite && !itens.some(item=>item.rotulo===holerite.rotuloPagamento && (corrigindoPago || item.valor_centavos===holerite.totalLiquidoCentavos))) return { erro: 'liquido_ou_destino_divergente_do_holerite' }
     return {
       valor: {
         user_id: userId,
