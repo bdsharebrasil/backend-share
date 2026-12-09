@@ -1,6 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
+import { loadSchema } from '../src/financeiro/FinanceiroKernel.ts'
 import { carregarBalancoOperacional } from '../src/financeiro/balancoOperacional.ts'
 
 function d1(sqlite) {
@@ -50,5 +51,28 @@ test('cota inativa não participa do compartilhamento; IDs de cotistas históric
     const result = await carregarBalancoOperacional(d1(sqlite), new Map([['cotista_aeronave', new Set(columns)]]), 'jpk')
     assert.equal(result.cotistas.find((c) => c.id === 'a').percentualSociedade, 100)
     assert.equal(result.cotistas.find((c) => c.id === 'b').percentualSociedade, null)
+  } finally { sqlite.close() }
+})
+
+test('schema real do dashboard habilita relatórios e médias por categoria sem misturar aeronaves ou períodos', async () => {
+  const sqlite = new DatabaseSync(':memory:')
+  try {
+    sqlite.exec(`CREATE TABLE relatorio_despesa_viagem (
+      id TEXT PRIMARY KEY, aeronave_id TEXT, data_inicio TEXT, total_valor REAL,
+      cliente_id TEXT, socio_id TEXT, status TEXT, despesas TEXT);`)
+    const inserir = sqlite.prepare('INSERT INTO relatorio_despesa_viagem VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+    const itens = JSON.stringify([{categoria:'Hospedagem',valor:400.25},{categoria:'Alimentação',valor:182.20}])
+    inserir.run('r1','av1','2026-12-01',582.45,'cliente1',null,'APROVADO',itens)
+    inserir.run('r2','av1','2026-12-03',582.45,'cliente1',null,'APROVADO',itens)
+    inserir.run('r3','av2','2026-12-03',582.45,'cliente1',null,'APROVADO',itens)
+    inserir.run('r4','av1','2026-11-01',582.45,'cliente1',null,'APROVADO',itens)
+    inserir.run('r5','av1','2026-12-03',582.45,'cliente1',null,'RASCUNHO',itens)
+    const db = d1(sqlite)
+    const schema = await loadSchema(db)
+    assert.ok(schema.get('relatorio_despesa_viagem')?.has('despesas'))
+    const result = await carregarBalancoOperacional(db, schema, 'av1', '2026-12-01', '2026-12-31')
+    assert.equal(result.fontes.viagens, true)
+    assert.deepEqual(result.viagens.map(r=>r.id), ['r1','r2'])
+    assert.deepEqual(result.viagens[0].categoriasCentavos, {Hospedagem:40025,Alimentação:18220})
   } finally { sqlite.close() }
 })
