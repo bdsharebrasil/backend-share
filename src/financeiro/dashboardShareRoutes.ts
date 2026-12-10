@@ -60,7 +60,9 @@ function statusFinanceiro(status: unknown, dataVencimento?: unknown): string {
 }
 
 function valorReais(row: Record<string, unknown>, field = 'valor_centavos'): number {
-  return Number(row[field] ?? 0) / 100
+  const liquidado = ['PAGO', 'RECEBIDO', 'REEMBOLSADO'].includes(String(row.status ?? '').toUpperCase())
+  const efetivo = field === 'valor_centavos' && liquidado && String(row.tipo_caixa ?? '').toUpperCase() === 'SHARE' ? row.valor_efetivo_baixa_centavos : null
+  return Number(efetivo ?? row[field] ?? 0) / 100
 }
 
 async function dashboardShare(c: any) {

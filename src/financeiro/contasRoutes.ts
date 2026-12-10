@@ -25,6 +25,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const schema = await loadSchema(c.env.SHARE_DB)
   // O espelho guarda a obrigação; os detalhes pertencem ao lançamento de origem.
   const detalhesLancamento = [
+    ...['valor_efetivo_baixa_centavos', 'motivo_divergencia_baixa', 'observacoes_baixa', 'observacoes'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], 'lancamento_' + campo)),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['boleto_url', 'url_boleto'], 'lancamento_boleto_url'),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['nf_url', 'url_nf'], 'lancamento_nf_url'),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['documento', 'numero_doc'], 'lancamento_documento'),
