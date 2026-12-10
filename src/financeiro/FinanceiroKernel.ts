@@ -2398,6 +2398,31 @@ async function prepararReembolso(
   } }
 }
 
+/** Mantém o valor da obrigação e registra separadamente o dinheiro movimentado. */
+export function dadosDivergenciaBaixa(body: Row, original: number): { efetivo: number; motivo: string | null; observacoes: string | null } {
+  const informado = body.valor_efetivo_baixa_centavos
+  const efetivo = informado === undefined || informado === null ? original : informado
+  if (typeof efetivo !== 'number' || !Number.isSafeInteger(efetivo) || efetivo <= 0) {
+    throw new FinanceError('Informe um valor efetivo maior que zero em centavos', 'valor_efetivo_invalido')
+  }
+  const motivo = nullableText(body.motivo_divergencia_baixa)
+  if (efetivo !== original && !motivo) throw new FinanceError('Explique a divergência do valor da baixa', 'motivo_divergencia_obrigatorio')
+  return { efetivo, motivo: efetivo !== original ? motivo : null, observacoes: nullableText(body.observacoes ?? body.motivo) }
+}
+
+function camposBaixaShare(schema: SchemaCache, body: Row, original: number): Row {
+  const dados = dadosDivergenciaBaixa(body, original)
+  const cols = schema.get('lancamentos')
+  if (dados.efetivo !== original && (!cols?.has('valor_efetivo_baixa_centavos') || !cols.has('motivo_divergencia_baixa'))) {
+    throw new FinanceError('Atualização de banco necessária para registrar divergências', 'schema_baixa_divergencia_ausente', 409)
+  }
+  return {
+    ...(cols?.has('valor_efetivo_baixa_centavos') ? { valor_efetivo_baixa_centavos: dados.efetivo } : {}),
+    ...(cols?.has('motivo_divergencia_baixa') ? { motivo_divergencia_baixa: dados.motivo } : {}),
+    ...(cols?.has('observacoes_baixa') ? { observacoes_baixa: dados.observacoes } : {}),
+  }
+}
+
 /** Liquida a saída da Share. O reembolso a receber e os rateios não são quitados aqui. */
 export async function settleShareExpense(db: Database, lancamentoId: string, body: Row, userId: string | null): Promise<Row> {
   const row = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
@@ -2421,15 +2446,17 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
   const comprovante = nullableText(body.comprovante_url ?? body.comprovante_pagamento_url ?? body.comprovantePagamentoUrl)
     ?? nullableText(row.comprovante_url)
   const schema = await loadSchema(db)
+  const divergencia = dadosDivergenciaBaixa(body, amount)
   await db.batch([
     updateStatement(db, schema, 'lancamentos', {
+      ...camposBaixaShare(schema, body, amount),
       status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank,
       comprovante_url: comprovante,
       forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento),
       ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [lancamentoId]),
-    auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_PAGAMENTO_SHARE', userId, amount, amount, nullableText(body.motivo), idempotencyKey(body)),
+    auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_PAGAMENTO_SHARE', userId, amount, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, idempotencyKey(body)),
   ])
   return { ...(await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()), idempotent: false }
 }
@@ -2482,7 +2509,10 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
   const forma = nullableText(body.forma_pagamento ?? body.formaPagamento)
   const pagoPor = nullableText(body.pago_por ?? body.pagoPor)
   const now = new Date().toISOString()
+  const original = asPositiveCents(row.valor_centavos)
+  const divergencia = dadosDivergenciaBaixa(body, original)
   const detalhesLancamento: Row = {
+    ...camposBaixaShare(schema, body, original),
     status: 'RECEBIDO', data_pagamento: paymentDate, conta_bancaria_id: bank,
     comprovante_url: comprovante, forma_pagamento: forma, atualizado_em: now,
   }
@@ -2496,7 +2526,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
   await db.batch([
     updateStatement(db, schema, 'lancamentos', detalhesLancamento, 'id = ?', [lancamentoId]),
     updateStatement(db, schema, 'contas_areceber', camposConta, 'id = ?', [contaId]),
-    auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_RECEBIMENTO_SHARE', userId, asPositiveCents(row.valor_centavos), asPositiveCents(row.valor_centavos), null, idempotencyKey(body)),
+    auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_RECEBIMENTO_SHARE', userId, original, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, idempotencyKey(body)),
   ])
   return { ...(await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()), idempotent: false }
 }
@@ -2532,6 +2562,8 @@ export async function settlePayable(db: Database, payableId: string, body: Row, 
 
   const paymentDate = dateValue(body.data_pagamento ?? body.dataPagamento)
   const amount = asPositiveCents(row.valor_centavos)
+  const divergencia = dadosDivergenciaBaixa(body, amount)
+  if (divergencia.efetivo !== amount && (caixa !== 'SHARE' || !lancamentoId)) throw new FinanceError('Divergência nesta baixa exige um lançamento próprio da Share', 'divergencia_caixa_invalido', 409)
   const bank = await resolveContaBancariaId(db, body.conta_bancaria_id ?? body.banco_pagamento ?? body.bancoPagamento)
   if (!bank) throw new FinanceError('Conta bancária do pagamento não encontrada', 'conta_bancaria_obrigatoria')
   if (movimentoHolding) {
@@ -2550,9 +2582,9 @@ export async function settlePayable(db: Database, payableId: string, body: Row, 
     : null
   const statements: D1PreparedStatement[] = [
     updateStatement(db, schema, 'contas_apagar', { status: 'PAGO', data_pagamento: paymentDate, banco_pagamento: bank, comprovante_pagamento_url: comprovante, atualizado_em: now }, 'id = ?', [payableId]),
-    ...(lancamentoId ? [updateStatement(db, schema, 'lancamentos', { status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}), atualizado_em: now }, 'id = ?', [lancamentoId])] : []),
+    ...(lancamentoId ? [updateStatement(db, schema, 'lancamentos', { ...(caixa === 'SHARE' ? camposBaixaShare(schema, body, amount) : {}), status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}), atualizado_em: now }, 'id = ?', [lancamentoId])] : []),
     ...(movimentoHoldingId ? [updateStatement(db, schema, 'movimentos_holding', { status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), atualizado_em: now }, 'id = ?', [movimentoHoldingId]), db.prepare("UPDATE rateio_hold SET status = 'PAGO', data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> 'CANCELADO'").bind(paymentDate, movimentoHoldingId)] : []),
-    auditStatement(db, schema, 'contas_apagar', payableId, 'BAIXA', userId, amount, amount, nullableText(body.motivo), requestKey),
+    auditStatement(db, schema, 'contas_apagar', payableId, 'BAIXA', userId, amount, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, requestKey),
     ...(purchase ? [
       db.prepare("UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('APROVADO', 'CONVERTIDO')").bind(purchase.id),
       ...(purchase.solicitacao_compra_id ? [db.prepare("UPDATE solicitacoes_compra SET status = 'CONCLUIDA', data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?").bind(purchase.solicitacao_compra_id)] : []),
@@ -2724,6 +2756,13 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   }
 
   const finalTotal = confirmadoAnterior + newTotal
+  const divergencia = dadosDivergenciaBaixa(body, newTotal)
+  const temDivergencia = divergencia.efetivo !== newTotal
+  // Diferenças são do caixa da Share, não alteram a obrigação nem o rateio.
+  // Uma única baixa integral permite identificar inequivocamente banco e pagador.
+  if (temDivergencia && (!isShareRevenue || !shareId || movimentoHoldingId || confirmadoAnterior !== 0 || acceptedPayments.length !== 1 || finalTotal !== total)) {
+    throw new FinanceError('Divergência com rateio exige recebimento integral único no caixa Share, sem holding nem parcelas anteriores', 'divergencia_rateio_invalida', 409)
+  }
   const novoStatusConta = finalTotal >= total ? 'RECEBIDO' : 'EM_ABERTO'
   const lastPayment = acceptedPayments[acceptedPayments.length - 1]
   const lastDate = dateValue(lastPayment.data_pagamento ?? body.data_recebimento ?? body.dataRecebimento)
@@ -2765,6 +2804,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
         comprovante_url: nullableText(lastPayment.comprovante_url ?? body.comprovante_url ?? body.comprovanteRecebimentoUrl),
         forma_pagamento: nullableText(lastPayment.forma_pagamento ?? body.forma_pagamento ?? body.formaPagamento),
       } : {}),
+      ...(isShareRevenue && !movimentoHoldingId && novoStatusConta === 'RECEBIDO' ? camposBaixaShare(schema, body, temDivergencia ? newTotal : finalTotal) : {}),
       ...(isShareRevenue ? { pago_diretamente: holdingSaida ? (lastPayment.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1 } : {}),
       ...(documentoSaida ? { pago_por: lastPayment.pagador_cotista_id ?? lastPayment.pagador_holding_id ?? null } : {}),
       atualizado_em: new Date().toISOString(),
@@ -2798,7 +2838,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [movimentoHoldingId]))
   }
-  statements.push(auditStatement(db, schema, 'contas_areceber', receivableId, 'BAIXA', userId, newTotal, finalTotal, nullableText(body.motivo), nullableText(body.idempotency_key)))
+  statements.push(auditStatement(db, schema, 'contas_areceber', receivableId, 'BAIXA', userId, newTotal, confirmadoAnterior + divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, nullableText(body.idempotency_key)))
   if (reimbursement && novoStatusConta === 'RECEBIDO') {
     statements.push(db.prepare("UPDATE reembolsos SET status = 'REEMBOLSADO', recebido_em = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status <> 'REEMBOLSADO'").bind(lastDate, reimbursement.id))
     statements.push(db.prepare(`UPDATE lancamentos SET reembolso_quitado = CASE WHEN
