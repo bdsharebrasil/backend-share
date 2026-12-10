@@ -339,12 +339,21 @@ jornadasRoutes.get('/api/interno/agendamento/:id/jornada', async c => {
     }
   }
   const doVoo = grupoAtual.registros
+  // Os nomes já foram resolvidos pelo ID, inclusive freelancers. Cada grupo
+  // conserva sua própria tripulação, sem recorrer à escala atual da operação.
+  const equipeRegistrada = (registros: any[]) => registros.map(j => ({
+    tripulante_id: j.tripulante_id ?? null,
+    tripulante_nome: j.tripulante_nome ?? null,
+    funcao_tripulante: j.funcao_tripulante ?? null,
+  }))
   const historico = await Promise.all(grupos.map(async (grupo) => ({
     ...grupo.representante,
+    equipe_registrada: equipeRegistrada(grupo.registros),
     pernas: (await c.env.SHARE_DB.prepare('SELECT * FROM pernas_jornada_voo WHERE jornada_id = ?1 ORDER BY numero').bind(grupo.raizId).all<any>()).results.map(normalizarPernaJornada),
   })))
   return c.json({
     ...principal,
+    equipe_registrada: equipeRegistrada(doVoo),
     pernas: pernasNormalizadas,
     limites: await avaliarLimitesJornada(c, { ...principal, pernas: pernasNormalizadas }),
     tripulantes: await Promise.all(doVoo.map(async (j: any) => ({ ...j, pernas: pernasNormalizadas, limites: await avaliarLimitesJornada(c, { ...j, pernas: pernasNormalizadas }) }))),
