@@ -110,7 +110,8 @@ async function fontes(db: D1Database, id: string): Promise<Source[]> {
 
 const paid = new Set(['PAGO', 'PAGA', 'PAGO_DIRETAMENTE', 'RECEBIDO', 'RECEBIDA', 'REEMBOLSADO', 'LIQUIDADO', 'CONFIRMADO'])
 const open = new Set(['EM_ABERTO', 'EM_ATRASO', 'ABERTO', 'EM ABERTO'])
-export async function contextoAnexosCotista(db: D1Database, id: string, userId: string) {
+type Contexto = { error: string; status: 403 | 404 | 409 } | { sources: Source[]; anexos: ReturnType<typeof listarAnexosEditaveis>; versao: string }
+export async function contextoAnexosCotista(db: D1Database, id: string, userId: string): Promise<Contexto> {
   if (!userId || !await usuarioPodeEditarLancamento(db, userId)) return { error: 'edicao_lancamento_nao_permitida', status: 403 as const }
   const sources = await fontes(db, id)
   if (!sources.length) return { error: 'lancamento_nao_encontrado', status: 404 as const }
