@@ -1,3 +1,4 @@
+import { contextoAnexosCotista, salvarAnexosCotista } from './financeiro/anexosCotista'
 import { baixarCustoEmprestimo, ORIGEM_EMPRESTIMO } from './financeiro/custosEmprestimo'
 import { consultarConciliacaoDireta, confirmarConciliacaoDireta } from './financeiro/conciliarBaixaDireta'
 import { carregarVinculosReembolso } from './financeiro/reembolsosConsulta'
@@ -1185,6 +1186,27 @@ financeiroRoutes.post('/lancamentos/:id/duplicar', async (c) => {
       ? await criarEntradaAvulsaShare(db, {...payload,idempotency_key:crypto.randomUUID()}, c.get('userId') || null)
       : String(source.fluxo).toUpperCase() === 'ENTRADA' ? await issueRevenue(db, payload, c.get('userId') || null) : await createExpense(db, payload, c.get('userId') || null)
     return c.json(result, 201)
+  } catch (error) { return errorResponse(c, error) }
+})
+
+// A edição documental não executa a rotina de rateio ou de baixa financeira.
+financeiroRoutes.get('/lancamentos/:id/anexos', async c => {
+  try {
+    const contexto = await contextoAnexosCotista(c.env.SHARE_DB, c.req.param('id'), c.get('userId') || '')
+    if ('error' in contexto) return c.json({ error: contexto.error }, contexto.status)
+    return c.json({ anexos: contexto.anexos, versao: contexto.versao })
+  } catch (error) { return errorResponse(c, error) }
+})
+
+financeiroRoutes.patch('/lancamentos/:id/anexos', async c => {
+  try {
+    const db = c.env.SHARE_DB
+    const contexto = await contextoAnexosCotista(db, c.req.param('id'), c.get('userId') || '')
+    if ('error' in contexto) return c.json({ error: contexto.error }, contexto.status)
+    const body = await c.req.json<Record<string, unknown>>()
+    if (body.versao !== contexto.versao) return c.json({ error: 'anexos_alterados_reabra_edicao' }, 409)
+    await salvarAnexosCotista(db, contexto.sources, contexto.anexos, body)
+    return c.json({ ok: true })
   } catch (error) { return errorResponse(c, error) }
 })
 

@@ -204,7 +204,7 @@ export async function autorizarRequisicaoFinanceira(
     return { autorizado: true, userId }
   }
   if ((['PATCH', 'DELETE'].includes(method) && /^\/lancamentos\/[^/]+$/.test(path))
-    || (method === 'POST' && /^\/lancamentos\/[^/]+\/anexos$/.test(path))) {
+    || (['GET', 'POST', 'PATCH'].includes(method) && /^\/lancamentos\/[^/]+\/anexos$/.test(path))) {
     return await usuarioPodeEditarLancamento(c.env.SHARE_DB, userId)
       ? { autorizado: true, userId }
       : { autorizado: false, status: 403 }
