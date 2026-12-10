@@ -1,3 +1,4 @@
+import { documentosVinculadosCotista } from './documentosCotista'
 import { listarCustosEmprestimo } from './custosEmprestimo'
 import { carregarVinculosReembolso } from './reembolsosConsulta'
 import { carregarDadosBalancoMensal } from './balancoMensalRoutes'
@@ -26,37 +27,6 @@ type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
 
 export const dashboardCotistaRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
-
-function documentosVinculados(anexosJson: unknown, campos: Array<{ nome: string; url: unknown; numero?: unknown; tipo?: unknown }>) {
-  let anexos: Array<Record<string, unknown>> = []
-  try {
-    const parsed = JSON.parse(String(anexosJson || '[]'))
-    if (Array.isArray(parsed)) anexos = parsed.filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
-  } catch {
-    anexos = []
-  }
-  const documentos = [
-    ...anexos.map((anexo) => ({
-      id: String(anexo.id ?? ''),
-      nome: String(anexo.nome ?? anexo.filename ?? anexo.nome_arquivo ?? anexo.tipo ?? 'Documento'),
-      url: String(anexo.url ?? anexo.arquivo_url ?? '').trim(),
-      numero: anexo.numero == null ? null : String(anexo.numero),
-      tipo: anexo.tipo == null ? null : String(anexo.tipo),
-    })),
-    ...campos.map((campo) => ({
-      id: '', nome: campo.nome, url: String(campo.url ?? '').trim(),
-      numero: campo.numero == null ? null : String(campo.numero),
-      tipo: campo.tipo == null ? null : String(campo.tipo),
-    })),
-  ].filter((documento) => documento.url || documento.numero?.trim())
-  const vistos = new Set<string>()
-  return documentos.filter((documento) => {
-    const chave = `${documento.url}|${documento.numero ?? ''}`
-    if (vistos.has(chave)) return false
-    vistos.add(chave)
-    return true
-  })
-}
 
 async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Variables }>) {
   try {
@@ -172,7 +142,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              r.pago_diretamente, COALESCE(l.reembolsavel, 0) AS reembolsavel, COALESCE(l.reembolso_quitado, 0) AS reembolso_quitado, r.status, r.observacoes,
              COALESCE(r.email_enviado_em, l.email_enviado_em, e.email_enviado_em) AS email_enviado_em, 'rateio_despesas' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, r.cotista_id) AS participante_nome,
-             r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta, r.valor_total_centavos AS valor_total_centavos, 'CLIENTE' AS tipo_caixa
+             r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta, r.valor_total_centavos AS valor_total_centavos, 'CLIENTE' AS tipo_caixa,
+             json_array(r.url_doc, r.documento_url, r.url_nf, r.url_recibo, r.url_boleto, r.url_demonstrativo) AS urls_documentos_proprios
         FROM rateio_despesas r
         LEFT JOIN lancamentos l ON l.id = r.lancamento_id
         LEFT JOIN envio_despesas e ON e.rowid = (SELECT CASE WHEN COUNT(*)=1 THEN MIN(e2.rowid) ELSE NULL END FROM envio_despesas e2 WHERE e2.aeronave_id=r.aeronave_id AND (e2.id=r.lancamento_id OR e2.lancamento_id=r.lancamento_id))
@@ -203,7 +174,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              r.pago_diretamente, 0 AS reembolsavel, 0 AS reembolso_quitado, r.status, r.observacoes,
              COALESCE(r.email_enviado_em, mh.email_enviado_em) AS email_enviado_em, 'rateio_hold' AS origem_rateio, NULL AS local,
              COALESCE(hs.nome, r.socio_id) AS participante_nome,
-             r.${holdingColumn} AS lancamento_id, ${baixaDiretaHolding} AS baixa_direta, COALESCE(mh.valor_centavos,r.valor_total_centavos) AS valor_total_centavos, 'HOLD' AS tipo_caixa
+             r.${holdingColumn} AS lancamento_id, ${baixaDiretaHolding} AS baixa_direta, COALESCE(mh.valor_centavos,r.valor_total_centavos) AS valor_total_centavos, 'HOLD' AS tipo_caixa,
+             json_array(${['url_doc','documento_url','url_nf','url_recibo','url_boleto','url_demonstrativo'].map(col => schema.get('rateio_hold')?.has(col) ? 'r.' + col : 'NULL').join(', ')}) AS urls_documentos_proprios
         FROM rateio_hold r
         LEFT JOIN movimentos_holding mh ON mh.id = r.${holdingColumn}
         LEFT JOIN hold_socios hs ON hs.id = r.socio_id
@@ -221,7 +193,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              l.status, l.observacoes,
              l.email_enviado_em, 'lancamentos' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, (SELECT nome FROM hold_socios WHERE id=ca.socio_id), ca.codigo_cliente, l.cotista_aeronave_id) AS participante_nome,
-             NULL AS lancamento_id, CASE WHEN l.origem_tipo='RECIBO_VOO_EMPRESTIMO' AND l.status IN ('EM_ABERTO','EM_ATRASO') THEN ${podeDarBaixa ? 1 : 0} ELSE 0 END AS baixa_direta, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa
+             NULL AS lancamento_id, CASE WHEN l.origem_tipo='RECIBO_VOO_EMPRESTIMO' AND l.status IN ('EM_ABERTO','EM_ATRASO') THEN ${podeDarBaixa ? 1 : 0} ELSE 0 END AS baixa_direta, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
         FROM lancamentos l
         LEFT JOIN cotista_aeronave ca ON ca.id = l.cotista_aeronave_id
         LEFT JOIN cliente cl ON cl.id = ca.cliente_id
@@ -239,7 +211,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              mh.pago_diretamente, 0 AS reembolsavel,
              0 AS reembolso_quitado, mh.status, mh.observacoes, mh.email_enviado_em, 'movimentos_holding' AS origem_rateio,
              NULL AS local, COALESCE(hs.nome, mh.socio_id) AS participante_nome,
-             NULL AS lancamento_id, 0 AS baixa_direta, mh.valor_centavos AS valor_total_centavos, mh.tipo_caixa AS tipo_caixa
+             NULL AS lancamento_id, 0 AS baixa_direta, mh.valor_centavos AS valor_total_centavos, mh.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
         FROM movimentos_holding mh
         LEFT JOIN hold_socios hs ON hs.id = mh.socio_id
        WHERE ${[...filtrosMovimento, movimentoHoldingSemRateio].join(' AND ')}
@@ -285,10 +257,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
         ...(pagamentosPorRateio.get(`${row.origem_rateio}:${row.id}`) ?? [])
           .map(p => ({ nome: 'Comprovante', url: p.comprovante_url, tipo: 'comprovante' })),
       ]
-      const documentosDaLinha = documentosVinculados(row.anexos_json, camposDocumento)
-      const documentosDoPai = documentosVinculados(row.anexos_json_lancamento, [])
-      const documentosUnicos = [...new Map([...documentosDaLinha, ...documentosDoPai].map(documento => [`${documento.url}|${documento.numero ?? ''}`, documento])).values()]
-      return { ...row, documentos_vinculados: documentosUnicos }
+      return { ...row, documentos_vinculados: documentosVinculadosCotista(row, camposDocumento) }
     })
     const rowsParaExibicao = consolidarRateiosLancamentos(rowsComDocumentos.filter(dentroDoPeriodo))
     const aeronaveIds = [...new Set(rowsParaExibicao.map(row => String(row.aeronave_id ?? '').trim()).filter(Boolean))]
