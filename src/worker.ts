@@ -5242,7 +5242,7 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-aprovacao', async
     if (!dadosEnvio?.token) return c.json({ error: 'token_de_aprovacao_nao_persistido' }, 500)
     const token = dadosEnvio.token
     const numeroRelatorio = encodeURI(String(dadosEnvio.numero_relatorio || ''))
-    const link = `https://gestao.share-brasil.com/aprovar-relatorio?${numeroRelatorio}#${encodeURIComponent(token)}`
+    const link = `https://gestao.sharebrasil.app/aprovar-relatorio?${numeroRelatorio}#${encodeURIComponent(token)}`
     const mensagem = `Olá tripulante, segue a sua despesa de viagem para aprovação\n\n${link}`
     return c.json({ relatorio: semSegredos(await buscarRelatorioViagemComNomes(c, id)), token, link, mensagem })
   } catch (error: any) {

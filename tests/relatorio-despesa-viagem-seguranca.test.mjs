@@ -11,6 +11,7 @@ import { authenticatedColaborador, getAuthenticatedUserId } from '../src/lib/aut
 import { validateWorkerSchema } from '../src/lib/schema.ts'
 import { shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../src/lib/storage.ts'
 import { CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio } from '../src/financeiro/relatorioRascunho.ts'
+import { despesaImportadaShare, validarDespesasShareVooProntas } from '../src/despesasShareVoo.ts'
 
 // Executa os handlers do Worker e o middleware financeiro reais. SQLite substitui
 // D1; somente a validação externa da sessão, notificações e R2 são simulados.
@@ -98,7 +99,7 @@ function ambiente(t) {
     },
   }
   const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
-    usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName,
+    usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName, despesaImportadaShare, validarDespesasShareVooProntas,
     CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio, notifyReportDecision: async () => {},
     log: { error: console.error, warn: console.warn } }
   for (const nome of ['despesasRelatorioViagem', 'statusRelatorioViagem', 'buscarPosicaoTripulanteRelatorio', 'garantirTabelaRelatorioDespesaViagem',
@@ -227,6 +228,8 @@ test('envio interno reutiliza o token existente e fornece apenas o link selecion
   semVazamentos(body.relatorio)
   assert.equal(body.token, 'segredo-piloto-2')
   assert.ok(body.link.endsWith('#segredo-piloto-2'))
+  assert.match(body.link, /^https:\/\/gestao\.sharebrasil\.app\/aprovar-relatorio\?/)
+  assert.equal(body.mensagem, `Olá tripulante, segue a sua despesa de viagem para aprovação\n\n${body.link}`)
   assert.doesNotMatch(JSON.stringify(body), /segredo-piloto-1/)
   assert.equal((await a.request(`${base}/r1/enviar-aprovacao`, 'piloto1', { tripulante_pos: 2 })).status, 403)
 })
