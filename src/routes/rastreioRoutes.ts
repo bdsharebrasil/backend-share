@@ -4,7 +4,7 @@ import { lerHistorico, registrarSinal, LIMITE_SINAL_S } from '../lib/rastreioHis
 import { validarPontosGps } from '../lib/gpsTripulante'
 import { authenticatedColaborador, requireFlightCrewOrOperationsWriteAccess, requireShareInternal } from '../lib/auth'
 import { checkRateLimit, clientIp } from '../lib/cache'
-import { buscarResultadoPosicoes, buscarRadarSbcy, RADAR_SBCY, configurarProvedor, normalizarMatricula, type PosicaoAeronave } from '../lib/adsbProvider'
+import { buscarResultadoPosicoes, RADAR_SBCY, type RadarRegional, configurarProvedor, normalizarMatricula, type PosicaoAeronave } from '../lib/adsbProvider'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from '../lib/flightStatus'
 import { parseCoord } from '../lib/geo'
 
@@ -398,7 +398,11 @@ rastreioRoutes.get('/api/interno/radar/sbcy', async (c) => {
   c.header('Cache-Control', 'private, no-store')
   const chave = c.env.ADSB_REGIONAL_API_KEY?.trim()
   if (!chave) return c.json({ ...RADAR_SBCY, disponivel: false, configurado: false, atualizado_em: null, aeronaves: [] })
-  const dados = await buscarRadarSbcy(chave)
+  // Uma única instância global por região, inclusive com várias TVs/POPs.
+  const id = c.env.RATE_LIMITER.idFromName('radar-regional-sbcy-v2')
+  const resposta = await c.env.RATE_LIMITER.get(id).fetch('https://rate-limiter/radar-sbcy', { method: 'POST' })
+  if (!resposta.ok) return c.json({ ...RADAR_SBCY, disponivel: false, configurado: true, atualizado_em: null, aeronaves: [] }, 503)
+  const dados = await resposta.json<RadarRegional>()
   return c.json({ ...RADAR_SBCY, configurado: true, ...dados })
 })
 

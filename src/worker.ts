@@ -41,6 +41,7 @@ import { tripulacaoRoutes } from './routes/tripulacaoRoutes'
 import { colaboradorVoosRoutes } from './routes/colaboradorVoosRoutes'
 import { ctmRoutes } from './routes/ctmRoutes'
 import { rastreioRoutes, coletarRastreioAgendado } from './routes/rastreioRoutes'
+import { buscarRadarSbcy, RADAR_INTERVALO_MS, type RadarRegional } from './lib/adsbProvider'
 import { criarV1Routes } from './routes/v1Routes'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, usuarioTemPapel, ESCOPO_LEITURA_RELATORIO_SQL } from './financeiro/financeiroAuth'
 import { FinanceError, processFinanceQueue } from './financeiro/FinanceiroKernel'
@@ -3942,10 +3943,39 @@ app.patch('/api/colaborador/recados/:id/lido', async c => {
 })
 
 export class RateLimitCounter {
-  constructor(private readonly state: DurableObjectState) {}
+  private radarPendente: Promise<RadarRegional> | undefined
+  constructor(private readonly state: DurableObjectState, private readonly env?: Pick<Bindings, 'ADSB_REGIONAL_API_KEY'>) {}
+
+  private async radarSbcy(): Promise<RadarRegional> {
+    if (this.radarPendente) return this.radarPendente
+    const executar = async (): Promise<RadarRegional> => {
+      const chave = this.env?.ADSB_REGIONAL_API_KEY?.trim()
+      const indisponivel = { atualizado_em: new Date().toISOString(), aeronaves: [], disponivel: false }
+      if (!chave) return indisponivel
+      const anterior = await this.state.storage.get<RadarRegional>('radar-sbcy-resultado')
+      const agora = Date.now()
+      const permitido = await this.state.storage.transaction(async transaction => {
+        const proxima = await transaction.get<number>('radar-sbcy-proxima') ?? 0
+        if (agora < proxima) return false
+        // Reserva persistente antes da chamada externa; sobrevive a reinicializações.
+        await transaction.put('radar-sbcy-proxima', agora + RADAR_INTERVALO_MS)
+        return true
+      })
+      if (!permitido) return anterior ?? indisponivel
+      const resultado = await buscarRadarSbcy(chave)
+      await this.state.storage.put({
+        'radar-sbcy-resultado': resultado,
+        'radar-sbcy-proxima': Math.max(Date.now() + RADAR_INTERVALO_MS, resultado.proxima_consulta_em ?? 0),
+      })
+      return resultado
+    }
+    this.radarPendente = executar()
+    try { return await this.radarPendente } finally { this.radarPendente = undefined }
+  }
 
   async fetch(request: Request): Promise<Response> {
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 })
+    if (new URL(request.url).pathname === '/radar-sbcy') return Response.json(await this.radarSbcy())
     const body = await request.json<{ minuteWindow: number; perMinute: number }>()
     if (!Number.isInteger(body.minuteWindow) || !Number.isInteger(body.perMinute) || body.perMinute < 1) {
       return Response.json({ error: 'invalid_rate_limit' }, { status: 400 })
