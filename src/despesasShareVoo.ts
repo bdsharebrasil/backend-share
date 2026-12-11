@@ -25,8 +25,9 @@ export async function consultarDespesasShareVoo(db: D1Database, voo: Voo) {
         OR EXISTS (SELECT 1 FROM contas_apagar cp WHERE cp.lancamentos_id = l.id AND UPPER(COALESCE(cp.status, '')) = 'PAGO'))
       THEN 1 ELSE 0 END AS pago
     FROM envio_despesas e JOIN solicitacoes_reserva_voo s ON s.id = e.solicitacao_relatorio_id
+    LEFT JOIN hold_socios hs ON hs.id = s.socio_id
     LEFT JOIN lancamentos l ON l.id = e.lancamento_id
-    WHERE s.numero_voo = ? AND s.aeronave_id = ? AND s.cliente_id = ?
+    WHERE s.numero_voo = ? AND s.aeronave_id = ? AND COALESCE(hs.holding_id, s.cliente_id) = ?
       AND COALESCE(NULLIF(TRIM(s.socio_id), ''), '') = ?
       AND s.solicitacao_origem_id IS NULL AND e.tipo = 'reembolso'
       AND UPPER(COALESCE(e.status, '')) <> 'CANCELADO'
