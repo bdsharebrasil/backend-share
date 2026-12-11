@@ -4151,8 +4151,9 @@ function normalizarMatriculaRelatorio(value: unknown): string {
 }
 
 async function buscarVooRelatorio(db: D1Database, numeroVoo: string, clienteId: string, socioId: string | null, aeronaveId: string) {
-  const voo = await db.prepare(`SELECT id, numero_voo, cliente_id, socio_id, aeronave_id, origem, destino
-    FROM solicitacoes_reserva_voo WHERE numero_voo = ?1 AND solicitacao_origem_id IS NULL LIMIT 1`).bind(numeroVoo).first<any>()
+  const voo = await db.prepare(`SELECT s.id, s.numero_voo, COALESCE(hs.holding_id, s.cliente_id) AS cliente_id, s.socio_id, s.aeronave_id, s.origem, s.destino
+    FROM solicitacoes_reserva_voo s LEFT JOIN hold_socios hs ON hs.id = s.socio_id
+    WHERE s.numero_voo = ?1 AND s.solicitacao_origem_id IS NULL LIMIT 1`).bind(numeroVoo).first<any>()
   if (!voo) return { error: 'voo_nao_encontrado', numero_voo: numeroVoo }
   const cotistaCompativel = socioId
     ? voo.socio_id === socioId && voo.cliente_id === clienteId
@@ -4370,9 +4371,9 @@ app.get('/api/financeiro/relatorios-despesa-viagem/opcoes', async c => {
         ORDER BY nome_completo`).all().catch(() => ({ results: [] })),
       db.prepare('SELECT id, nome FROM categoria_movimentacao_share ORDER BY nome').all(),
       db.prepare('SELECT id, nome, holding_id FROM hold_socios ORDER BY nome').all().catch(() => ({ results: [] })),
-      db.prepare(`SELECT s.id AS solicitacao_id, s.numero_voo, s.cliente_id, s.socio_id, s.aeronave_id, s.origem, s.destino,
+      db.prepare(`SELECT s.id AS solicitacao_id, s.numero_voo, COALESCE(hs.holding_id, s.cliente_id) AS cliente_id, s.socio_id, s.aeronave_id, s.origem, s.destino,
           s.data_agendada, s.dias_duracao, s.piloto_id, s.copiloto_id,
-          COALESCE(c.razao_social, h.nome, hs.nome) AS cotista_nome,
+          COALESCE(hs.nome, c.razao_social, h.nome) AS cotista_nome,
           hs.nome AS socio_nome,
           COALESCE(t1.nome_completo, f1.nome_completo) AS tripulante_nome,
           COALESCE(t2.nome_completo, f2.nome_completo) AS tripulante_nome_2,
@@ -4388,7 +4389,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/opcoes', async c => {
         LEFT JOIN tripulacao_freelancer f2 ON f2.id = s.copiloto_id
         WHERE s.solicitacao_origem_id IS NULL AND s.numero_voo IS NOT NULL AND trim(s.numero_voo) <> ''
           AND (?1 IS NULL OR s.aeronave_id = ?1)
-          AND (?2 IS NULL OR (s.cliente_id = ?2 AND (?3 IS NULL AND (s.socio_id IS NULL OR trim(s.socio_id) = '') OR s.socio_id = ?3)))
+          AND (?2 IS NULL OR (COALESCE(hs.holding_id, s.cliente_id) = ?2 AND (?3 IS NULL AND (s.socio_id IS NULL OR trim(s.socio_id) = '') OR s.socio_id = ?3)))
         ORDER BY date(s.data_agendada) DESC, s.numero_voo DESC, s.id LIMIT 200`).bind(
         c.req.query('aeronave_id') || null, c.req.query('cliente_id') || null, c.req.query('socio_id') || null,
       ).all().catch(() => ({ results: [] })),
@@ -4403,9 +4404,10 @@ app.get('/api/financeiro/relatorios-despesa-viagem/opcoes', async c => {
           JOIN jornadas_voo j ON j.id = p.jornada_id
           WHERE j.solicitacao_id IN (
             SELECT s.id FROM solicitacoes_reserva_voo s
+            LEFT JOIN hold_socios hs ON hs.id = s.socio_id
             WHERE s.solicitacao_origem_id IS NULL AND s.numero_voo IS NOT NULL AND trim(s.numero_voo) <> ''
               AND (?1 IS NULL OR s.aeronave_id = ?1)
-              AND (?2 IS NULL OR (s.cliente_id = ?2 AND (?3 IS NULL AND (s.socio_id IS NULL OR trim(s.socio_id) = '') OR s.socio_id = ?3)))
+              AND (?2 IS NULL OR (COALESCE(hs.holding_id, s.cliente_id) = ?2 AND (?3 IS NULL AND (s.socio_id IS NULL OR trim(s.socio_id) = '') OR s.socio_id = ?3)))
             ORDER BY date(s.data_agendada) DESC, s.numero_voo DESC, s.id LIMIT 200
           ) AND j.jornada_principal_id IS NULL`)
         .bind(aeronaveFiltro, clienteFiltro, socioFiltro).all<PernaRotaRelatorio & { solicitacao_id: string }>()
