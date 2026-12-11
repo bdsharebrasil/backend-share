@@ -258,7 +258,8 @@ export function provedorIndisponivel(): boolean {
 
 /** Consulta regional separada da frota. Chave própria com cota adequada para o painel. */
 export const RADAR_SBCY = { icao: 'SBCY', lat: -15.65, lon: -56.1175, raio_nm: 35 } as const
-type RadarRegional = { atualizado_em: string; aeronaves: PosicaoAeronave[]; disponivel: boolean }
+export const RADAR_INTERVALO_MS = 120_000
+export type RadarRegional = { atualizado_em: string; aeronaves: PosicaoAeronave[]; disponivel: boolean; proxima_consulta_em?: number }
 let radarRegionalCache: { ate: number; resultado: RadarRegional } | undefined
 let radarRegionalPendente: Promise<RadarRegional> | undefined
 
@@ -269,7 +270,7 @@ export async function buscarRadarSbcy(apiKey: string): Promise<RadarRegional> {
   const consultarRadar = async (): Promise<RadarRegional> => {
     const controlador = new AbortController()
     const timer = setTimeout(() => controlador.abort(), 6000)
-    let espera = 30_000
+    let espera = RADAR_INTERVALO_MS
     let resultado: RadarRegional = { atualizado_em: new Date().toISOString(), aeronaves: [], disponivel: false }
     try {
       const { lat, lon, raio_nm } = RADAR_SBCY
@@ -293,9 +294,10 @@ export async function buscarRadarSbcy(apiKey: string): Promise<RadarRegional> {
         }
         resultado = { atualizado_em: new Date(recebido).toISOString(), aeronaves: [...posicoes.values()], disponivel: true }
       }
-    } catch { espera = 60_000 }
+    } catch { espera = RADAR_INTERVALO_MS }
     finally { clearTimeout(timer) }
-    radarRegionalCache = { ate: Date.now() + espera, resultado }
+    resultado.proxima_consulta_em = Date.now() + espera
+    radarRegionalCache = { ate: resultado.proxima_consulta_em, resultado }
     return resultado
   }
   radarRegionalPendente = consultarRadar()
