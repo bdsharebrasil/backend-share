@@ -255,3 +255,49 @@ export async function buscarPosicoes(opts: IdentificadoresAdsb): Promise<Posicao
 export function provedorIndisponivel(): boolean {
   return ultimoProvedorIndisponivel
 }
+
+/** Consulta regional separada da frota. Chave própria com cota adequada para o painel. */
+export const RADAR_SBCY = { icao: 'SBCY', lat: -15.65, lon: -56.1175, raio_nm: 35 } as const
+type RadarRegional = { atualizado_em: string; aeronaves: PosicaoAeronave[]; disponivel: boolean }
+let radarRegionalCache: { ate: number; resultado: RadarRegional } | undefined
+let radarRegionalPendente: Promise<RadarRegional> | undefined
+
+export async function buscarRadarSbcy(apiKey: string): Promise<RadarRegional> {
+  const agora = Date.now()
+  if (radarRegionalCache && radarRegionalCache.ate > agora) return radarRegionalCache.resultado
+  if (radarRegionalPendente) return radarRegionalPendente
+  const consultarRadar = async (): Promise<RadarRegional> => {
+    const controlador = new AbortController()
+    const timer = setTimeout(() => controlador.abort(), 6000)
+    let espera = 30_000
+    let resultado: RadarRegional = { atualizado_em: new Date().toISOString(), aeronaves: [], disponivel: false }
+    try {
+      const { lat, lon, raio_nm } = RADAR_SBCY
+      const resposta = await fetch(`https://api.adsb.lol/v2/point/${lat}/${lon}/${raio_nm}`, {
+        signal: controlador.signal, headers: { Accept: 'application/json', 'x-api-key': apiKey },
+        cf: { cacheTtl: 0 },
+      })
+      if (resposta.status === 429) {
+        const retry = resposta.headers.get('Retry-After')
+        const segundos = retry && /^\d+$/.test(retry) ? Number(retry) * 1000 : retry ? Date.parse(retry) - Date.now() : 0
+        espera = Math.max(180_000, Number.isFinite(segundos) ? segundos : 0)
+      } else if (resposta.ok) {
+        const corpo = await resposta.json() as { ac?: ReadsbAircraft[] }
+        const recebido = Date.now()
+        const posicoes = new Map<string, PosicaoAeronave>()
+        for (const bruto of Array.isArray(corpo.ac) ? corpo.ac : []) {
+          const posicao = normalizar(bruto, 'adsb_lol', recebido)
+          if (!posicao || posicao.visto_ha_s == null || posicao.visto_ha_s < 0 || posicao.visto_ha_s > 120) continue
+          const atual = posicoes.get(posicao.hex)
+          if (!atual || (atual.visto_ha_s ?? Infinity) > posicao.visto_ha_s) posicoes.set(posicao.hex, posicao)
+        }
+        resultado = { atualizado_em: new Date(recebido).toISOString(), aeronaves: [...posicoes.values()], disponivel: true }
+      }
+    } catch { espera = 60_000 }
+    finally { clearTimeout(timer) }
+    radarRegionalCache = { ate: Date.now() + espera, resultado }
+    return resultado
+  }
+  radarRegionalPendente = consultarRadar()
+  try { return await radarRegionalPendente } finally { radarRegionalPendente = undefined }
+}

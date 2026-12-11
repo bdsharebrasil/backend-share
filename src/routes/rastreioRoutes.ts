@@ -4,11 +4,11 @@ import { lerHistorico, registrarSinal, LIMITE_SINAL_S } from '../lib/rastreioHis
 import { validarPontosGps } from '../lib/gpsTripulante'
 import { authenticatedColaborador, requireFlightCrewOrOperationsWriteAccess, requireShareInternal } from '../lib/auth'
 import { checkRateLimit, clientIp } from '../lib/cache'
-import { buscarResultadoPosicoes, configurarProvedor, normalizarMatricula, type PosicaoAeronave } from '../lib/adsbProvider'
+import { buscarResultadoPosicoes, buscarRadarSbcy, RADAR_SBCY, configurarProvedor, normalizarMatricula, type PosicaoAeronave } from '../lib/adsbProvider'
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from '../lib/flightStatus'
 import { parseCoord } from '../lib/geo'
 
-export type RastreioBindings = { SHARE_DB: D1Database; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string }
+export type RastreioBindings = { SHARE_DB: D1Database; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; ADSB_REGIONAL_API_KEY?: string }
 type Variables = Record<string, never>
 export const rastreioRoutes = new Hono<{ Bindings: RastreioBindings; Variables: Variables }>()
 
@@ -390,6 +390,17 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
 export async function coletarRastreioAgendado(env: RastreioBindings) {
   await carregarVoosRastreio(env, undefined, true)
 }
+
+// Radar informativo regional, não cria operações nem registra trajetórias de terceiros.
+rastreioRoutes.get('/api/interno/radar/sbcy', async (c) => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  if (!(await checkRateLimit(c, `radar-sbcy:${clientIp(c)}`, 12))) return c.json({ error: 'limite_de_requisicoes' }, 429)
+  c.header('Cache-Control', 'private, no-store')
+  const chave = c.env.ADSB_REGIONAL_API_KEY?.trim()
+  if (!chave) return c.json({ ...RADAR_SBCY, disponivel: false, configurado: false, atualizado_em: null, aeronaves: [] })
+  const dados = await buscarRadarSbcy(chave)
+  return c.json({ ...RADAR_SBCY, configurado: true, ...dados })
+})
 
 rastreioRoutes.get('/api/interno/voos-em-operacao', async (c) => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
