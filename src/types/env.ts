@@ -30,5 +30,6 @@ export type Env = {
   MEETING_ROOMS: DurableObjectNamespace
   R2_PUBLIC_URL?: string
   ADSB_PROVIDER?: string
+  ADSB_REGIONAL_API_KEY?: string
   API_OPENSTREETMAP?: string
 }
