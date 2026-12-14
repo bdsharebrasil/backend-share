@@ -359,8 +359,13 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
         dados.pagamentos, dados.ajustes, inicio, fim, meses)
       const minhaConta = resultado.saldos.find(row => row.id === cotistaId)
       const holding = dados.holdings.flatMap(h => h.socios).find(row => row.id === cotistaId)
+      const nomes = new Map(resultado.saldos.map(row => [row.id, row.nome]))
+      const compensacoes = resultado.compensacoes
+        .filter(row => row.deId === cotistaId || row.paraId === cotistaId)
+        .map(row => ({ ...row, deNome: nomes.get(row.deId) ?? 'Cotista', paraNome: nomes.get(row.paraId) ?? 'Cotista' }))
       return { status: resultado.status, avisos: resultado.avisos,
         custoTotalCentavos: resultado.custoTotalCentavos,
+        cotistaId, compensacoes,
         devidoCentavos: minhaConta?.devidoCentavos ?? 0,
         pagoPessoalCentavos: minhaConta?.pagoCentavos ?? 0,
         saldoPessoalCentavos: minhaConta?.saldoCentavos ?? 0,
