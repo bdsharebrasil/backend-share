@@ -87,9 +87,9 @@ function normalizar(item: ReadsbAircraft, fonte: string, recebidoEm: number): Po
   }
 }
 
-function endpoint(provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
-  const base = provedor === 'airplanes_live' ? 'https://api.airplanes.live' : 'https://api.adsb.lol'
-  return `${base}/v2/${tipo}/${encodeURIComponent(identificadores.join(','))}`
+function endpoint(_provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
+  // Fonte gratuita única: não manter fallback ou rota para provedores pagos.
+  return `https://api.adsb.lol/v2/${tipo}/${encodeURIComponent(identificadores.join(','))}`
 }
 
 /** Faz uma consulta em lote, sem transformar 1 erro HTTP em falha de todas as aeronaves. */
@@ -111,8 +111,7 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
   const idadesCorrespondentes: Array<number | null> = []
   const unicas = new Map<string, PosicaoAeronave>()
   for (const [indice, { tipo, ids }] of consultas.entries()) {
-    // Airplanes.live limita as consultas públicas por segundo. Não fazer
-    // tentativas consecutivas instantâneas quando a matrícula não é encontrada.
+    // Evitar consultas consecutivas desnecessárias à API pública.
     if (indice > 0) await new Promise<void>((resolve) => setTimeout(resolve, 1100))
     const controlador = new AbortController()
     const timer = setTimeout(() => controlador.abort(), 6_000)
