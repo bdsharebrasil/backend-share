@@ -44,7 +44,7 @@ test('HEX Mode-S é editável, validado e gravado em maiúsculas no cadastro', (
   assert.equal(dadosIcaoAeronave({ icao_hex: '' }).icao_hex, null)
   assert.throws(() => dadosIcaoAeronave({ icao_hex: 'P46T' }), CadastroAeronaveInvalido)
   assert.match(cadastro, /'icao_hex'/)
-  assert.match(source, /UPDATE aeronave SET icao_hex = \\?1 WHERE id = \\?2/)
+  assert.match(source, /UPDATE aeronave SET icao_hex = \?1 WHERE id = \?2/)
 })
 
 test('deploy garante a coluna HEX antes de aplicar os endereços Mode-S', () => {
