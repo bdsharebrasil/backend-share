@@ -269,7 +269,7 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     ? itens
     : itens.filter((item) => item.vinculado_hoje || !vooFinalizadoPorCorte(pernasPorSolicitacao.get(item.id) || []))
   const aeronavesRegistradas = solicitacaoId || somenteColeta ? [] : ((await db.prepare(`
-    SELECT a.id, a.matricula_registro, a.modelo, ${colunaIcaoHex}
+    SELECT a.id, a.id AS aeronave_id, a.matricula_registro, a.modelo, ${colunaIcaoHex}
     FROM aeronave a
     WHERE trim(COALESCE(a.matricula_registro, '')) <> ''
   `).all<{ id: string; matricula_registro: string; modelo: string | null; icao_hex: string | null }>()).results || [])
