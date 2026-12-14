@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { buscarPosicoes, configurarProvedor, normalizarMatricula, variantesMatricula, provedorIndisponivel } from '../src/lib/adsbProvider.ts'
+import { buscarPosicoes, buscarResultadoPosicoes, configurarProvedor, normalizarMatricula, variantesMatricula, provedorIndisponivel } from '../src/lib/adsbProvider.ts'
 
 test('matrícula brasileira permite formato com e sem hífen', () => {
   assert.equal(normalizarMatricula(' PT-WSR '), 'PTWSR')
@@ -8,99 +8,80 @@ test('matrícula brasileira permite formato com e sem hífen', () => {
   assert.deepEqual(variantesMatricula('PR-LRM'), ['PR-LRM', 'PRLRM'])
 })
 
-test('PT-WSR é localizada pelo callsign quando cadastro da matrícula não tem resultado', async () => {
-  configurarProvedor('airplanes_live')
+test('usa ADSB.lol por padrão, envia a chave e prioriza consulta por HEX', async () => {
+  configurarProvedor(undefined, 'chave-adsb-teste')
   const anterior = globalThis.fetch
   const consultas = []
-  globalThis.fetch = async (url) => {
-    consultas.push(String(url))
-    if (String(url).includes('/v2/callsign/PTWSR')) return Response.json({
-      ac: [{ hex: 'E0AB11', flight: 'PTWSR ', lat: -15.7, lon: -56.1, alt_baro: 12000, seen_pos: 3 }],
-    })
-    return Response.json({ ac: [] })
+  globalThis.fetch = async (url, init) => {
+    consultas.push({ url: String(url), headers: init.headers })
+    return Response.json({ ac: [{ hex: 'E4A733', r: 'PT-WSR', flight: 'PTWSR', lat: -15.7, lon: -56.1, alt_baro: 12000, seen_pos: 3 }] })
   }
   try {
-    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WSR'] })
+    const posicoes = await buscarPosicoes({ hex: ['E4A733'], matriculas: ['PT-WSR'] })
     assert.equal(posicoes.length, 1)
-    assert.equal(posicoes[0].hex, 'E0AB11')
-    assert.equal(posicoes[0].callsign, 'PTWSR')
-    assert.equal(posicoes[0].fonte, 'airplanes_live')
+    assert.equal(posicoes[0].hex, 'E4A733')
+    assert.equal(posicoes[0].fonte, 'adsb_lol')
     assert.equal(provedorIndisponivel(), false)
-    assert.ok(consultas.some((url) => url.includes('/v2/reg/PT-WSR%2CPTWSR')), 'consulta duas variantes na mesma chamada')
-    assert.ok(consultas.some((url) => url.includes('/v2/callsign/PTWSR')), 'consulta callsign quando falta registro')
-    assert.ok(!consultas.some((url) => url.includes('adsb.lol')), 'não gasta cota do segundo provedor se a posição já existe')
+    assert.ok(consultas[0].url.includes('adsb.lol/v2/hex/E4A733'))
+    assert.equal(consultas[0].headers['x-api-key'], 'chave-adsb-teste')
+    assert.ok(!consultas.some(item => item.url.includes('airplanes.live')))
   } finally { globalThis.fetch = anterior }
 })
 
-test('resposta válida mas vazia no primeiro provedor tenta o segundo', async () => {
-  configurarProvedor('airplanes_live')
+test('consulta por matrícula recebe HEX e callsign exatos na resposta do ADSB.lol', async () => {
+  configurarProvedor('adsb_lol', 'chave-registro')
   const anterior = globalThis.fetch
   const consultas = []
-  globalThis.fetch = async (url) => {
+  globalThis.fetch = async (url, init) => {
+    consultas.push(String(url))
+    return Response.json({ ac: [{ hex: 'E49899', r: 'PR-LRM', flight: 'PRLRM', lat: -15.6, lon: -56.2, alt_baro: 17000, seen_pos: 2 }] })
+  }
+  try {
+    const resultado = await buscarResultadoPosicoes({ hex: [], matriculas: ['PR-LRM'] })
+    assert.equal(resultado.posicoes.length, 1)
+    assert.equal(resultado.posicoes[0].matricula, 'PR-LRM')
+    assert.equal(resultado.posicoes[0].hex, 'E49899')
+    assert.ok(consultas[0].includes('adsb.lol/v2/reg/PR-LRM%2CPRLRM'))
+  } finally { globalThis.fetch = anterior }
+})
+
+test('recupera por HEX quando a busca por matrícula não encontra o endereço cadastrado', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-14T12:00:00Z') })
+  configurarProvedor('adsb_lol', 'chave-fallback')
+  const anterior = globalThis.fetch
+  const consultas = []
+  globalThis.fetch = async url => {
     const endereco = String(url)
     consultas.push(endereco)
-    if (endereco.includes('adsb.lol/v2/reg/')) return Response.json({
-      ac: [{ hex: 'E0AB12', r: 'PT-WSX', flight: 'PTWSX ', lat: -15.6, lon: -56.2, alt_baro: 17000, seen_pos: 2 }],
-    })
+    if (endereco.includes('/v2/reg/')) return Response.json({ ac: [] })
+    if (endereco.includes('/v2/hex/E4A733')) {
+      return Response.json({ ac: [{ hex: 'E4A733', r: 'PT-WSR', flight: 'PTWSR', lat: -15.6, lon: -56.2, alt_baro: 15000, seen_pos: 4 }] })
+    }
     return Response.json({ ac: [] })
   }
   try {
-    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WSX'] })
+    const posicoes = await buscarPosicoes({ hex: ['E4A733'], matriculas: ['PT-WSR', 'PR-LRM'] })
     assert.equal(posicoes.length, 1)
-    assert.equal(posicoes[0].fonte, 'adsb_lol')
-    assert.equal(provedorIndisponivel(), false)
-    assert.ok(consultas.some((url) => url.includes('airplanes.live/v2/reg/')))
-    assert.ok(consultas.some((url) => url.includes('adsb.lol/v2/reg/')))
+    assert.equal(posicoes[0].hex, 'E4A733')
+    assert.ok(consultas.some(url => url.includes('/v2/reg/')))
+    assert.ok(consultas.some(url => url.includes('/v2/hex/E4A733')))
   } finally { globalThis.fetch = anterior }
 })
 
-test('HTTP 429 na fonte primária não impede a outra fonte, nem confunde posição de outra aeronave', async () => {
-  configurarProvedor('airplanes_live')
+test('HTTP 429 respeita Retry-After e bloqueia novas chamadas durante a janela', async () => {
+  configurarProvedor('adsb_lol', 'chave-rate-limit')
   const anterior = globalThis.fetch
-  globalThis.fetch = async (url) => {
-    if (String(url).includes('airplanes.live')) return new Response('rate limit', { status: 429 })
-    return Response.json({
-      ac: [
-        { hex: 'E0AB13', flight: 'PTWSY', lat: -15.5, lon: -56.3, alt_baro: 16000, seen_pos: 1 },
-        { hex: 'E0AB14', flight: 'OUTRO', r: 'PT-ABC', lat: -15.5, lon: -56.3, seen_pos: 1 },
-      ],
-    })
+  let chamadas = 0
+  globalThis.fetch = async () => {
+    chamadas++
+    return new Response('rate limit', { status: 429, headers: { 'Retry-After': '90' } })
   }
   try {
-    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WSY'] })
-    assert.deepEqual(posicoes.map((item) => item.hex), ['E0AB13'])
-    assert.equal(provedorIndisponivel(), false)
-  } finally { globalThis.fetch = anterior }
-})
-
-test('idade negativa no provedor primário não suprime fallback com posição válida', async (t) => {
-  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-11-11T12:00:00Z') })
-  configurarProvedor('airplanes_live')
-  const anterior = globalThis.fetch
-  globalThis.fetch = async (url) => Response.json({
-    ac: [{ hex: 'E0AB16', r: 'PT-WNG', lat: -15.8, lon: -56.3, alt_baro: 10000, seen_pos: String(url).includes('airplanes.live') ? -1 : 4 }],
-  })
-  try {
-    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WNG'] })
-    assert.equal(posicoes.length, 1)
-    assert.equal(posicoes[0].fonte, 'adsb_lol')
-    assert.equal(posicoes[0].visto_ha_s, 4)
-  } finally { globalThis.fetch = anterior }
-})
-
-test('resposta só com avião desatualizado não suprime tentativa na outra fonte', async () => {
-  configurarProvedor('airplanes_live')
-  const anterior = globalThis.fetch
-  globalThis.fetch = async (url) => Response.json({
-    ac: [{
-      hex: 'E0AB15', r: 'PT-WST', lat: -15.8, lon: -56.3,
-      alt_baro: 10000, seen_pos: String(url).includes('airplanes.live') ? 200 : 2,
-    }],
-  })
-  try {
-    const posicoes = await buscarPosicoes({ hex: [], matriculas: ['PT-WST'] })
-    assert.equal(posicoes.length, 1)
-    assert.equal(posicoes[0].fonte, 'adsb_lol')
-    assert.ok(posicoes[0].visto_ha_s < 120)
+    const primeira = await buscarResultadoPosicoes({ hex: [], matriculas: ['PT-429'] })
+    const segunda = await buscarResultadoPosicoes({ hex: [], matriculas: ['PP-429'] })
+    assert.equal(primeira.disponivel, false)
+    assert.equal(primeira.retry_after_s, 90)
+    assert.equal(segunda.disponivel, false)
+    assert.equal(chamadas, 1)
   } finally { globalThis.fetch = anterior }
 })
