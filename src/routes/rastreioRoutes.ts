@@ -312,9 +312,9 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       if (posicao?.hex && identidade === matricula) hexPorAeronave.set(alvo.aeronave_id, posicao.hex)
     }
     if (hexPorAeronave.size) {
-      await db.batch([...hexPorAeronave.entries()].map(([aeronaveId, hex]) => db.prepare(
-        \"UPDATE aeronave SET icao_hex = ?1 WHERE id = ?2 AND (icao_hex IS NULL OR trim(icao_hex) = '')\",
-      ).bind(hex, aeronaveId)))
+      await db.batch([...hexPorAeronave.entries()].map(([aeronaveId, hex]) =>
+        db.prepare("UPDATE aeronave SET icao_hex = ?1 WHERE id = ?2 AND (icao_hex IS NULL OR trim(icao_hex) = '')").bind(hex, aeronaveId)
+      ))
     }
   }
 
