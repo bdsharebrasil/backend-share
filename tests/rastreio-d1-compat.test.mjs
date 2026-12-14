@@ -2,12 +2,16 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import { statusOperacaoRastreio } from '../src/routes/rastreioRoutes.ts'
+import { dadosIcaoAeronave, CadastroAeronaveInvalido } from '../src/lib/cadastroAeronave.ts'
 
 const source = await readFile(new URL('../src/routes/rastreioRoutes.ts', import.meta.url), 'utf8')
+const cadastro = await readFile(new URL('../src/lib/cadastroAeronave.ts', import.meta.url), 'utf8')
+const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8')
 
 test('rastreio D1 tolera aeronave sem coluna icao_hex e mantém fallback por matrícula', () => {
   assert.match(source, /pragma_table_info\('aeronave'\)/)
-  assert.match(source, /\?\s*'a\.icao_hex'\s*:\s*'NULL AS icao_hex'/)
+  assert.match(source, /possuiIcaoHex/)
+  assert.match(source, /NULL AS icao_hex/)
   assert.match(source, /matriculas: \[\.\.\.new Set\(alvosRastreio\.map\(\(item\) => item\.matricula_registro\)\.filter\(Boolean\)\)\]/)
 })
 
@@ -33,3 +37,17 @@ test('consulta individual ADS-B aceita matrícula ou hex e preserva o formato ac
   assert.match(source, /return c\.json\(\{ ac: correspondentes\.map/)
 })
 
+
+
+test('HEX Mode-S é editável, validado e gravado em maiúsculas no cadastro', () => {
+  assert.equal(dadosIcaoAeronave({ icao_hex: 'e4a733' }).icao_hex, 'E4A733')
+  assert.equal(dadosIcaoAeronave({ icao_hex: '' }).icao_hex, null)
+  assert.throws(() => dadosIcaoAeronave({ icao_hex: 'P46T' }), CadastroAeronaveInvalido)
+  assert.match(cadastro, /'icao_hex'/)
+  assert.match(source, /UPDATE aeronave SET icao_hex = \\?1 WHERE id = \\?2/)
+})
+
+test('deploy garante a coluna HEX antes de aplicar os endereços Mode-S', () => {
+  assert.match(deploy, /20261015_aeronave_icao_hex\\.sql/)
+  assert.match(deploy, /20261214_aeronave_hex_rastreio\\.sql/)
+})
