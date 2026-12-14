@@ -88,10 +88,10 @@ export function calcularBalancoMensal(
     // do rateio ao último pagador quando já existe esse detalhamento.
     const custoGrupo = grupo.reduce((s, r) => s + r.devido, 0)
     for (const r of grupo) {
-      const eventos = pagamentosPorRateio.get(r.id)
-      if (eventos) {
+      const eventos = (pagamentosPorRateio.get(r.id) ?? [])
+        .filter(pagamento => String(pagamento.status || '').toUpperCase() === 'CONFIRMADO')
+      if (eventos.length) {
         for (const pagamento of eventos) {
-          if (pagamento.status.toUpperCase() !== 'CONFIRMADO') continue
           if (pagamento.tipoPagador?.toUpperCase() !== 'COTISTA') continue
           if (!pagamento.data) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
           if (pagamento.data.slice(0, 10) > fim) continue
@@ -100,7 +100,7 @@ export function calcularBalancoMensal(
         continue
       }
 
-      // Compatibilidade com registros antigos sem parcelas detalhadas.
+      // Compatibilidade com registros antigos sem parcelas confirmadas.
       const v = centavos(r.pagoReal)
       if (!v || !r.direto) continue
       if (!r.dataPagamento) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
