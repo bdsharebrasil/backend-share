@@ -95,7 +95,6 @@ function endpoint(provedor: string, tipo: 'hex' | 'reg' | 'callsign', identifica
 /** Faz uma consulta em lote, sem transformar 1 erro HTTP em falha de todas as aeronaves. */
 async function consultar(provedor: string, hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
   const alternativas = [...new Set(matriculas.flatMap(variantesMatricula))]
-  const consultas: Array<{ tipo: 'hex' | 'reg' | 'callsign'; ids: string[] }> = []
   // Uma chamada em lote por consulta: HEX quando já cobre os alvos, senão matrícula.
   const usarHex = hex.length > 0 && (matriculas.length === 0 || hex.length >= matriculas.length)
   const consultas: Array<{ tipo: 'hex' | 'reg'; ids: string[] }> = usarHex
@@ -172,14 +171,14 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       idadesCorrespondentes,
     }))
   }
-  return { posicoes, disponivel: respondeu }
+  return { posicoes, disponivel: respondeu, retry_after_s: bloqueadoAte > Date.now() ? Math.ceil((bloqueadoAte - Date.now()) / 1000) : undefined }
 }
 
 /** Não reciclar um ponto de 3 minutos atrás como se tivesse sido visto agora. */
 function envelhecer(resultado: ResultadoConsulta, consultadoEm: number): ResultadoConsulta {
   const segundos = Math.max(0, (Date.now() - consultadoEm) / 1000)
   return {
-    disponivel: resultado.disponivel,
+    ...resultado,
     posicoes: resultado.posicoes.map((posicao) => ({
       ...posicao,
       visto_ha_s: posicao.observado_em_ms != null ? Math.max(0, (Date.now() - posicao.observado_em_ms) / 1000)
@@ -208,7 +207,7 @@ async function buscarSemCache(hex: string[], matriculas: string[]): Promise<Resu
   const primario = 'adsb_lol'
   const principal = await consultar(primario, hex, matriculas)
   const esperado = Math.max(hex.length, matriculas.length)
-  if (principal.retry_after_s || principal.posicoes.length >= esperado || !hex.length) return principal
+  if (principal.retry_after_s || principal.posicoes.length >= esperado || !hex.length || hex.length >= matriculas.length) return principal
 
   // Só tenta recuperar pelo HEX quando a busca em lote por matrícula não encontrou
   // cobertura suficiente; a recuperação tem cache próprio para não duplicar a cota.
