@@ -1,5 +1,6 @@
 /** Valores em centavos. Custos por competência; pagamentos até a data de corte.
- * O estado atual do rateio é a única fonte de pagamento; o histórico é auditoria.
+ * Quando há parcelas detalhadas, elas definem valor, data e pagador de cada baixa.
+ * O resumo do rateio é usado apenas para registros legados sem detalhamento.
  * Não usa lançamentos de caixa como despesas e não considera zero como ausente.
  */
 export type ParticipanteBalanco = { id: string; nome: string; dominio: string }
@@ -22,10 +23,16 @@ function centavos(n: number) {
 }
 const ativos = (s: string) => !['CANCELADO', 'ESTORNO'].includes(s.toUpperCase())
 export function calcularBalancoMensal(
-  participantes: ParticipanteBalanco[], rateios: RateioBalanco[], _pagamentos: PagamentoBalanco[],
+  participantes: ParticipanteBalanco[], rateios: RateioBalanco[], pagamentos: PagamentoBalanco[],
   ajustes: AjusteBalanco[], inicio: string, fim: string, meses?: string[],
 ) {
   const avisos = new Set<string>()
+  const pagamentosPorRateio = new Map<string, PagamentoBalanco[]>()
+  for (const pagamento of pagamentos) {
+    const eventos = pagamentosPorRateio.get(pagamento.rateioId) ?? []
+    eventos.push(pagamento)
+    pagamentosPorRateio.set(pagamento.rateioId, eventos)
+  }
   const cad = new Map(participantes.map(p => [p.id, p]))
   const todas = new Map(rateios.filter(r => ativos(r.status)).map(r => [r.id, { ...r, devido: centavos(r.devido) }]))
   for (const a of ajustes) {
@@ -76,14 +83,29 @@ export function calcularBalancoMensal(
       pagos.set(pagador!, (pagos.get(pagador!) || 0) + valor)
       aplicacoes.push({ pagadorId: pagador!, rateio, valor, legado })
     }
-    // A baixa atual pode substituir uma baixa anterior. Nunca somar eventos de auditoria.
+    // Parcelas detalhadas preservam pagamentos mistos (holding e cotista), além
+    // de baixas feitas por mais de um cotista. Não atribuir o total consolidado
+    // do rateio ao último pagador quando já existe esse detalhamento.
     const custoGrupo = grupo.reduce((s, r) => s + r.devido, 0)
     for (const r of grupo) {
+      const eventos = pagamentosPorRateio.get(r.id)
+      if (eventos) {
+        for (const pagamento of eventos) {
+          if (pagamento.status.toUpperCase() !== 'CONFIRMADO') continue
+          if (pagamento.tipoPagador?.toUpperCase() !== 'COTISTA') continue
+          if (!pagamento.data) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
+          if (pagamento.data.slice(0, 10) > fim) continue
+          registrar(pagamento.pagadorId, centavos(pagamento.valor), r)
+        }
+        continue
+      }
+
+      // Compatibilidade com registros antigos sem parcelas detalhadas.
       const v = centavos(r.pagoReal)
       if (!v || !r.direto) continue
       if (!r.dataPagamento) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
       if (r.dataPagamento > fim) continue
-      // Um desembolso integral pode cobrir as outras parcelas da mesma despesa.
+      // Um desembolso integral legado pode cobrir as outras parcelas da mesma despesa.
       registrar(r.pagadorId, v, r, v >= custoGrupo)
     }
     const totalPago = [...pagos.values()].reduce((s, v) => s + v, 0)
