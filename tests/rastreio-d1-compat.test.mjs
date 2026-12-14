@@ -48,6 +48,6 @@ test('HEX Mode-S é editável, validado e gravado em maiúsculas no cadastro', (
 })
 
 test('deploy garante a coluna HEX antes de aplicar os endereços Mode-S', () => {
-  assert.match(deploy, /20261015_aeronave_icao_hex\\.sql/)
-  assert.match(deploy, /20261214_aeronave_hex_rastreio\\.sql/)
+  assert.ok(deploy.includes('20261015_aeronave_icao_hex.sql'))
+  assert.ok(deploy.includes('20261214_aeronave_hex_rastreio.sql'))
 })
