@@ -41,7 +41,7 @@ test('a aeronave PT-WSR aparece com posição ADS-B mesmo com solicitação pend
   const fetchAnterior = globalThis.fetch
   const igualdadeAnterior = crypto.subtle.timingSafeEqual
   crypto.subtle.timingSafeEqual = (a, b) => timingSafeEqual(new Uint8Array(a), new Uint8Array(b))
-  globalThis.fetch = async url => String(url).includes('/v2/callsign/')
+  globalThis.fetch = async url => String(url).includes('/v2/reg/')
     ? Response.json({ ac: [{ hex: 'E4A733', flight: 'PTWSR ', lat: -15.58, lon: -56.09, alt_baro: 8500, gs: 145, track: 90, seen_pos: 3 }] })
     : Response.json({ ac: [] })
   const env = {

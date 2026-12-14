@@ -16,12 +16,18 @@ function ambiente(t) {
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, percentual_sociedade REAL, codigo_cliente TEXT, status TEXT);
     CREATE TABLE categoria_movimentacao_cliente (id TEXT PRIMARY KEY, nome TEXT, subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT);
     -- O schema Share real não possui as subcategorias da tabela de cliente.
-    CREATE TABLE categoria_movimentacao_share (id TEXT PRIMARY KEY, nome TEXT, grupo_categoria TEXT);
+    CREATE TABLE categoria_movimentacao_share (id TEXT PRIMARY KEY, nome TEXT, grupo_categoria TEXT, tipo TEXT);
     CREATE TABLE fornecedores_favoritos (id TEXT PRIMARY KEY, apelido TEXT, nome_completo TEXT);
     CREATE TABLE fornecedores_combustivel (id TEXT PRIMARY KEY, nome_cidade TEXT, nome_fornecedor TEXT);
     CREATE TABLE agenda_contatos_fornecedores (id TEXT PRIMARY KEY, razao_social TEXT, empresa TEXT, nome_contato_responsavel TEXT);
     CREATE TABLE aeronave (id TEXT PRIMARY KEY, matricula_registro TEXT, fabricante TEXT, modelo TEXT);
-    CREATE TABLE solicitacoes_reserva_voo (id TEXT, numero_voo TEXT, data_agendada TEXT, aeronave_id TEXT, origem TEXT, destino TEXT);
+    CREATE TABLE solicitacoes_reserva_voo (
+      id TEXT, solicitacao_origem_id TEXT, numero_voo TEXT, data_agendada TEXT, aeronave_id TEXT,
+      cliente_id TEXT, socio_id TEXT, origem TEXT, destino TEXT, status TEXT, excluida_em TEXT
+    );
+    CREATE TABLE relatorio_despesa_viagem (
+      numero_voo TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, status TEXT
+    );
     CREATE TABLE envio_despesas (
       id TEXT PRIMARY KEY, tipo TEXT, descricao TEXT, valor REAL, valor_total_despesa REAL, data_despesa TEXT,
       vencimento TEXT, aeronave_id TEXT, observacoes TEXT, status TEXT, criado_por TEXT, grupo_categoria TEXT,
@@ -57,7 +63,7 @@ function ambiente(t) {
     INSERT INTO hold_socios VALUES ('s1','holding','Sócio 1'), ('s2','holding','Sócio 2');
     INSERT INTO cotista_aeronave VALUES ('c1','air',NULL,'s1',60,'01','ativo'), ('c2','air',NULL,'s2',40,'02','ativo');
     INSERT INTO categoria_movimentacao_cliente VALUES ('cat-cliente','MANUTENÇÃO',NULL,'PEÇAS',NULL,NULL);
-    INSERT INTO categoria_movimentacao_share VALUES ('cat-share','ADMINISTRAÇÃO','RECEITAS OPERACIONAIS');
+    INSERT INTO categoria_movimentacao_share VALUES ('cat-share','ADMINISTRAÇÃO','RECEITAS OPERACIONAIS','entrada');
     INSERT INTO fornecedores_favoritos VALUES ('fornecedor','Oficina','Oficina');
   `);
   const consultas = [];

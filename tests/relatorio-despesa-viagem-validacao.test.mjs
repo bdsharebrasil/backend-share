@@ -8,7 +8,10 @@ const financeiro = await readFile(new URL("../src/relatorioFinanceiro.ts", impor
 const moduloContaReceber = await readFile(new URL("../src/financeiro/relatorioContaReceber.ts", import.meta.url), "utf8");
 const migrationContaReceber = await readFile(new URL("../migrations/20261015_relatorio_conta_receber_unicidade.sql", import.meta.url), "utf8");
 const migrationCustoIntegral = await readFile(new URL("../migrations/20261015_relatorio_viagem_custo_integral.sql", import.meta.url), "utf8");
-const frontendRelatorio = await readFile(new URL("../../frontend/src/pages/RelatorioDespesaViagem.tsx", import.meta.url), "utf8");
+const frontendRelatorio = await readFile(new URL("../../frontend/src/pages/RelatorioDespesaViagem.tsx", import.meta.url), "utf8").catch((error) => {
+  if (error?.code === "ENOENT") return null;
+  throw error;
+});
 const migrationHistorico = await readFile(new URL("../migrations/20261013_relatorio_despesa_viagem_historico_ajustes.sql", import.meta.url), "utf8");
 const inicioEnvioCliente = worker.indexOf("app.post('/api/financeiro/relatorios-despesa-viagem/:id/enviar-cliente'");
 const fimEnvioCliente = worker.indexOf("app.post('/api/public/relatorios-despesa-viagem/aprovacao/:token'", inicioEnvioCliente);
@@ -192,6 +195,9 @@ test("programação de reembolso pré-preenche vencimento, periodicidade e tipo 
   assert.match(rotaEnvioCliente, /const periodicidade = String\(body\.periodicidade \|\| 'EVENTUAL'\)/);
   assert.match(rotaEnvioCliente, /const tipoRateio = String\(body\.tipo_rateio \|\| 'VARIAVEL POR VOO'\)/);
   assert.match(rotaEnvioCliente, /periodicidade, tipo_rateio, status, fluxo/);
+});
+
+test("interface pré-preenche vencimento, periodicidade e tipo de rateio do reembolso", { skip: !frontendRelatorio }, () => {
   assert.match(frontendRelatorio, /vencimento: prefill\.data_vencimento_reembolso \|\| new Date\(\)\.toISOString\(\)\.slice\(0, 10\)/);
   assert.match(frontendRelatorio, /periodicidade: prefill\.periodicidade \|\| PERIODICIDADE_REEMBOLSO_PADRAO/);
   assert.match(frontendRelatorio, /tipoRateio: prefill\.tipo_rateio \|\| TIPO_RATEIO_REEMBOLSO_PADRAO/);

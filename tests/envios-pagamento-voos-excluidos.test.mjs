@@ -13,6 +13,9 @@ test('seletor ignora excluídos e pernas inválidas, mantém encerrados e identi
     id TEXT PRIMARY KEY, solicitacao_origem_id TEXT, numero_voo TEXT,
     aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, data_agendada TEXT,
     origem TEXT, destino TEXT, status TEXT, excluida_em TEXT
+  );
+  CREATE TABLE relatorio_despesa_viagem (
+    numero_voo TEXT, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, status TEXT
   )`)
   const inserir = (id, raiz, numero, data, status, excluida = null, titular = 'C') =>
     db.prepare('INSERT INTO solicitacoes_reserva_voo VALUES (?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?)')

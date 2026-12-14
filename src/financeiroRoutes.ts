@@ -693,6 +693,13 @@ async function entidadeLancamentoFinanceiro(db: D1Database, id: string) {
   if (rateio) return rateio
   const rateioPai = await db.prepare('SELECT lancamento_id AS id, "rateio_despesas_pai" AS origem FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1').bind(id).first<Record<string, unknown>>()
   if (rateioPai) return rateioPai
+  let envio: Record<string, unknown> | null = null
+  try {
+    envio = await db.prepare('SELECT id FROM envio_despesas WHERE id = ?').bind(id).first<Record<string, unknown>>()
+  } catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('no such table: envio_despesas')) throw error
+  }
+  if (envio) return { id, origem: 'rateio_despesas_pai' }
   const rateioHold = await db.prepare('SELECT id, "rateio_hold" AS origem FROM rateio_hold WHERE id = ?').bind(id).first<Record<string, unknown>>()
   if (rateioHold) return rateioHold
   const lancamento = await db.prepare('SELECT id, "lancamentos" AS origem FROM lancamentos WHERE id = ?').bind(id).first<Record<string, unknown>>()
@@ -766,7 +773,23 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const rows = paiId
     ? await listar(db, `SELECT * FROM ${tabela} WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO' ORDER BY id`, paiId)
     : individual && individual.status !== 'CANCELADO' ? [individual] : []
-  if (!rows.length) throw new Error('rateio_nao_encontrado')
+  if (!rows.length) {
+    // A descrição pode ser corrigida pela chave de origem mesmo quando não há
+    // linhas de rateio carregáveis (por exemplo, despesas ainda em envio).
+    if (holding || Object.keys(body).length !== 1 || body.descricao == null) throw new Error('rateio_nao_encontrado')
+    const pai = paiId ? await db.prepare(`SELECT status FROM ${tabelaPai} WHERE id = ?`).bind(paiId).first<Record<string, unknown>>() : null
+    const status = String(pai?.status ?? '').toUpperCase()
+    const pago = ['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'LIQUIDADO'].includes(status)
+    if (pago && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) throw new Error('lancamento_baixado_edicao_restrita_gestor')
+    if (status && !pago && !['EM_ABERTO', 'EM_ATRASO', 'ABERTO', 'EM ABERTO'].includes(status)) throw new Error('status_rateio_nao_editavel')
+    const descricao = String(body.descricao).trim()
+    const statements: D1PreparedStatement[] = [
+      db.prepare("UPDATE rateio_despesas SET descricao_despesa = ?, atualizado_em = CURRENT_TIMESTAMP WHERE lancamento_id = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO'").bind(descricao, paiId),
+      ...await atualizacoesDescricaoVinculada(db, origem, id, descricao, paiId),
+    ]
+    await db.batch(statements)
+    return { ok: true, lancamento_id: paiId || id, rateios: await listar(db, `SELECT * FROM ${tabela} WHERE ${paiId ? coluna : 'id'} = ? ORDER BY id`, paiId || id) }
+  }
   const pai = paiId ? await db.prepare(`SELECT * FROM ${tabelaPai} WHERE id = ?`).bind(paiId).first<Record<string, unknown>>() : null
   const pago = rows.some(r => Number(r.valor_pago_real_centavos || 0) > 0 || ['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))
   if (pago && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) throw new Error('lancamento_baixado_edicao_restrita_gestor')
@@ -931,7 +954,7 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
     if (body.periodicidade !== undefined && origem !== 'lancamentos') campos.push(['periodicidade', body.periodicidade || null])
     if (body.observacoes !== undefined) campos.push(['observacoes', body.observacoes || null])
     if (origem === 'lancamentos') {
-      const atual = await db.prepare('SELECT * FROM lancamentos WHERE id=?').bind(id).first<Record<string,unknown>>()
+      const atual = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(id).first<Record<string,unknown>>()
       if (body.status != null && String(body.status).toUpperCase() !== String(atual?.status).toUpperCase() && !correcaoFluxo.length) return c.json({error:'altere_status_pela_baixa_ou_cancelamento'},409)
       if (body.valor_pago_centavos != null || body.rateios != null) return c.json({error:'altere_pagamento_ou_rateio_pela_operacao_especifica'},409)
       if (Object.prototype.hasOwnProperty.call(body,'categoria')) campos.push(['categoria_nome',body.categoria || null])

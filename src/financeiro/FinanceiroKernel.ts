@@ -1709,14 +1709,21 @@ export async function criarEntradaAvulsaShare(db: Database, body: Row, userId: s
     observacoes:nullableText(command.observacoes), origem_tipo:'ENTRADA_AVULSA', idempotency_key:key,
     reembolsavel:0, criado_por:userId,
   }
+  const lancamentoValues = Object.fromEntries(
+    Object.entries(row).filter(([column]) => schema.get('lancamentos')?.has(column)),
+  )
+  const contaReceberValues = {
+    id:contaId,lancamentos_id:lancamentoId,valor_centavos:amount,data_vencimento:dataVencimento,
+    categoria_id:category.categoria_share_id,categoria_nome:category.categoria_nome,descricao:command.descricao,
+    origem_tipo:'ENTRADA_AVULSA',idempotency_key:key+':CONTA_RECEBER',escopo_financeiro:'CAIXA_SHARE',
+    status:'EM_ABERTO',criado_por:userId
+  }
+  const contaReceberKnownValues = Object.fromEntries(
+    Object.entries(contaReceberValues).filter(([column]) => schema.get('contas_areceber')?.has(column)),
+  )
   await db.batch([
-    insertStatement(db,schema,'lancamentos',row,['id','fluxo','valor_centavos']),
-    insertStatement(db,schema,'contas_areceber',{
-      id:contaId,lancamentos_id:lancamentoId,valor_centavos:amount,data_vencimento:dataVencimento,
-      categoria_id:category.categoria_share_id,categoria_nome:category.categoria_nome,descricao:command.descricao,
-      origem_tipo:'ENTRADA_AVULSA',idempotency_key:key+':CONTA_RECEBER',escopo_financeiro:'CAIXA_SHARE',
-      status:'EM_ABERTO',criado_por:userId
-    },['id','lancamentos_id','valor_centavos']),
+    insertStatement(db,schema,'lancamentos',lancamentoValues,['id','fluxo','valor_centavos']),
+    insertStatement(db,schema,'contas_areceber',contaReceberKnownValues,['id','lancamentos_id','valor_centavos']),
     auditStatement(db,schema,'lancamentos',lancamentoId,'CRIACAO_ENTRADA_AVULSA',userId,null,amount,null,key),
   ])
   return {...row,contaReceberId:contaId,idempotent:false}

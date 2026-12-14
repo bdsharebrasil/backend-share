@@ -11,7 +11,7 @@ const conversion = route.slice(conversionStart, conversionEnd);
 
 test('conversão de reembolso Holding não exige email; reembolso fora da Holding continua protegido', () => {
   assert.match(conversion, /const envioHolding = String\(request\.tipo_caixa \?\? ''\)\.toUpperCase\(\) === 'HOLDING'/);
-  assert.match(conversion, /request\.tipo === 'reembolso' && !envioHolding && !\['EMAIL_ENVIADO', 'CONVERTIDO'\]/);
+  assert.match(conversion, /request\.tipo === 'reembolso' && !envioHolding && !request\.solicitacao_relatorio_id && !\['EMAIL_ENVIADO', 'CONVERTIDO'\]/);
   assert.match(conversion, /envie_o_email_antes_de_converter/);
 });
 

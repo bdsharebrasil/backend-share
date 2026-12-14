@@ -89,19 +89,34 @@ export function calcularBalancoMensal(
     const custoGrupo = grupo.reduce((s, r) => s + r.devido, 0)
     for (const r of grupo) {
       const eventos = (pagamentosPorRateio.get(r.id) ?? [])
-        .filter(pagamento => String(pagamento.status || '').toUpperCase() === 'CONFIRMADO')
-      if (eventos.length) {
+        .filter(p => String(p.status || '').toUpperCase() === 'CONFIRMADO')
+      const valorAtual = centavos(r.pagoReal)
+      const totalEventos = eventos.reduce((s, p) => s + centavos(p.valor), 0)
+      const pagadoresEventos = eventos
+        .filter(p => (p.tipoPagador || (p.pagadorId ? 'COTISTA' : '')).toUpperCase() === 'COTISTA')
+        .map(p => p.pagadorId)
+      // O ledger é um detalhamento, não evidência suficiente para sobrepor o
+      // estado vigente do rateio. Só usá-lo quando fecha o total atual e não
+      // contradiz o pagador hoje registrado; pagamentos antigos/estornados ou
+      // parcelas órfãs não podem ressuscitar baixa nem trocar o pagador.
+      const eventosAtuais = valorAtual > 0 && eventos.length > 0 && totalEventos === valorAtual
+        && (!r.pagadorId || pagadoresEventos.includes(r.pagadorId))
+      if (eventosAtuais) {
         for (const pagamento of eventos) {
-          if (pagamento.tipoPagador?.toUpperCase() !== 'COTISTA') continue
+          if ((pagamento.tipoPagador || (pagamento.pagadorId ? 'COTISTA' : '')).toUpperCase() !== 'COTISTA') continue
           if (!pagamento.data) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
           if (pagamento.data.slice(0, 10) > fim) continue
-          registrar(pagamento.pagadorId, centavos(pagamento.valor), r)
+          // Um único evento que reconcilia com a despesa inteira pode ser a
+          // baixa integral legada lançada em um rateio; parcelas menores não.
+          registrar(pagamento.pagadorId, centavos(pagamento.valor), r,
+            eventos.length === 1 && valorAtual >= custoGrupo)
         }
         continue
       }
 
-      // Compatibilidade com registros antigos sem parcelas confirmadas.
-      const v = centavos(r.pagoReal)
+      // Compatibilidade e autoridade do estado vigente quando o histórico não
+      // reconcilia com o total/pagador atual, inclusive quando pagoReal é zero.
+      const v = valorAtual
       if (!v || !r.direto) continue
       if (!r.dataPagamento) { avisos.add('Pagamento atual sem data: não incluído no corte.'); continue }
       if (r.dataPagamento > fim) continue
