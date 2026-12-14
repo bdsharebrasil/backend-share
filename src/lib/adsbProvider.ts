@@ -18,20 +18,24 @@ export type PosicaoAeronave = {
 }
 
 type ReadsbAircraft = Record<string, unknown>
-type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean }
+type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean; retry_after_s?: number }
 
-const CACHE_TTL_MS = 10_000
-// A API anônima do adsb.lol tem cota diária. Não insistir a cada atualização do painel.
-const FALLBACK_TTL_MS = 180_000
-const FALLBACK_COM_SINAL_TTL_MS = 45_000
+const CACHE_TTL_COM_CHAVE_MS = 120_000
+const CACHE_TTL_SEM_CHAVE_MS = 270_000
+const FALLBACK_TTL_MS = 20 * 60_000
 const cache = new Map<string, { expiraEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
 const cacheFallback = new Map<string, { consultadoEm: number; resultado: ResultadoConsulta }>()
 const pendentes = new Map<string, Promise<ResultadoConsulta>>()
 let ultimoProvedorIndisponivel = false
-let provedorConfigurado = ''
+let provedorConfigurado = 'adsb_lol'
+let apiKey = ''
+let bloqueadoAte = 0
 
-export function configurarProvedor(valor: string | undefined): void {
-  provedorConfigurado = String(valor || '').trim().toLowerCase()
+export function configurarProvedor(valor: string | undefined, chave?: string): void {
+  const solicitado = String(valor || '').trim().toLowerCase()
+  if (solicitado && solicitado !== 'adsb_lol') console.warn('[rastreio/provedor] provedor não suportado; usando adsb.lol', solicitado)
+  provedorConfigurado = 'adsb_lol'
+  apiKey = String(chave || '').trim()
 }
 
 export function normalizarMatricula(valor: string): string {
@@ -83,21 +87,20 @@ function normalizar(item: ReadsbAircraft, fonte: string, recebidoEm: number): Po
   }
 }
 
-function endpoint(provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
-  const base = provedor === 'airplanes_live' ? 'https://api.airplanes.live' : 'https://api.adsb.lol'
-  return `${base}/v2/${tipo}/${encodeURIComponent(identificadores.join(','))}`
+function endpoint(_provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
+  // Fonte gratuita única: não manter fallback ou rota para provedores pagos.
+  return `https://api.adsb.lol/v2/${tipo}/${encodeURIComponent(identificadores.join(','))}`
 }
 
 /** Faz uma consulta em lote, sem transformar 1 erro HTTP em falha de todas as aeronaves. */
 async function consultar(provedor: string, hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
   const alternativas = [...new Set(matriculas.flatMap(variantesMatricula))]
-  const consultas: Array<{ tipo: 'hex' | 'reg' | 'callsign'; ids: string[] }> = []
-  // A matrícula é prioritária porque o HEX informado no cadastro pode estar desatualizado.
-  if (alternativas.length) consultas.push({ tipo: 'reg', ids: alternativas })
-  if (hex.length) consultas.push({ tipo: 'hex', ids: hex })
-  // Quando o cadastro do provedor não associa a matrícula ao Mode-S, o transponder
-  // pode ainda anunciar PTWSR como callsign. A correspondência é validada no painel.
-  if (matriculas.length) consultas.push({ tipo: 'callsign', ids: matriculas })
+  // Uma chamada em lote por consulta: HEX quando já cobre os alvos, senão matrícula.
+  const usarHex = hex.length > 0 && (matriculas.length === 0 || hex.length >= matriculas.length)
+  const consultas: Array<{ tipo: 'hex' | 'reg'; ids: string[] }> = usarHex
+    ? [{ tipo: 'hex', ids: hex }]
+    : alternativas.length ? [{ tipo: 'reg', ids: alternativas }]
+      : hex.length ? [{ tipo: 'hex', ids: hex }] : []
   if (!consultas.length) return { posicoes: [], disponivel: true }
 
   let respondeu = false
@@ -108,8 +111,7 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
   const idadesCorrespondentes: Array<number | null> = []
   const unicas = new Map<string, PosicaoAeronave>()
   for (const [indice, { tipo, ids }] of consultas.entries()) {
-    // Airplanes.live limita as consultas públicas por segundo. Não fazer
-    // tentativas consecutivas instantâneas quando a matrícula não é encontrada.
+    // Evitar consultas consecutivas desnecessárias à API pública.
     if (indice > 0) await new Promise<void>((resolve) => setTimeout(resolve, 1100))
     const controlador = new AbortController()
     const timer = setTimeout(() => controlador.abort(), 6_000)
@@ -119,9 +121,16 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
         headers: {
           Accept: 'application/json',
           'User-Agent': 'ShareBrasil/1.0 (contato@sharebrasil.com.br)',
+          ...(provedor === 'adsb_lol' && apiKey ? { 'x-api-key': apiKey } : {}),
         },
         cf: { cacheTtl: 0 },
       })
+      if (resposta.status === 429) {
+        const retry = resposta.headers.get('Retry-After')?.trim()
+        const segundos = retry && /^\d+$/.test(retry) ? Math.max(30, Number(retry)) : 180
+        bloqueadoAte = Math.max(bloqueadoAte, Date.now() + segundos * 1000)
+        throw new Error(`adsb_${provedor}_429_retry_${segundos}`)
+      }
       if (!resposta.ok) throw new Error(`adsb_${provedor}_${resposta.status}`)
       const corpo = await resposta.json() as { ac?: ReadsbAircraft[] }
       respondeu = true
@@ -161,14 +170,14 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       idadesCorrespondentes,
     }))
   }
-  return { posicoes, disponivel: respondeu }
+  return { posicoes, disponivel: respondeu, retry_after_s: bloqueadoAte > Date.now() ? Math.ceil((bloqueadoAte - Date.now()) / 1000) : undefined }
 }
 
 /** Não reciclar um ponto de 3 minutos atrás como se tivesse sido visto agora. */
 function envelhecer(resultado: ResultadoConsulta, consultadoEm: number): ResultadoConsulta {
   const segundos = Math.max(0, (Date.now() - consultadoEm) / 1000)
   return {
-    disponivel: resultado.disponivel,
+    ...resultado,
     posicoes: resultado.posicoes.map((posicao) => ({
       ...posicao,
       visto_ha_s: posicao.observado_em_ms != null ? Math.max(0, (Date.now() - posicao.observado_em_ms) / 1000)
@@ -187,31 +196,30 @@ function combinar(resultados: ResultadoConsulta[]): ResultadoConsulta {
       if (!atual || idadePosicao < idadeAtual) posicoes.set(posicao.hex, posicao)
     }
   }
-  return { posicoes: [...posicoes.values()], disponivel: resultados.some((resultado) => resultado.disponivel) }
+  return { posicoes: [...posicoes.values()], disponivel: resultados.some((resultado) => resultado.disponivel), retry_after_s: resultados.find(resultado => resultado.retry_after_s)?.retry_after_s }
 }
 
 async function buscarSemCache(hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
-  const primario = provedorConfigurado === 'adsb_lol' ? 'adsb_lol' : 'airplanes_live'
-  const secundario = primario === 'airplanes_live' ? 'adsb_lol' : 'airplanes_live'
+  if (Date.now() < bloqueadoAte) {
+    return { posicoes: [], disponivel: false, retry_after_s: Math.ceil((bloqueadoAte - Date.now()) / 1000) }
+  }
+  const primario = 'adsb_lol'
   const principal = await consultar(primario, hex, matriculas)
   const esperado = Math.max(hex.length, matriculas.length)
-  const recentes = principal.posicoes.filter((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120).length
-  // Uma aeronave visível em outra rede pode faltar na primeira, mesmo com resposta HTTP 200.
-  if (principal.disponivel && recentes >= esperado) return principal
+  if (principal.retry_after_s || principal.posicoes.length >= esperado || !hex.length || hex.length >= matriculas.length) return principal
 
-  const chave = `${secundario}:${hex.join(',')}:${matriculas.join(',')}`
+  // Só tenta recuperar pelo HEX quando a busca em lote por matrícula não encontrou
+  // cobertura suficiente; a recuperação tem cache próprio para não duplicar a cota.
+  const chave = `adsb_lol:hex:${hex.join(',')}`
   const anterior = cacheFallback.get(chave)
-  let outraFonte: ResultadoConsulta
-  const validade = anterior?.resultado.posicoes.some(p => p.visto_ha_s != null && p.visto_ha_s <= 120)
-    ? FALLBACK_COM_SINAL_TTL_MS : FALLBACK_TTL_MS
-  if (anterior && Date.now() - anterior.consultadoEm < validade) {
-    outraFonte = envelhecer(anterior.resultado, anterior.consultadoEm)
-  } else {
-    outraFonte = await consultar(secundario, hex, matriculas)
-    // Evita esgotar a cota anônima, inclusive quando a fonte retorna vazio/429.
-    if (cacheFallback.size > 300) cacheFallback.clear()
-    cacheFallback.set(chave, { consultadoEm: Date.now(), resultado: outraFonte })
+  const armazenado = anterior ? envelhecer(anterior.resultado, anterior.consultadoEm) : null
+  if (anterior && Date.now() - anterior.consultadoEm < FALLBACK_TTL_MS) {
+    return combinar([principal, armazenado!])
   }
+
+  const outraFonte = await consultar(primario, hex, [])
+  if (cacheFallback.size > 300) cacheFallback.clear()
+  cacheFallback.set(chave, { consultadoEm: Date.now(), resultado: outraFonte })
   return combinar([principal, outraFonte])
 }
 
@@ -222,11 +230,12 @@ export async function buscarResultadoPosicoes(opts: IdentificadoresAdsb): Promis
   const matriculas = [...new Set(opts.matriculas.map(normalizarMatricula).filter(Boolean))].sort()
   const chave = `${provedorConfigurado}:${hex.join(',')}|${matriculas.join(',')}`
   if (!hex.length && !matriculas.length) return { posicoes: [], disponivel: true }
+  const ttlCache = apiKey ? CACHE_TTL_COM_CHAVE_MS : CACHE_TTL_SEM_CHAVE_MS
   const armazenado = cache.get(chave)
   if (armazenado && armazenado.expiraEm > Date.now()) {
     return envelhecer(
       { posicoes: armazenado.posicoes, disponivel: armazenado.disponivel },
-      armazenado.expiraEm - CACHE_TTL_MS,
+      armazenado.expiraEm - ttlCache,
     )
   }
   const existente = pendentes.get(chave)
@@ -236,7 +245,7 @@ export async function buscarResultadoPosicoes(opts: IdentificadoresAdsb): Promis
   try {
     const resultado = await pendente
     cache.set(chave, {
-      expiraEm: Date.now() + CACHE_TTL_MS,
+      expiraEm: Date.now() + (resultado.retry_after_s ? Math.max(30_000, Math.min(300_000, resultado.retry_after_s * 1000)) : ttlCache),
       posicoes: resultado.posicoes,
       disponivel: resultado.disponivel,
     })

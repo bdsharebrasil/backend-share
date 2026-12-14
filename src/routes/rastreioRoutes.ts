@@ -44,7 +44,7 @@ rastreioRoutes.get('/api/rastreio/aeronave/matricula/:matricula', async (c) => {
     return c.json({ error: 'matricula_ou_hex_invalido' }, 400)
   }
 
-  configurarProvedor(c.env.ADSB_PROVIDER)
+  configurarProvedor(c.env.ADSB_PROVIDER, c.env.ADSB_REGIONAL_API_KEY)
   try {
     const porHex = /^[0-9A-F]{6}$/.test(identificador)
     const { posicoes, disponivel } = await buscarResultadoPosicoes({
@@ -203,12 +203,11 @@ async function buscarPernas(db: D1Database, solicitacaoIds: string[]): Promise<M
 }
 
 export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?: string, somenteColeta = false) {
-  configurarProvedor(env.ADSB_PROVIDER)
+  configurarProvedor(env.ADSB_PROVIDER, env.ADSB_REGIONAL_API_KEY)
   const db = env.SHARE_DB
   const aeronaveSchema = await db.prepare("SELECT name FROM pragma_table_info('aeronave')").all<{ name: string }>()
-  const colunaIcaoHex = (aeronaveSchema.results || []).some((column) => column.name === 'icao_hex')
-    ? 'a.icao_hex'
-    : 'NULL AS icao_hex'
+  const possuiIcaoHex = (aeronaveSchema.results || []).some((column) => column.name === 'icao_hex')
+  const colunaIcaoHex = possuiIcaoHex ? 'a.icao_hex' : 'NULL AS icao_hex'
 
   // Status operacional vem da ÚLTIMA PERNA da jornada mais recente (decolado / acionado / em_solo / aprovada ...)
   const jornadaDisponivel = await jornadaOperacionalDisponivel(db)
@@ -301,6 +300,24 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     const callsign = normalizarMatricula(item.callsign || '')
     if (callsign && matriculasEsperadas.has(callsign)) porChave.set(callsign, item)
   })
+  // Aprende o HEX Mode-S somente quando matrícula/callsign coincide exatamente
+  // com o cadastro; nunca infere o endereço a partir do modelo ou designador ICAO.
+  if (possuiIcaoHex) {
+    const hexPorAeronave = new Map<string, string>()
+    for (const alvo of [...emVoo, ...aeronavesRegistradas]) {
+      const matricula = normalizarMatricula(alvo.matricula_registro || '')
+      if (!alvo.aeronave_id || alvo.icao_hex || !matricula) continue
+      const posicao = porChave.get(matricula)
+      const identidade = normalizarMatricula(posicao?.matricula || posicao?.callsign || '')
+      if (posicao?.hex && identidade === matricula) hexPorAeronave.set(alvo.aeronave_id, posicao.hex)
+    }
+    if (hexPorAeronave.size) {
+      await db.batch([...hexPorAeronave.entries()].map(([aeronaveId, hex]) =>
+        db.prepare("UPDATE aeronave SET icao_hex = ?1 WHERE id = ?2 AND (icao_hex IS NULL OR trim(icao_hex) = '')").bind(hex, aeronaveId)
+      ))
+    }
+  }
+
   const indisponivel = !disponivel
 
   const selecionados = new Set(emVoo.map((item) => item.id))
@@ -442,6 +459,7 @@ rastreioRoutes.get('/api/colaborador/meus-voos/:id/acompanhamento', async c => {
   let posicao: PosicaoAeronave | null = null
   let indisponivel = false
   if (atual) {
+    configurarProvedor(c.env.ADSB_PROVIDER, c.env.ADSB_REGIONAL_API_KEY)
     try {
       const { posicoes, disponivel } = await buscarResultadoPosicoes({ hex: voo.icao_hex ? [voo.icao_hex] : [], matriculas: voo.matricula_registro ? [voo.matricula_registro] : [] })
       posicao = posicoes.find(p => (voo.icao_hex && p.hex.toUpperCase() === voo.icao_hex.toUpperCase())
