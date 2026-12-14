@@ -12,6 +12,7 @@ test('rastreio D1 tolera aeronave sem coluna icao_hex e mantém fallback por mat
   assert.match(source, /pragma_table_info\('aeronave'\)/)
   assert.match(source, /possuiIcaoHex/)
   assert.match(source, /NULL AS icao_hex/)
+  assert.match(source, /a\.id AS aeronave_id/, 'aeronaves sem voo também precisam do ID usado na gravação automática do HEX')
   assert.match(source, /matriculas: \[\.\.\.new Set\(alvosRastreio\.map\(\(item\) => item\.matricula_registro\)\.filter\(Boolean\)\)\]/)
 })
 
