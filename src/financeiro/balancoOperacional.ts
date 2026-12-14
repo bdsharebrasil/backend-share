@@ -26,7 +26,7 @@ export function categoriasRelatorioViagem(valor: unknown): Record<string, number
     if (!item || item.valor == null || item.valor === '' || !Number.isFinite(Number(item.valor))) return null
     const categoria = String(item.categoria || 'Outros').trim() || 'Outros'
     const chave = categoria.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()
-    const nome = Object.hasOwn(nomes, chave) ? nomes[chave] : categoria
+    const nome = Object.prototype.hasOwnProperty.call(nomes, chave) ? nomes[chave] : categoria
     totais.set(nome, (totais.get(nome) ?? 0) + Math.round(Number(item.valor) * 100))
   }
   return Object.fromEntries(totais)
