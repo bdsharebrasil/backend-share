@@ -1,5 +1,5 @@
 const camposIcao = [
-  'designador_icao', 'esteira_turbulencia', 'equipamentos_icao', 'vigilancia_icao', 'pbn_icao',
+  'icao_hex', 'designador_icao', 'esteira_turbulencia', 'equipamentos_icao', 'vigilancia_icao', 'pbn_icao',
   'cor_marcas', 'radio_emergencia_icao', 'equipamento_sobrevivencia_icao', 'coletes_salva_vidas_icao', 'botes_icao',
 ] as const
 
@@ -28,6 +28,7 @@ export function dadosIcaoAeronave(body: Record<string, unknown>): Record<string,
   for (const campo of camposIcao) {
     if (!Object.prototype.hasOwnProperty.call(body, campo)) continue
     const valor = texto(body[campo], campo, 120)?.toUpperCase() ?? null
+    if (valor && campo === 'icao_hex' && !/^[0-9A-F]{6}$/.test(valor)) throw new CadastroAeronaveInvalido(campo)
     if (valor && campo === 'designador_icao' && !/^[A-Z0-9]{2,4}$/.test(valor)) throw new CadastroAeronaveInvalido(campo)
     if (valor && campo === 'esteira_turbulencia' && !/^[LMHJ]$/.test(valor)) throw new CadastroAeronaveInvalido(campo)
     dados[campo] = valor
