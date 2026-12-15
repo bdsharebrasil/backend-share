@@ -86,6 +86,7 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   const periodicidade = text(data.periodicidade || 'ÚNICO')
   const descricao = text(data.descricao)
   const fluxo = text(data.fluxo).toUpperCase()
+  const ehAporte = fluxo === 'APORTE'
   const dataVencimento = fluxo === 'APORTE' ? null : nullable(data.data_vencimento) ?? dataEmissao
   const valor = Number(data.valor_centavos)
   if (!holdingId || !dateValid(dataEmissao) || (dataVencimento !== null && !dateValid(dataVencimento)) || !descricao
@@ -94,23 +95,43 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
     fail('Dados da movimentação da holding inválidos', 'dados_movimento_holding_invalidos')
   }
   if (!(PERIODICIDADES_RATEIO as readonly string[]).includes(periodicidade)) fail('Periodicidade inválida', 'periodicidade_holding_invalida')
-  const tipoRateio = text(data.tipo_rateio || 'EXTRA').toUpperCase()
+  const tipoRateio = ehAporte ? 'FIXO' : text(data.tipo_rateio || 'EXTRA').toUpperCase()
   if (!(TIPOS_RATEIO as readonly string[]).includes(tipoRateio)) fail('Tipo de rateio inválido', 'tipo_rateio_invalido')
 
-  const holding = await db.prepare('SELECT id FROM holdings WHERE id = ? LIMIT 1').bind(holdingId).first<{ id: string }>()
-  if (!holding) fail('Holding não encontrada', 'holding_nao_encontrada')
+  const holding = await db.prepare('SELECT id, aeronave_id FROM holdings WHERE id = ? LIMIT 1')
+    .bind(holdingId).first<{ id: string; aeronave_id: string | null }>()
+  if (!holding) return fail('Holding não encontrada', 'holding_nao_encontrada')
   const aeronaveId = nullable(data.aeronave_id)
   if (aeronaveId && !await db.prepare('SELECT id FROM aeronave WHERE id = ? LIMIT 1').bind(aeronaveId).first()) fail('Aeronave inválida', 'aeronave_invalida')
   const socioId = nullable(data.socio_id)
   if (socioId && !await db.prepare('SELECT id FROM hold_socios WHERE id = ? AND holding_id = ? LIMIT 1').bind(socioId, holdingId).first()) fail('Sócio não pertence à holding', 'socio_nao_pertence_a_holding')
 
-  const categoriaId = nullable(data.categoria_id)
-  let categoriaNome = nullable(data.categoria_nome)
+  const contaBancariaId = ehAporte ? nullable(data.conta_bancaria_id) : null
+  const formaPagamento = ehAporte ? nullable(data.forma_pagamento ?? data.formaPagamento) : null
+  if (ehAporte) {
+    if (!socioId) fail('Sócio obrigatório para aporte', 'socio_aporte_obrigatorio')
+    if (!aeronaveId) fail('Aeronave obrigatória para aporte', 'aeronave_aporte_obrigatoria')
+    if (!contaBancariaId || !formaPagamento) fail('Conta bancária e forma de pagamento obrigatórias para aporte', 'dados_aporte_incompletos')
+    const conta = await db.prepare(`SELECT id, tipo_caixa, holding_id FROM contas_bancarias
+      WHERE id = ? AND ativo = 1 LIMIT 1`).bind(contaBancariaId).first<{ id: string; tipo_caixa: string | null; holding_id: string | null }>()
+    if (!conta || !['HOLD', 'HOLDING'].includes(String(conta.tipo_caixa ?? '').toUpperCase()) || conta.holding_id !== holdingId) {
+      fail('Conta bancária inválida para esta holding', 'conta_bancaria_holding_invalida')
+    }
+    if (holding.aeronave_id && holding.aeronave_id !== aeronaveId) fail('Aeronave divergente da holding', 'aeronave_divergente_da_holding')
+    const vinculoAtivo = await db.prepare(`SELECT id FROM cotista_aeronave
+      WHERE socio_id = ? AND aeronave_id = ? AND COALESCE(status, 'ativo') <> 'inativo' LIMIT 1`)
+      .bind(socioId, aeronaveId).first()
+    if (!vinculoAtivo) fail('Sócio não está vinculado à aeronave do aporte', 'socio_aporte_sem_vinculo_aeronave')
+  }
+
+  const categoriaId = ehAporte ? null : nullable(data.categoria_id)
+  let categoriaNome = ehAporte ? 'ENTRADA BANCARIA' : nullable(data.categoria_nome)
   if (categoriaId) {
     const categoria = await db.prepare('SELECT id, nome FROM categoria_movimentacao_cliente WHERE id = ? LIMIT 1').bind(categoriaId).first<{ id: string; nome: string | null }>()
     if (!categoria) return fail('Categoria inválida para a holding', 'categoria_holding_invalida')
     categoriaNome = categoria.nome ?? categoriaNome
   }
+  const grupoCategoria = ehAporte ? 'APORTE CLIENTE' : nullable(data.grupo_categoria)
   const fornecedorId = nullable(data.fornecedor_id)
   let fornecedorNome = nullable(data.fornecedor_nome)
   if (fornecedorId) {
@@ -122,7 +143,9 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   const idempotencyKey = nullable(data.idempotency_key)
   if (idempotencyKey && idempotencyKey.length > 128) fail('Chave de idempotência inválida', 'idempotency_key_invalida')
 
-  const linhas = Array.isArray(data.rateios) ? data.rateios as Row[] : []
+  const linhas = ehAporte
+    ? [{ socio_id: socioId, percentual: 100, valor_centavos: valor }]
+    : Array.isArray(data.rateios) ? data.rateios as Row[] : []
   const preparadas: Array<{ id: string; socio: string; valor: number; percentual: number }> = []
   if (linhas.length) {
     if (!aeronaveId) fail('Aeronave obrigatória para rateio', 'aeronave_obrigatoria_para_rateio')
@@ -151,7 +174,9 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
       && existing.descricao === descricao && nullable(existing.numero_doc) === nullable(data.numero_doc)
       && existing.fornecedor_id === fornecedorId && nullable(existing.fornecedor_nome) === fornecedorNome
       && existing.categoria_id === categoriaId && nullable(existing.categoria_nome) === categoriaNome
-      && nullable(existing.grupo_categoria) === nullable(data.grupo_categoria)
+      && nullable(existing.grupo_categoria) === grupoCategoria
+      && (!ehAporte || (nullable(existing.conta_bancaria_id) === contaBancariaId
+        && nullable(existing.forma_pagamento) === formaPagamento))
       && existing.fluxo === fluxo && Number(existing.valor_centavos) === valor
       && nullable(existing.observacoes) === nullable(data.observacoes)
     if (!sameFields) return false
@@ -183,19 +208,20 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   const statements: D1PreparedStatement[] = [db.prepare(`INSERT INTO movimentos_holding
     (id, holding_id, socio_id, aeronave_id, tipo_caixa, data_emissao, data_vencimento, periodicidade, descricao, numero_doc,
      fornecedor_id, fornecedor_nome, categoria_id, categoria_nome, grupo_categoria, fluxo,
-     valor_centavos, status, pago_diretamente, observacoes, criado_por, idempotency_key)
-    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+     valor_centavos, status, data_pagamento, conta_bancaria_id, forma_pagamento, pago_diretamente, observacoes, criado_por, idempotency_key)
+    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
     .bind(movementId, holdingId, socioId, aeronaveId, dataEmissao, dataVencimento, periodicidade, descricao, nullable(data.numero_doc),
-      fornecedorId, fornecedorNome, categoriaId, categoriaNome, nullable(data.grupo_categoria), fluxo, valor,
-      status, nullable(data.observacoes), actor, idempotencyKey)]
+      fornecedorId, fornecedorNome, categoriaId, categoriaNome, grupoCategoria, fluxo, valor,
+      status, ehAporte ? dataEmissao : null, contaBancariaId, formaPagamento, nullable(data.observacoes), actor, idempotencyKey)]
   for (const line of preparadas) {
     statements.push(db.prepare(`INSERT INTO rateio_hold
-      (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, categoria_id, categoria_nome,
+      (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, data_pagamento, categoria_id, categoria_nome,
        tipo_rateio, percentual_sociedade, percentual_uso, valor_total_centavos, valor_rateado_centavos,
        valor_pago_real_centavos, status, descricao_despesa, fornecedor_id, fornecedor, observacoes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, 0, 'EM_ABERTO', ?, ?, ?, ?)`)
-      .bind(line.id, movementId, aeronaveId, line.socio, dataEmissao, dataVencimento, categoriaId, categoriaNome,
-        tipoRateio, line.percentual, valor, line.valor, descricao, fornecedorId, fornecedorNome, nullable(data.observacoes)))
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(line.id, movementId, aeronaveId, line.socio, dataEmissao, dataVencimento, ehAporte ? dataEmissao : null,
+        categoriaId, categoriaNome, tipoRateio, line.percentual, valor, line.valor, ehAporte ? line.valor : 0,
+        ehAporte ? 'RECEBIDO' : 'EM_ABERTO', descricao, fornecedorId, fornecedorNome, nullable(data.observacoes)))
   }
   try {
     await db.batch(statements)

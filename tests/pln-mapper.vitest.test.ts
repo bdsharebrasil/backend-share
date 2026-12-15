@@ -35,6 +35,27 @@ describe('integração PLN mapper e validação local', () => {
     expect(payload.icaoMessage.otherInfo).toBe('DOF/261216 ORGN/SBBRZXZ')
   })
 
+  it('mantém assinatura separada da tripulação e representa cadastro vazio de botes', () => {
+    const form = { ...base, pilotoAnacCode: '130042', copilotoAnacCode: '987654' }
+    const payload = mapearPayloadPln(form, { ...identidade, anacCode: '181383' })
+
+    expect(payload.callSign).toBe(false)
+    expect(payload.draftId).toBeNull()
+    expect(payload.supInfo).toMatchObject({
+      boatD: false, boatNumber: null, boatCapacity: null, boatRefuge: false, boatColor: '',
+      pilot: 'PILOTO TESTE', anacCode: '130042', secondAnacCode: '987654',
+    })
+    expect(payload.signature.anacCode).toBe('181383')
+  })
+
+  it('bloqueia qualquer cadastro de botes enquanto o formato não estiver confirmado', () => {
+    const errors = validarFormulario({ ...base, botes: '1 4 AMARELO' })
+    expect(errors).toContainEqual({
+      campo: 'botes',
+      mensagem: 'Formato dos botes ainda não confirmado; limpe o campo antes de validar.',
+    })
+  })
+
   it('reporta campos inválidos por nome para o formulário', () => {
     const invalid = { ...base, adep: 'SB', ades: 'SB', eobt: '29:99', eet: '', velocidade: '120KT', nivel: 'FL085', equipamento: 'BAD', pessoasABordo: 'muitos' }
     const fields = validarFormulario(invalid).map(item => item.campo)

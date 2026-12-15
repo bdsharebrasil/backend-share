@@ -50,7 +50,13 @@ function formBody(value: unknown): FormularioIcao | null {
   const v = value as Record<string, unknown>
   const fields = ['identificacao','regraVoo','tipoVoo','numeroAeronaves','tipoAeronave','esteira','equipamento','adep','dataVoo','eobt','velocidade','nivel','rota','ades','eet','alternado1','alternado2','outrasInformacoes','autonomia','pessoasABordo','radioEmergencia','sobrevivencia','coletes','botes','corAeronave','observacoes','piloto']
   if (fields.some(key => typeof v[key] !== 'string')) return null
-  return Object.fromEntries(fields.map(key => [key, v[key]])) as unknown as FormularioIcao
+  const crewCodeFields = ['pilotoAnacCode', 'copilotoAnacCode']
+  if (crewCodeFields.some(key => v[key] !== undefined && typeof v[key] !== 'string')) return null
+  return {
+    ...Object.fromEntries(fields.map(key => [key, v[key]])),
+    pilotoAnacCode: typeof v.pilotoAnacCode === 'string' ? v.pilotoAnacCode : '',
+    copilotoAnacCode: typeof v.copilotoAnacCode === 'string' ? v.copilotoAnacCode : '',
+  } as unknown as FormularioIcao
 }
 async function cachedToken(c: any): Promise<string> {
   const env = c.env as Env
@@ -108,16 +114,22 @@ plnRoutes.post('/pln/validar', async c => {
     const identity = parseSigmaIdentity(userDetails, aftnAddress)
     const awareDcerta = confirmacoes.awareDcerta === true
     const payload = mapearPayloadPln(formulario, identity, awareDcerta)
-    const payloadHash = await digest(payload)
     const result = await callWithSession<any>(c, 'validateMessage', payload)
     // TODO DevTools: normalizar status/warnings/notificationMessages/draftId/compliance do JSON real.
     const status = result?.status
     if (status !== 'SUCCESS' && status !== 'WARNING') return c.json({ erro: 'SIGMA_RESPOSTA_VALIDACAO_NAO_RECONHECIDA' }, 502)
+    const draftId = typeof result.draftId === 'number' && Number.isFinite(result.draftId)
+      ? result.draftId
+      : typeof result.draftId === 'string' && result.draftId.trim()
+        ? result.draftId.trim()
+        : null
+    const payloadParaEnvio = { ...payload, draftId }
+    const payloadHash = await digest(payloadParaEnvio)
     const userId = c.get('plnUserId')
     await c.env.SHARE_DB.prepare(`INSERT INTO pln_validacoes (user_id,payload_hash,form_hash,payload_json,status,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(user_id,payload_hash) DO UPDATE SET form_hash=excluded.form_hash,payload_json=excluded.payload_json,status=excluded.status,expires_at=excluded.expires_at,created_at=excluded.created_at`)
-      .bind(userId, payloadHash, await digest({ formulario, awareDcerta }), JSON.stringify(payload), status, Date.now() + VALIDATION_TTL_SECONDS * 1000, new Date().toISOString()).run()
-    await audit(c, userId, payloadHash, payload, result, 'VALIDADO', null)
-    return c.json({ status, warnings: Array.isArray(result.warnings) ? result.warnings : [], notificationMessages: Array.isArray(result.notificationMessages) ? result.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : [], showComplianceModal: Boolean(result.showComplianceModal), currentField18: result.currentField18 ?? payload.icaoMessage.otherInfo, draftId: result.draftId ?? null, submitButtonEnabled: true, payloadHash, textoIcao: textoIcao(formulario, identity) })
+      .bind(userId, payloadHash, await digest({ formulario, awareDcerta }), JSON.stringify(payloadParaEnvio), status, Date.now() + VALIDATION_TTL_SECONDS * 1000, new Date().toISOString()).run()
+    await audit(c, userId, payloadHash, payloadParaEnvio, result, 'VALIDADO', null)
+    return c.json({ status, warnings: Array.isArray(result.warnings) ? result.warnings : [], notificationMessages: Array.isArray(result.notificationMessages) ? result.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : [], showComplianceModal: Boolean(result.showComplianceModal), currentField18: result.currentField18 ?? payload.icaoMessage.otherInfo, draftId, submitButtonEnabled: true, payloadHash, textoIcao: textoIcao(formulario, identity) })
   } catch (error) { const e = safeError(error); return c.json({ erro: e.erro }, e.status as any) }
 })
 

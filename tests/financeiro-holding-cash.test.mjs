@@ -65,7 +65,11 @@ test('fila de pendências inclui somente saídas e aportes não recebem vencimen
   assert.match(routes, /COALESCE\(mh\.pago_diretamente, 0\) = 0/);
   assert.match(operations, /const dataVencimento = fluxo === 'APORTE' \? null : nullable\(data\.data_vencimento\) \?\? dataEmissao/);
   assert.match(operations, /const status = fluxo === 'APORTE' \? 'APORTE_MENSAL' : 'EM_ABERTO'/);
-  assert.match(operations, /VALUES \(\?, \?, \?, \?, 'HOLD', \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, 0, \?, \?, \?\)/);
+  assert.match(operations, /ehAporte \? 'FIXO' : text\(data\.tipo_rateio \|\| 'EXTRA'\)/);
+  assert.match(operations, /ehAporte \? 'ENTRADA BANCARIA' : nullable\(data\.categoria_nome\)/);
+  assert.match(operations, /ehAporte \? 'APORTE CLIENTE' : nullable\(data\.grupo_categoria\)/);
+  assert.match(operations, /data_pagamento, conta_bancaria_id, forma_pagamento/);
+  assert.match(operations, /ehAporte \? dataEmissao : null, contaBancariaId, formaPagamento/);
 });
 
 test('extrato do dashboard retorna fornecedor, conta e valores do movimento Holding', () => {

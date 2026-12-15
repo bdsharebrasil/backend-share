@@ -4,4 +4,5 @@ export type FormularioIcao = {
   velocidade: string; nivel: string; rota: string; ades: string; eet: string; alternado1: string; alternado2: string
   outrasInformacoes: string; autonomia: string; pessoasABordo: string; radioEmergencia: string; sobrevivencia: string
   coletes: string; botes: string; corAeronave: string; observacoes: string; piloto: string
+  pilotoAnacCode?: string; copilotoAnacCode?: string
 }

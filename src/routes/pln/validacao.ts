@@ -21,6 +21,7 @@ export function validarFormulario(form: FormularioIcao): ErroCampo[] {
   if (!/^[A-Z0-9]{1,20}\/[A-Z0-9]{1,20}$/i.test(String(form.equipamento ?? '').trim())) add('equipamento', 'Equipamento deve usar o formato XXXX/Y.')
   const pob = String(form.pessoasABordo ?? '').trim()
   if (pob && !/^(?:\d{1,3}|TBN)$/i.test(pob)) add('pessoasABordo', 'Pessoas a bordo deve ser numérico ou TBN.')
+  if (String(form.botes ?? '').trim()) add('botes', 'Formato dos botes ainda não confirmado; limpe o campo antes de validar.')
   const other = String(form.outrasInformacoes ?? '').trim().toUpperCase()
   for (const token of other.split(/\s+/).filter(Boolean)) {
     const slash = token.indexOf('/')

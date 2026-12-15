@@ -1,6 +1,6 @@
 import type { FormularioIcao } from './tipos'
 
-export type SigmaIdentity = { aftn: string; filledBy: string; anacCode: string | null; phoneNumber: string | null; secondAnacCode?: string | null }
+export type SigmaIdentity = { aftn: string; filledBy: string; anacCode: string | null; phoneNumber: string | null }
 const clean = (v: unknown) => String(v ?? '').trim().toUpperCase()
 const hhmm = (v: unknown) => clean(v).replace(':', '')
 const truth = (source: string, flag: string) => clean(source).includes(flag)
@@ -18,10 +18,10 @@ export function mapearPayloadPln(form: FormularioIcao, identity: SigmaIdentity, 
   const emergency = clean(form.radioEmergencia)
   const survival = clean(form.sobrevivencia)
   const vest = clean(form.coletes)
-  const boat = clean(form.botes)
   const hasObservations = Boolean(String(form.observacoes ?? '').trim())
   const pob = String(form.pessoasABordo ?? '').trim()
   return {
+    draftId: null as number | string | null,
     icaoMessage: {
       type: 'FPL', indicative: clean(form.identificacao), adep: clean(form.adep), eobt: hhmm(form.eobt), ades: clean(form.ades),
       flightRule: form.regraVoo, flightType: form.tipoVoo, number: Number(form.numeroAeronaves) || 1,
@@ -32,15 +32,19 @@ export function mapearPayloadPln(form: FormularioIcao, identity: SigmaIdentity, 
     },
     awareDcerta,
     typeOfFlight: form.tipoVoo,
-    callSign: clean(form.identificacao),
+    callSign: false,
     completeFpl: true,
+    originalFlightIntentionType: null,
+    planId: null,
     supInfo: {
       autonomy: hhmm(form.autonomia), peopleOnBoard: /^(?:\d{1,3}|TBN)$/i.test(pob) ? (/^\d+$/.test(pob) ? Number(pob) : 'TBN') : null,
       tbn: /^TBN$/i.test(pob), emergencyUhf: truth(emergency, 'UHF'), emergencyVhf: truth(emergency, 'VHF'), emergencyElt: truth(emergency, 'ELT'),
       survivalS: truth(survival, 'S'), survivalPolar: truth(survival, 'P'), survivalDesert: truth(survival, 'D'), survivalMaritime: truth(survival, 'M'), survivalJungle: truth(survival, 'J'),
       coleteJ: truth(vest, 'J'), coleteLight: truth(vest, 'L'), coleteFluor: truth(vest, 'F'), coleteUhf: truth(vest, 'U'), coleteVhf: truth(vest, 'V'),
-      boat: boat ? boat : null, aircraftColor: clean(form.corAeronave), observation: String(form.observacoes ?? '').trim(), hasNoObservations: !hasObservations,
-      pilot: String(form.piloto ?? '').trim(), anacCode: identity.anacCode, secondAnacCode: identity.secondAnacCode ?? null,
+      boatD: false, boatNumber: null, boatCapacity: null, boatRefuge: false, boatColor: '',
+      aircraftColor: clean(form.corAeronave), observation: String(form.observacoes ?? '').trim(), hasNoObservations: !hasObservations,
+      pilot: String(form.piloto ?? '').trim(), anacCode: String(form.pilotoAnacCode ?? '').trim() || null,
+      secondAnacCode: String(form.copilotoAnacCode ?? '').trim(),
     },
     signature: { filledBy: identity.filledBy, anacCode: identity.anacCode, phoneNumber: identity.phoneNumber },
     systemData: {
