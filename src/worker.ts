@@ -2859,10 +2859,13 @@ app.get('/api/sharebrasil/socios/documentos/:id/arquivo', async c => {
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo, 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome_arquivo)}"` } })
 })
 // ─── Share Brasil: tarefas, notificações e calendário ─────────────────────────
-async function isMeetingManager(c: Context<{ Bindings: Bindings }>, user: Colaborador): Promise<boolean> {
+async function isShareTaskManager(c: Context<{ Bindings: Bindings }>, user: Colaborador): Promise<boolean> {
   if (isTaskManager(user)) return true
   const result = await c.env.SHARE_DB.prepare("SELECT 1 FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(funcao, ' ', '_'), '-', '_')) IN ('admin', 'administrador', 'gestor_master', 'gestormaster', 'financeiro_master', 'financeiromaster') LIMIT 1").bind(user.id).first()
   return Boolean(result)
+}
+async function isMeetingManager(c: Context<{ Bindings: Bindings }>, user: Colaborador): Promise<boolean> {
+  return isShareTaskManager(c, user)
 }
 
 type AniversarioPayload = { nome: string; data_aniversario: string; empresa: string | null; categoria: string; url_avatar: string | null }
@@ -3387,8 +3390,9 @@ const tarefaVisivelSql = "(criado_por = ?2 OR publico = 1 OR EXISTS (SELECT 1 FR
 
 async function visibleTask(c: Context<{ Bindings: Bindings }>, user: Colaborador, id: string) {
   const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas WHERE id = ?1 AND ${tipoTarefaSql} IN ('kanban', 'lista')`
-  const stmt = c.env.SHARE_DB.prepare(isTaskManager(user) ? sql : `${sql} AND ${tarefaVisivelSql}`)
-  return isTaskManager(user) ? stmt.bind(id).first() : stmt.bind(id, user.id).first()
+  const manager = await isShareTaskManager(c, user)
+  const stmt = c.env.SHARE_DB.prepare(manager ? sql : `${sql} AND ${tarefaVisivelSql}`)
+  return manager ? stmt.bind(id).first() : stmt.bind(id, user.id).first()
 }
 
 async function notifyTask(c: Context<{ Bindings: Bindings }>, taskId: string, recipients: string[], mensagem: string, status?: string): Promise<void> {
@@ -3414,7 +3418,7 @@ function notificationDestinations(user: Colaborador): string[] {
 
 app.get('/api/sharebrasil/tarefas/usuarios', async c => {
   const user = await shareBrasilUser(c)
-  if (!user || !isTaskManager(user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  if (!user || !await isShareTaskManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const result = await c.env.SHARE_DB.prepare("SELECT id, nome_completo, nome_exibicao, email, tipo_user, departamento FROM user_profiles WHERE status IS NULL OR lower(status) IN ('ativo', 'active') ORDER BY COALESCE(nome_exibicao, nome_completo), email").all()
   return c.json(result.results)
 })
@@ -3422,7 +3426,7 @@ app.get('/api/sharebrasil/tarefas/usuarios', async c => {
 app.get('/api/sharebrasil/tarefas', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
-  const manager = isTaskManager(user)
+  const manager = await isShareTaskManager(c, user)
   const tipo = c.req.query('tipo') ?? 'kanban'
   if (!['kanban', 'lista', 'todos'].includes(tipo)) return c.json({ error: 'tipo_de_tarefa_invalido' }, 400)
   const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas
@@ -3452,7 +3456,7 @@ app.post('/api/sharebrasil/tarefas', async c => {
   if (!['ABERTO', 'CONCLUIDA', ...(tipo === 'kanban' ? ['EM_ANDAMENTO'] : [])].includes(status)) return c.json({ error: 'status_de_tarefa_invalido' }, 400)
   const progresso = status === 'CONCLUIDA' ? 100 : status === 'EM_ANDAMENTO' ? 50 : 0
   const assigned = Array.isArray(body.atribuido_para) ? body.atribuido_para : []
-  if ((assigned.length || body.publico) && !isTaskManager(user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
+  if ((assigned.length || body.publico) && !await isShareTaskManager(c, user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
   const id = uuid(); const publico = body.publico ? 1 : 0; const assignedJson = jsonArray(assigned)
   await c.env.SHARE_DB.prepare("INSERT INTO tarefas (id, titulo, descricao, status, prioridade, criado_por, prazo, publico, origem, tipo, atribuido_para, progresso) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'KANBAN', ?, ?, ?)").bind(id, body.titulo.trim(), body.descricao?.trim() || null, status, body.prioridade || 'MEDIA', user.id, body.prazo || null, publico, tipo, assignedJson, progresso).run()
   await notifyTask(c, id, assigned, `Nova tarefa atribuída: ${body.titulo.trim()}`)
@@ -3466,7 +3470,7 @@ app.patch('/api/sharebrasil/tarefas/:id', async c => {
   if (!task) return c.notFound()
   const body = await c.req.json<{ titulo?: string; descricao?: string; status?: string; prioridade?: string; prazo?: string | null; progresso?: number; publico?: boolean; atribuido_para?: string[] }>().catch(() => ({} as any))
   const assigned = body.atribuido_para === undefined ? JSON.parse(task.atribuido_para || '[]') : body.atribuido_para
-  if ((body.atribuido_para !== undefined || body.publico !== undefined) && !isTaskManager(user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
+  if ((body.atribuido_para !== undefined || body.publico !== undefined) && !await isShareTaskManager(c, user)) return c.json({ error: 'somente_admin_ou_gestor_master_pode_atribuir' }, 403)
   const status = body.status || task.status
   if (task.tipo_efetivo === 'lista' && !['ABERTO', 'CONCLUIDA'].includes(status)) return c.json({ error: 'status_de_tarefa_invalido' }, 400)
   const progress = task.tipo_efetivo === 'lista' ? (status === 'CONCLUIDA' ? 100 : 0) : body.progresso == null ? (status === 'CONCLUIDA' ? 100 : task.progresso) : Math.max(0, Math.min(100, Number(body.progresso)))
@@ -3482,7 +3486,7 @@ app.delete('/api/sharebrasil/tarefas/:id', async c => {
   const id = c.req.param('id')
   const task = await visibleTask(c, user, id)
   if (!task) return c.notFound()
-  if (task.criado_por !== user.id && !isTaskManager(user)) return c.json({ error: 'permissao_necessaria' }, 403)
+  if (task.criado_por !== user.id && !await isShareTaskManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const db = c.env.SHARE_DB
   await db.batch([
     db.prepare('DELETE FROM tarefas_notificacoes WHERE id_da_tarefa = ?').bind(id),
@@ -3517,6 +3521,7 @@ app.get('/api/sharebrasil/notificacoes', async c => {
         CASE WHEN lower(COALESCE(n.status, '')) IN ('lida', 'lido', 'read') THEN 1 ELSE 0 END AS lido,
         NULL AS id_da_tarefa, NULL AS status_alterado_para,
         NULL AS tarefa_titulo, NULL AS tarefa_origem, r.id AS relatorio_id,
+        NULL AS lembrete_calendario_id, NULL AS lembrete_calendario_data, NULL AS lembrete_calendario_hora,
         r.anexos_rejeicao, 'geral' AS origem_notificacao
       FROM notificacoes n
       LEFT JOIN relatorio_despesa_viagem r ON n.id_from = 'relatorio_despesa_viagem/' || r.id
@@ -3524,12 +3529,15 @@ app.get('/api/sharebrasil/notificacoes', async c => {
       ORDER BY n.criado_em DESC LIMIT 100`).bind(...destinations).all<any>()
   if (c.req.query('origem') === 'geral') return c.json({ notificacoes: generalResult.results || [] })
   const taskResult = await db.prepare(`SELECT n.*, t.titulo AS tarefa_titulo, t.origem AS tarefa_origem,
+      CASE WHEN t.origem = 'CALENDARIO' THEN l.id ELSE NULL END AS lembrete_calendario_id,
+      l.data AS lembrete_calendario_data, l.hora AS lembrete_calendario_hora,
       CASE WHEN instr(COALESCE(t.titulo, ''), '[RELATORIO:') > 0 THEN substr(t.titulo,
         instr(t.titulo, '[RELATORIO:') + 11,
         instr(substr(t.titulo, instr(t.titulo, '[RELATORIO:') + 11), ']') - 1)
         ELSE NULL END AS relatorio_id,
       r.anexos_rejeicao, 'tarefa' AS origem_notificacao
     FROM tarefas_notificacoes n LEFT JOIN tarefas t ON t.id = n.id_da_tarefa
+    LEFT JOIN lembretes_calendario l ON l.id = t.id AND t.origem = 'CALENDARIO'
     LEFT JOIN relatorio_despesa_viagem r ON r.id = CASE
       WHEN instr(COALESCE(t.titulo, ''), '[RELATORIO:') > 0 THEN substr(t.titulo,
         instr(t.titulo, '[RELATORIO:') + 11,
@@ -3614,18 +3622,69 @@ app.get('/api/sharebrasil/calendario', async c => {
   return c.json([...(result.results || []), ...aniversariosNoPeriodo(aniversarios, inicio, fim)].sort((a: any, b: any) => String(a.data).localeCompare(String(b.data)) || String(a.hora || '').localeCompare(String(b.hora || ''))))
 })
 
+function dataHoraLembrete(data: string, hora?: string | null): string {
+  const [ano, mes, dia] = data.split('-')
+  return `${dia}/${mes}/${ano}${hora ? ` às ${hora.slice(0, 5)}` : ''}`
+}
+
 app.post('/api/sharebrasil/calendario', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<{ titulo?: string; descricao?: string; data?: string; hora?: string; visibilidade?: 'PRIVADO' | 'TODOS'; cor_categoria_id?: string }>().catch(() => ({} as any))
   if (!body.titulo?.trim() || !/^\d{4}-\d{2}-\d{2}$/.test(body.data || '')) return c.json({ error: 'titulo_e_data_obrigatorios' }, 400)
+  if (body.hora && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(body.hora)) return c.json({ error: 'hora_invalida' }, 400)
   const visibility = body.visibilidade === 'TODOS' ? 'TODOS' : 'PRIVADO'
-  const calendarId = uuid(); const taskId = uuid()
+  // O ID compartilhado permite resolver o lembrete pelo id_da_tarefa da notificação,
+  // sem adicionar colunas ou tabelas ao D1.
+  const calendarId = uuid(); const taskId = calendarId
   await c.env.SHARE_DB.prepare("INSERT INTO tarefas (id, titulo, descricao, status, prioridade, criado_por, prazo, publico, origem, atribuido_para, progresso) VALUES (?, ?, ?, 'ABERTO', 'MEDIA', ?, ?, ?, 'CALENDARIO', ?, 0)").bind(taskId, body.titulo.trim(), body.descricao?.trim() || null, user.id, body.data, visibility === 'TODOS' ? 1 : 0, jsonArray([user.id])).run()
   await c.env.SHARE_DB.prepare('INSERT INTO lembretes_calendario (id, usuario_id, titulo, descricao, data, hora, visibilidade, cor_categoria_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(calendarId, user.id, body.titulo.trim(), body.descricao?.trim() || null, body.data, body.hora || null, visibility, body.cor_categoria_id || null).run()
   const users = visibility === 'TODOS' ? await c.env.SHARE_DB.prepare("SELECT id FROM user_profiles WHERE status IS NULL OR lower(status) IN ('ativo', 'active')").all() : { results: [{ id: user.id }] }
-  await notifyTask(c, taskId, users.results.map((item: any) => item.id), `Novo evento no calendário: ${body.titulo.trim()}`)
+  await notifyTask(c, taskId, users.results.map((item: any) => item.id), `Novo evento no calendário: ${body.titulo.trim()} — ${dataHoraLembrete(body.data, body.hora || null)}.`)
   return c.json({ id: calendarId, titulo: body.titulo.trim(), data: body.data, hora: body.hora || null, visibilidade: visibility }, 201)
+})
+
+app.put('/api/sharebrasil/calendario/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const db = c.env.SHARE_DB
+  const atual = await db.prepare('SELECT id, usuario_id, titulo, descricao, data, hora, visibilidade, cor_categoria_id FROM lembretes_calendario WHERE id = ?1 AND usuario_id = ?2').bind(id, user.id).first<any>()
+  if (!atual) return c.notFound()
+  const body = await c.req.json<{ titulo?: string; descricao?: string | null; data?: string; hora?: string | null; visibilidade?: 'PRIVADO' | 'TODOS'; cor_categoria_id?: string | null }>().catch(() => ({} as any))
+  const titulo = body.titulo === undefined ? atual.titulo : String(body.titulo || '').trim()
+  const descricao = body.descricao === undefined ? atual.descricao : (String(body.descricao || '').trim() || null)
+  const data = body.data === undefined ? atual.data : String(body.data || '')
+  const hora = body.hora === undefined ? atual.hora : (String(body.hora || '').trim() || null)
+  const visibilidade = body.visibilidade === undefined ? atual.visibilidade : body.visibilidade
+  const corCategoriaId = body.cor_categoria_id === undefined ? atual.cor_categoria_id : (body.cor_categoria_id || null)
+  if (!titulo) return c.json({ error: 'titulo_obrigatorio' }, 400)
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(data)) return c.json({ error: 'data_invalida' }, 400)
+  if (hora && !/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(hora)) return c.json({ error: 'hora_invalida' }, 400)
+  if (visibilidade !== 'PRIVADO' && visibilidade !== 'TODOS') return c.json({ error: 'visibilidade_invalida' }, 400)
+  const operacoes = [
+    db.prepare('UPDATE lembretes_calendario SET titulo = ?1, descricao = ?2, data = ?3, hora = ?4, visibilidade = ?5, cor_categoria_id = ?6, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?7 AND usuario_id = ?8').bind(titulo, descricao, data, hora, visibilidade, corCategoriaId, id, user.id),
+    db.prepare("UPDATE tarefas SET titulo = ?1, descricao = ?2, prazo = ?3, publico = ?4, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?5 AND origem = 'CALENDARIO'").bind(titulo, descricao, data, visibilidade === 'TODOS' ? 1 : 0, id),
+    db.prepare('UPDATE tarefas_notificacoes SET mensagem = ?1, atualizado_em = CURRENT_TIMESTAMP WHERE id_da_tarefa = ?2').bind(`Novo evento no calendário: ${titulo} — ${dataHoraLembrete(data, hora)}.`, id),
+  ]
+  if (visibilidade === 'PRIVADO') operacoes.push(db.prepare('DELETE FROM tarefas_notificacoes WHERE id_da_tarefa = ?1 AND user_id != ?2').bind(id, user.id))
+  await db.batch(operacoes)
+  return c.json({ id, titulo, data, hora, visibilidade })
+})
+
+app.delete('/api/sharebrasil/calendario/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const db = c.env.SHARE_DB
+  const atual = await db.prepare('SELECT id FROM lembretes_calendario WHERE id = ?1 AND usuario_id = ?2').bind(id, user.id).first()
+  if (!atual) return c.notFound()
+  await db.batch([
+    db.prepare('DELETE FROM tarefas_notificacoes WHERE id_da_tarefa = ?1').bind(id),
+    db.prepare('DELETE FROM lembretes_calendario WHERE id = ?1 AND usuario_id = ?2').bind(id, user.id),
+    db.prepare("DELETE FROM tarefas WHERE id = ?1 AND origem = 'CALENDARIO'").bind(id),
+  ])
+  return c.json({ success: true, id })
 })
 
 
