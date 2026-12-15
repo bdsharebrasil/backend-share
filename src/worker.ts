@@ -2807,7 +2807,7 @@ async function uploadDocumentoCotista(c: Context<{ Bindings: Bindings }>) {
   const file = fileValue as File
   try {
     const categoria = categoriaDocumentoCliente(form.get('categoria'))
-    const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_cotista/${categoria}/${c.req.param('id')}`)
+    const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_cliente/${categoria}/${c.req.param('id')}`)
     const id = uuid()
     await c.env.SHARE_DB.prepare('INSERT INTO documentos_cotista (id, cotista_id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, categoria) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), file.name, key, file.type || 'application/octet-stream', file.size, user.id, categoria).run()
     const rota = c.req.path.startsWith('/api/sharebrasil/cotistas/') ? 'cotistas' : 'clientes'
@@ -2836,7 +2836,7 @@ app.post('/api/sharebrasil/socios/:id/documentos', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const db = c.env.SHARE_DB
-  const socio = await db.prepare('SELECT id, cotista_id, holding_id FROM hold_socios WHERE id = ?1').bind(c.req.param('id')).first<{ id: string; cotista_id: string; holding_id: string | null }>()
+  const socio = await db.prepare('SELECT id FROM hold_socios WHERE id = ?1').bind(c.req.param('id')).first<{ id: string }>()
   if (!socio) return c.notFound()
   const form = await c.req.formData()
   const fileValue = form.get('arquivo') as unknown
@@ -2844,8 +2844,7 @@ app.post('/api/sharebrasil/socios/:id/documentos', async c => {
   const file = fileValue as File
   try {
     const categoria = categoriaDocumentoCliente(form.get('categoria'))
-    const holdingPath = socio.holding_id || 'sem-holding'
-    const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_holding/${categoria}/${holdingPath}/socios/${socio.id}`)
+    const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_cliente/${categoria}/${socio.id}`)
     const id = uuid()
     await db.prepare('INSERT INTO documentos_socio (id, socio_id, cliente_id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, categoria) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, socio.id, null, file.name, key, file.type || 'application/octet-stream', file.size, user.id, categoria).run()
     return c.json({ id, arquivo_url: `/api/sharebrasil/socios/documentos/${id}/arquivo` }, 201)

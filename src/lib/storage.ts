@@ -30,7 +30,7 @@ export async function salvarArquivoShareBrasil(
   if (!file.size) throw new Error('arquivo_vazio')
   if (file.size > 25 * 1024 * 1024) throw new Error('arquivo_excede_25mb')
   const pastaNormalizada = pasta.replace(/^\/+/, '').replace(/^share\/+/, '')
-  const key = `share/${pastaNormalizada}/${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${shareBrasilFileName(file.name)}`
+  const key = `${pastaNormalizada}/${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${shareBrasilFileName(file.name)}`
   await shareBrasilBucket(c).put(key, await file.arrayBuffer(), {
     httpMetadata: { contentType: file.type || 'application/octet-stream' },
   })
