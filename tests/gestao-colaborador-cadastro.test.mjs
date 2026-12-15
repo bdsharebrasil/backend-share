@@ -20,10 +20,10 @@ function handler(method, path, allowed = true, sincronizar = async () => {}) {
   vm.runInNewContext(code, {
     app: { [method]: (_path, run) => (fn = run) },
     normalizarFuncaoColaborador: (value) => value.trim().toLowerCase().replace(/[\s-]+/g, "_"),
-    funcaoProtegidaColaborador: (value) => new Set(["admin", "administrador", "financeiro", "financeiro_admin", "financeiro_master", "gestor_master", "rh", "operacoes", "operacao"]).has(value),
+    funcaoProtegidaColaborador: (value) => new Set(["admin", "administrador", "financeiro_admin", "gestor_master", "rh", "operacoes", "operacao"]).has(value),
     funcaoPrincipalColaborador: (departamento, funcoes) => {
       const normalize = (value) => value.trim().toLowerCase().replace(/[\s-]+/g, "_");
-      const restricted = new Set(["admin", "administrador", "financeiro", "financeiro_admin", "financeiro_master", "gestor_master", "rh", "operacoes", "operacao"]);
+      const restricted = new Set(["admin", "administrador", "financeiro_admin", "gestor_master", "rh", "operacoes", "operacao"]);
       const candidates = funcoes.filter((item) => item !== "colaborador" && !restricted.has(normalize(item)));
       const selected = candidates.find((item) => normalize(item) === normalize(departamento)) || candidates[0] || "";
       return selected.replace(/_/g, " ").toLocaleUpperCase("pt-BR");
@@ -317,6 +317,43 @@ test("função ocupacional é salva separada do departamento sem apagar funçõe
       db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("papel-acesso").funcao,
       "admin",
     );
+  } finally {
+    db.close();
+  }
+});
+
+test("Financeiro e Financeiro Master podem ser atribuídos como funções, sem liberar Master como departamento", async () => {
+  const db = banco();
+  try {
+    const departamentoMaster = await handler("post", "/api/gestor/gestao-colaborador")(
+      contexto(db, { ...dados, departamento: "Financeiro Master" }),
+    );
+    assert.equal(departamentoMaster.status, 400);
+    assert.equal(departamentoMaster.body.error, "financeiro_master_nao_e_departamento");
+
+    const criado = await handler("post", "/api/gestor/gestao-colaborador")(
+      contexto(db, { ...dados, funcao: "Financeiro Master" }),
+    );
+    assert.equal(criado.status, 201);
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE user_id = ?").get("colaborador-1").funcao,
+      "financeiro_master",
+    );
+
+    const patch = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+      contexto(db, { funcao: "Financeiro", funcao_atual: "financeiro_master" }),
+    );
+    assert.equal(patch.status, 200);
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE user_id = ?").get("colaborador-1").funcao,
+      "financeiro",
+    );
+
+    const departamentoPatch = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+      contexto(db, { departamento: "Financeiro Master" }),
+    );
+    assert.equal(departamentoPatch.status, 400);
+    assert.equal(departamentoPatch.body.error, "financeiro_master_nao_e_departamento");
   } finally {
     db.close();
   }

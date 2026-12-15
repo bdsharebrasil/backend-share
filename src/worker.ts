@@ -3122,7 +3122,9 @@ function normalizarFuncaoColaborador(value: string) {
   return value.trim().toLowerCase().replace(/[\s-]+/g, '_')
 }
 function funcaoProtegidaColaborador(value: string) {
-  return new Set(['admin', 'administrador', 'financeiro', 'financeiro_admin', 'financeiro_master', 'gestor_master', 'rh', 'operacoes', 'operacao']).has(value)
+  // Financeiro e Financeiro Master são funções atribuíveis na gestão; as regras de acesso
+  // permanecem centralizadas nas verificações de autorização que consomem esses papéis.
+  return new Set(['admin', 'administrador', 'financeiro_admin', 'gestor_master', 'rh', 'operacoes', 'operacao']).has(value)
 }
 async function sincronizarTripulacaoColaborador(c: Context<{ Bindings: Bindings }>, userId: string, body: Record<string, any> = {}) {
   const db = c.env.SHARE_DB
@@ -3214,6 +3216,7 @@ app.post('/api/gestor/gestao-colaborador', async c => {
   const departamento = String(body.departamentos_email || body.departamento || '').trim().toUpperCase()
   const funcao = normalizarFuncaoColaborador(String(body.funcao || ''))
   if (!email || !/^\S+@\S+\.\S+$/.test(email) || senha.length < 6 || !nome) return c.json({ error: 'nome_email_e_senha_validos_sao_obrigatorios' }, 400)
+  if (normalizarFuncaoColaborador(departamento) === 'financeiro_master') return c.json({ error: 'financeiro_master_nao_e_departamento' }, 400)
   if (funcao && funcaoProtegidaColaborador(funcao)) return c.json({ error: 'funcao_reservada_para_perfil_de_acesso' }, 400)
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
   const emailEnvio = await gerarEmailEnvioColaborador(c, nome)
@@ -3244,8 +3247,14 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const id = c.req.param('id'); const current = await c.env.SHARE_DB.prepare('SELECT id, departamento FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first<{ id: string; departamento: string | null }>()
+  const id = c.req.param('id'); const current = await c.env.SHARE_DB.prepare('SELECT id, departamento, departamentos_email FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first<{ id: string; departamento: string | null; departamentos_email: string | null }>()
   if (!current) return c.notFound()
+  const tentouDefinirMasterComoDepartamento = (['departamento', 'departamentos_email'] as const).some(campo =>
+    body[campo] !== undefined &&
+    normalizarFuncaoColaborador(String(body[campo] || '')) === 'financeiro_master' &&
+    normalizarFuncaoColaborador(String(current[campo] || '')) !== 'financeiro_master'
+  )
+  if (tentouDefinirMasterComoDepartamento) return c.json({ error: 'financeiro_master_nao_e_departamento' }, 400)
   const funcaoNova = body.funcao === undefined ? undefined : normalizarFuncaoColaborador(String(body.funcao || ''))
   if (funcaoNova && funcaoProtegidaColaborador(funcaoNova)) return c.json({ error: 'funcao_reservada_para_perfil_de_acesso' }, 400)
   const fields = ['nome_completo', 'nome_exibicao', 'telefone', 'endereco', 'cep', 'nome_banco', 'tipo_conta', 'conta_numero', 'agencia_numero', 'tipo_chave_pix', 'pix', 'cidade', 'uf', 'data_nascimento', 'data_admissao', 'cpf', 'rg', 'canac', 'departamento', 'departamentos_email', 'status', 'exame_admissional_realizado', 'exame_admissional_data', 'exame_admissional_local', 'exame_admissional_empresa', 'exame_admissional_prazo', 'exame_admissional_documento_id']
