@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { XMLParser } from 'fast-xml-parser'
 import { checkRateLimit, clientIp } from '../lib/cache'
 
-type Bindings = { RATE_LIMITER: DurableObjectNamespace }
+type Bindings = { CACHE_KV?: KVNamespace; RATE_LIMITER: DurableObjectNamespace }
 type Family = 'alta' | 'baixa'
 type Layer = { name: string; title: string; family: Family; bounds?: [number, number, number, number] }
 type Catalog = { layers: Layer[]; supports3857: boolean; fetchedAt: string; endpoint?: string }
@@ -11,6 +11,11 @@ export const GEOAISWEB_WMS = 'https://geoaisweb.decea.mil.br/geoserver/ICA/wms'
 const WMS_ENDPOINTS = [GEOAISWEB_WMS, 'https://geoaisweb.decea.mil.br/geoserver/ICA/ows']
 const CACHE_ORIGIN = 'https://worker-cache.share-brasil.invalid'
 const CAPABILITIES_CACHE = CACHE_ORIGIN + '/geoaisweb/v3/capabilities'
+const CAPABILITIES_BACKOFF_CACHE = CACHE_ORIGIN + '/geoaisweb/v3/capabilities-refresh-backoff'
+const CATALOG_KV_KEY = 'geoaisweb:v3:capabilities'
+const CATALOG_CACHE_SECONDS = 6 * 60 * 60
+const CATALOG_MAX_STALE_SECONDS = 30 * 24 * 60 * 60
+const CATALOG_FAILURE_BACKOFF_SECONDS = 5 * 60
 const MAX_ZOOM = 18
 const WORLD_HALF = 20037508.342789244
 const TILE_CACHE_SECONDS = 300
@@ -51,32 +56,82 @@ export function parseCatalog(xml: string): Catalog {
   return { layers, supports3857, fetchedAt: new Date().toISOString() }
 }
 
-async function getCatalog(): Promise<Catalog> {
+async function getCatalog(env: Bindings): Promise<Catalog> {
   if (catalogPending) return catalogPending
   catalogPending = (async () => {
     const cache = caches.default
     const cacheKey = new Request(CAPABILITIES_CACHE)
-    const cached = await cache.match(cacheKey)
-    if (cached) return cached.json<Catalog>()
+    const edgeCached = await cache.match(cacheKey)
+    if (edgeCached) {
+      console.info('[geoaisweb:catalog] cache hit', JSON.stringify({ layer: 'edge' }))
+      return edgeCached.json<Catalog>()
+    }
+
+    let stored: Catalog | undefined
+    try {
+      stored = env.CACHE_KV ? await env.CACHE_KV.get<Catalog>(CATALOG_KV_KEY, 'json') ?? undefined : undefined
+    } catch (error) {
+      console.warn('[geoaisweb:catalog] KV read failed', error instanceof Error ? error.message : String(error))
+    }
+    const ageSeconds = (catalog?: Catalog) => catalog ? Math.max(0, (Date.now() - Date.parse(catalog.fetchedAt)) / 1000) : Infinity
+    const staleCatalog = stored && ageSeconds(stored) <= CATALOG_MAX_STALE_SECONDS ? stored : undefined
+    if (stored && ageSeconds(stored) <= CATALOG_CACHE_SECONDS) {
+      const response = new Response(JSON.stringify(stored), { headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CATALOG_CACHE_SECONDS}` } })
+      await cache.put(cacheKey, response).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+      console.info('[geoaisweb:catalog] cache hit', JSON.stringify({ layer: 'kv', ageSeconds: Math.floor(ageSeconds(stored)) }))
+      return stored
+    }
+
+    const backoffKey = new Request(CAPABILITIES_BACKOFF_CACHE)
+    const inBackoff = await cache.match(backoffKey)
+    if (inBackoff) {
+      if (staleCatalog) {
+        console.warn('[geoaisweb:catalog] serving stale catalog during upstream retry backoff', JSON.stringify({ ageSeconds: Math.floor(ageSeconds(staleCatalog)) }))
+        return staleCatalog
+      }
+      throw new Error('GeoServer GetCapabilities em período de espera após falha recente')
+    }
+
     let lastError: unknown
     for (const endpoint of WMS_ENDPOINTS) {
       const controller = new AbortController()
       const timeout = setTimeout(() => controller.abort(), 8_000)
+      const startedAt = Date.now()
       try {
         const url = new URL(endpoint)
         url.search = new URLSearchParams({ service: 'WMS', version: '1.1.1', request: 'GetCapabilities' }).toString()
         const response = await fetch(url, { signal: controller.signal, headers: { Accept: '*/*', 'User-Agent': 'ShareBrasil-Cartas/1.0' } })
-        if (!response.ok) throw new Error('GeoServer GetCapabilities respondeu HTTP ' + response.status)
-        const catalog = { ...parseCatalog(await response.text()), endpoint }
+        const contentType = response.headers.get('content-type') ?? ''
+        const responseHeaders = Object.fromEntries(['content-type', 'server', 'cf-ray', 'location'].map(name => [name, response.headers.get(name)]).filter(([, value]) => value))
+        const body = await response.text()
+        if (!response.ok) {
+          const kind = /html/i.test(contentType) || /^\s*(?:<!doctype\s+html|<html)/i.test(body) ? 'HTML/bloqueio' : /xml/i.test(contentType) || /^\s*</.test(body) ? 'XML' : 'corpo não identificado'
+          console.error('[geoaisweb:catalog] upstream rejected', JSON.stringify({ endpoint, status: response.status, headers: responseHeaders, bodyPreview: body.slice(0, 200), bodyKind: kind, elapsedMs: Date.now() - startedAt }))
+          throw new Error(`GeoServer GetCapabilities respondeu HTTP ${response.status} (${kind})`)
+        }
+        const catalog = { ...parseCatalog(body), endpoint }
         if (!catalog.supports3857) throw new Error('O catálogo oficial não publica camadas ENRC em EPSG:3857')
-        const payload = new Response(JSON.stringify(catalog), { headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=300' } })
-        await cache.put(cacheKey, payload).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+        const payload = JSON.stringify(catalog)
+        const cacheResponse = new Response(payload, { headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CATALOG_CACHE_SECONDS}` } })
+        await cache.put(cacheKey, cacheResponse).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+        await cache.delete(backoffKey).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+        if (env.CACHE_KV) await env.CACHE_KV.put(CATALOG_KV_KEY, payload, { expirationTtl: CATALOG_MAX_STALE_SECONDS }).catch(error => console.warn('[geoaisweb:cache:kv]', String(error)))
+        console.info('[geoaisweb:catalog] upstream success', JSON.stringify({ endpoint, status: response.status, headers: responseHeaders, contentLength: body.length, elapsedMs: Date.now() - startedAt }))
         return catalog
       } catch (error) {
         lastError = error
+        if (!(error instanceof Error && /respondeu HTTP/.test(error.message))) {
+          console.error('[geoaisweb:catalog] upstream request failed', JSON.stringify({ endpoint, elapsedMs: Date.now() - startedAt, timedOut: controller.signal.aborted, error: error instanceof Error ? error.message : String(error) }))
+        }
       } finally {
         clearTimeout(timeout)
       }
+    }
+    const backoff = new Response('retry later', { headers: { 'Cache-Control': `public, max-age=${CATALOG_FAILURE_BACKOFF_SECONDS}` } })
+    await cache.put(backoffKey, backoff).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+    if (staleCatalog) {
+      console.warn('[geoaisweb:catalog] serving stale catalog after upstream failure', JSON.stringify({ ageSeconds: Math.floor(ageSeconds(staleCatalog)), error: lastError instanceof Error ? lastError.message : String(lastError) }))
+      return staleCatalog
     }
     throw lastError
   })()
@@ -130,7 +185,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
       c.header('Retry-After', '60')
       return c.json({ error: 'Limite de tiles excedido', code: 'limite_tiles' }, 429)
     }
-    const catalog = await getCatalog()
+    const catalog = await getCatalog(c.env)
     const layers = layersForTile(catalog, family, z, x, y)
     if (!layers.length) return c.json({ error: `O catálogo oficial não publica camada ENRC-${family === 'alta' ? 'H' : 'L'}`, code: 'camada_ausente' }, 404)
     const query = new URLSearchParams({
@@ -179,7 +234,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
 routes.get('/api/cartas/camadas', async c => {
   try {
     if (!(await checkRateLimit(c as any, `geoaisweb:catalog:${clientIp(c as any)}`, 30))) return c.json({ error: 'Limite de consultas excedido' }, 429)
-    const catalog = await getCatalog()
+    const catalog = await getCatalog(c.env)
     return c.json({
       source: 'GeoAISWEB/DECEA WMS', endpoint: catalog.endpoint ?? GEOAISWEB_WMS, authRequired: false, supports3857: catalog.supports3857,
       updatedAt: catalog.fetchedAt, validity: null,
