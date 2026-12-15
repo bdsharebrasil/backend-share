@@ -43,8 +43,8 @@ movimentosHoldingRoutes.get('/movimentos-holding/pendentes', async (c) => {
       LEFT JOIN aeronave a ON a.id = mh.aeronave_id
       LEFT JOIN fornecedores_favoritos ff ON ff.id = mh.fornecedor_id
       WHERE mh.tipo_caixa = 'HOLD'
-        AND UPPER(mh.fluxo) IN ('SAIDA', 'ENTRADA', 'APORTE', 'ESTORNO', 'REEMBOLSO')
-        AND UPPER(mh.status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO', 'ENTRADA', 'APORTE_MENSAL', 'RENDIMENTO_BANCARIO')
+        AND UPPER(mh.fluxo) = 'SAIDA'
+        AND UPPER(mh.status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO')
         AND COALESCE(mh.pago_diretamente, 0) = 0
       ORDER BY date(mh.data_vencimento) ASC, mh.criado_em DESC LIMIT 500`)
     return c.json({ movimentos })

@@ -59,10 +59,13 @@ test('baixas posteriores Share preservam comprovantes já anexados separadamente
   assert.match(kernel, /export async function settleShareRevenue[\s\S]*?nullableText\(row\.comprovante_url\)/);
 });
 
-test('fila de pendências inclui entradas e saídas em aberto sem depender do rateio', () => {
-  assert.match(routes, /UPPER\(mh\.fluxo\) IN \('SAIDA', 'ENTRADA', 'APORTE', 'ESTORNO', 'REEMBOLSO'\)/);
-  assert.match(routes, /UPPER\(mh\.status\) IN \('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO', 'ENTRADA', 'APORTE_MENSAL', 'RENDIMENTO_BANCARIO'\)/);
+test('fila de pendências inclui somente saídas e aportes não recebem vencimento nem ficam abertos', () => {
+  assert.match(routes, /UPPER\(mh\.fluxo\) = 'SAIDA'/);
+  assert.match(routes, /UPPER\(mh\.status\) IN \('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO'\)/);
   assert.match(routes, /COALESCE\(mh\.pago_diretamente, 0\) = 0/);
+  assert.match(operations, /const dataVencimento = fluxo === 'APORTE' \? null : nullable\(data\.data_vencimento\) \?\? dataEmissao/);
+  assert.match(operations, /const status = fluxo === 'APORTE' \? 'APORTE_MENSAL' : 'EM_ABERTO'/);
+  assert.match(operations, /VALUES \(\?, \?, \?, \?, 'HOLD', \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, \?, 0, \?, \?, \?\)/);
 });
 
 test('extrato do dashboard retorna fornecedor, conta e valores do movimento Holding', () => {

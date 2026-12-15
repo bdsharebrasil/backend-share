@@ -83,12 +83,12 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   const actor = await requireFinanceActor(db, userId)
   const holdingId = text(data.holding_id)
   const dataEmissao = text(data.data_emissao ?? data.data)
-  const dataVencimento = nullable(data.data_vencimento) ?? dataEmissao
   const periodicidade = text(data.periodicidade || 'ÚNICO')
   const descricao = text(data.descricao)
   const fluxo = text(data.fluxo).toUpperCase()
+  const dataVencimento = fluxo === 'APORTE' ? null : nullable(data.data_vencimento) ?? dataEmissao
   const valor = Number(data.valor_centavos)
-  if (!holdingId || !dateValid(dataEmissao) || !dateValid(dataVencimento) || !descricao
+  if (!holdingId || !dateValid(dataEmissao) || (dataVencimento !== null && !dateValid(dataVencimento)) || !descricao
     || !Number.isSafeInteger(valor) || valor <= 0
     || !['ENTRADA', 'SAIDA', 'APORTE', 'ESTORNO', 'REEMBOLSO'].includes(fluxo)) {
     fail('Dados da movimentação da holding inválidos', 'dados_movimento_holding_invalidos')
@@ -179,14 +179,15 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   }
 
   const movementId = newId()
+  const status = fluxo === 'APORTE' ? 'APORTE_MENSAL' : 'EM_ABERTO'
   const statements: D1PreparedStatement[] = [db.prepare(`INSERT INTO movimentos_holding
     (id, holding_id, socio_id, aeronave_id, tipo_caixa, data_emissao, data_vencimento, periodicidade, descricao, numero_doc,
      fornecedor_id, fornecedor_nome, categoria_id, categoria_nome, grupo_categoria, fluxo,
      valor_centavos, status, pago_diretamente, observacoes, criado_por, idempotency_key)
-    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'EM_ABERTO', 0, ?, ?, ?)`)
+    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
     .bind(movementId, holdingId, socioId, aeronaveId, dataEmissao, dataVencimento, periodicidade, descricao, nullable(data.numero_doc),
       fornecedorId, fornecedorNome, categoriaId, categoriaNome, nullable(data.grupo_categoria), fluxo, valor,
-      nullable(data.observacoes), actor, idempotencyKey)]
+      status, nullable(data.observacoes), actor, idempotencyKey)]
   for (const line of preparadas) {
     statements.push(db.prepare(`INSERT INTO rateio_hold
       (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, categoria_id, categoria_nome,
