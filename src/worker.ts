@@ -2728,13 +2728,13 @@ app.post('/api/sharebrasil/holdings', async c => {
   if (!nome) return c.json({ error: 'nome_holding_obrigatorio' }, 400)
   const identidades = identidadesAdicionais(body)
   if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
-  const administracaoFinanceira = body.administracao_financeira === undefined
-    ? 'SHARE'
-    : normalizeHoldingFinanceMode(body.administracao_financeira)
-  if (!administracaoFinanceira) return c.json({ error: 'administracao_financeira_invalida' }, 400)
+  const fluxoFinanceiro = body.fluxo_financeiro === undefined
+    ? 'share'
+    : normalizeHoldingFinanceMode(body.fluxo_financeiro)
+  if (!fluxoFinanceiro) return c.json({ error: 'fluxo_financeiro_invalido' }, 400)
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials, administracao_financeira) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, body.conta_bancaria || null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials), administracaoFinanceira).run()
-  return c.json({ id, nome, administracao_financeira: administracaoFinanceira }, 201)
+  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials, fluxo_financeiro) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, fluxoFinanceiro === 'share' ? (body.conta_bancaria || null) : null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials), fluxoFinanceiro).run()
+  return c.json({ id, nome, fluxo_financeiro: fluxoFinanceiro }, 201)
 })
 
 app.patch('/api/sharebrasil/holdings/:id', async c => {
@@ -2742,10 +2742,11 @@ app.patch('/api/sharebrasil/holdings/:id', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const updates: Array<{ field: string; value: unknown }> = []
-  if (body.administracao_financeira !== undefined) {
-    const administracaoFinanceira = normalizeHoldingFinanceMode(body.administracao_financeira)
-    if (!administracaoFinanceira) return c.json({ error: 'administracao_financeira_invalida' }, 400)
-    updates.push({ field: 'administracao_financeira', value: administracaoFinanceira })
+  if (body.fluxo_financeiro !== undefined) {
+    const fluxoFinanceiro = normalizeHoldingFinanceMode(body.fluxo_financeiro)
+    if (!fluxoFinanceiro) return c.json({ error: 'fluxo_financeiro_invalido' }, 400)
+    updates.push({ field: 'fluxo_financeiro', value: fluxoFinanceiro })
+    if (fluxoFinanceiro === 'propria' && body.conta_bancaria === undefined) updates.push({ field: 'conta_bancaria', value: null })
   }
   const fields: Record<string, string> = {
     razao_social: 'nome', conta_bancaria: 'conta_bancaria', cnpj: 'cnpj',
