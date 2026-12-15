@@ -2796,13 +2796,14 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   if (!nome || !cpf) return c.json({ error: 'nome_e_documento_obrigatorios' }, 400)
   const percentual = Number(body.percentual_sociedade ?? 100)
   if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
-  const aeronavesHolding = await c.env.SHARE_DB.prepare(`SELECT DISTINCT ca.aeronave_id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo' AND ca.aeronave_id IS NOT NULL ORDER BY ca.aeronave_id`).bind(c.req.param('id')).all<{ aeronave_id: string }>()
-  if (!aeronavesHolding.results?.length) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
-  if ((aeronavesHolding.results || []).length > 1) return c.json({ error: 'holding_com_multiplas_aeronaves' }, 409)
-  const aeronaveId = aeronavesHolding.results[0].aeronave_id
+  const aeronavesHolding = await c.env.SHARE_DB.prepare(`SELECT DISTINCT ca.aeronave_id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo' AND ca.aeronave_id IS NOT NULL ORDER BY ca.aeronave_id`).bind(holdingId).all<{ aeronave_id: string }>()
+  const aeronaveInformada = String(body.aeronave_id || '').trim()
+  if (!aeronaveInformada && !aeronavesHolding.results?.length) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
+  if (!aeronaveInformada && (aeronavesHolding.results || []).length > 1) return c.json({ error: 'holding_com_multiplas_aeronaves' }, 409)
+  const aeronaveId = aeronaveInformada || aeronavesHolding.results[0].aeronave_id
   const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
-  const soma = await c.env.SHARE_DB.prepare(`SELECT COALESCE(SUM(ca.percentual_sociedade), 0) AS percentual FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'`).bind(c.req.param('id'), aeronaveId).first<{ percentual: number }>()
+  const soma = await c.env.SHARE_DB.prepare(`SELECT COALESCE(SUM(ca.percentual_sociedade), 0) AS percentual FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'`).bind(holdingId, aeronaveId).first<{ percentual: number }>()
   if (Number(soma?.percentual || 0) + percentual > 100.0001) return c.json({ error: 'rateio_holding_acima_de_100' }, 409)
   const socioId = uuid()
   const cotistaId = uuid()
@@ -2890,6 +2891,46 @@ app.patch('/api/sharebrasil/socios/:id', async c => {
   if (body.status !== undefined) await c.env.SHARE_DB.prepare('UPDATE cotista_aeronave SET status = ?, atualizado_em = CURRENT_TIMESTAMP WHERE socio_id = ?').bind(body.status === 'inativo' ? 'inativo' : 'ativo', c.req.param('id')).run()
   return c.json({ success: true })
 })
+app.post('/api/sharebrasil/holdings/:id/aeronave', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const holdingId = c.req.param('id')
+  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first()
+  if (!holding) return c.notFound()
+  const body = await c.req.json<{ aeronave_id?: string; percentual_sociedade?: number }>().catch(() => ({} as any))
+  const aeronaveId = String(body.aeronave_id || '').trim()
+  const percentual = Number(body.percentual_sociedade ?? 100)
+  if (!aeronaveId) return c.json({ error: 'aeronave_obrigatoria' }, 400)
+  if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+  if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
+  const baseAeronave = await c.env.SHARE_DB.prepare(`
+    SELECT ca.aeronave_id
+    FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
+    WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo'
+    GROUP BY ca.aeronave_id ORDER BY COUNT(DISTINCT ca.socio_id) DESC, ca.aeronave_id LIMIT 1
+  `).bind(holdingId).first<{ aeronave_id: string }>()
+  if (!baseAeronave) return c.json({ error: 'holding_sem_socios_com_aeronave_vinculada' }, 409)
+  const participacoes = await c.env.SHARE_DB.prepare(`
+    SELECT ca.socio_id, ca.percentual_sociedade
+    FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
+    WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'
+  `).bind(holdingId, baseAeronave.aeronave_id).all<{ socio_id: string; percentual_sociedade: number | null }>()
+  const socios = (participacoes.results || []).filter((item) => item.socio_id && Number(item.percentual_sociedade) > 0)
+  const totalBase = socios.reduce((total, item) => total + Number(item.percentual_sociedade), 0)
+  if (!socios.length || totalBase <= 0) return c.json({ error: 'holding_sem_socios_com_aeronave_vinculada' }, 409)
+  const duplicado = await c.env.SHARE_DB.prepare(`
+    SELECT ca.id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
+    WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo' LIMIT 1
+  `).bind(holdingId, aeronaveId).first()
+  if (duplicado) return c.json({ error: 'holding_ja_vinculada_a_aeronave' }, 409)
+  const statements = socios.map((item) => c.env.SHARE_DB.prepare(
+    'INSERT INTO cotista_aeronave (id, socio_id, aeronave_id, percentual_sociedade, status) VALUES (?, ?, ?, ?, ?)'
+  ).bind(uuid(), item.socio_id, aeronaveId, percentual * Number(item.percentual_sociedade) / totalBase, 'ativo'))
+  await c.env.SHARE_DB.batch(statements)
+  return c.json({ success: true, vinculos_criados: statements.length }, 201)
+})
+
 app.post('/api/sharebrasil/clientes/:id/aeronave', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
