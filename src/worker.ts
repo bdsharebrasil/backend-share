@@ -2739,8 +2739,13 @@ app.post('/api/sharebrasil/holdings', async c => {
     ? 'share'
     : normalizeHoldingFinanceMode(body.fluxo_financeiro)
   if (!fluxoFinanceiro) return c.json({ error: 'fluxo_financeiro_invalido' }, 400)
+  const aeronaveId = String(body.aeronave_id || '').trim() || null
+  if (aeronaveId) {
+    const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+    if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
+  }
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials, fluxo_financeiro) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, fluxoFinanceiro === 'share' ? (body.conta_bancaria || null) : null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials), fluxoFinanceiro).run()
+  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials, fluxo_financeiro, codigo_cliente, aeronave_id) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, fluxoFinanceiro === 'share' ? (body.conta_bancaria || null) : null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials), fluxoFinanceiro, body.codigo_cliente || null, aeronaveId).run()
   return c.json({ id, nome, fluxo_financeiro: fluxoFinanceiro }, 201)
 })
 
@@ -2758,7 +2763,7 @@ app.patch('/api/sharebrasil/holdings/:id', async c => {
   const fields: Record<string, string> = {
     razao_social: 'nome', conta_bancaria: 'conta_bancaria', cnpj: 'cnpj',
     inscricao_estadual: 'inscricao_estadual', proprietario: 'proprietario',
-    endereco: 'endereco', cep: 'cep', cidade: 'cidade', uf: 'uf', emails: 'emails',
+    endereco: 'endereco', cep: 'cep', cidade: 'cidade', uf: 'uf', emails: 'emails', codigo_cliente: 'codigo_cliente',
   }
   for (const [input, column] of Object.entries(fields)) {
     if (body[input] !== undefined) updates.push({ field: column, value: input === 'emails' ? JSON.stringify(body[input] || []) : body[input] || null })
@@ -2778,7 +2783,7 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const holdingId = c.req.param('id')
-  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first<{ id: string }>()
+  const holding = await c.env.SHARE_DB.prepare('SELECT id, aeronave_id, codigo_cliente FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first<{ id: string; aeronave_id: string | null; codigo_cliente: string | null }>()
   if (!holding) return c.notFound()
 
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
@@ -2796,22 +2801,23 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   if (!nome || !cpf) return c.json({ error: 'nome_e_documento_obrigatorios' }, 400)
   const percentual = Number(body.percentual_sociedade ?? 100)
   if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
-  const aeronavesHolding = await c.env.SHARE_DB.prepare(`SELECT DISTINCT ca.aeronave_id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo' AND ca.aeronave_id IS NOT NULL ORDER BY ca.aeronave_id`).bind(holdingId).all<{ aeronave_id: string }>()
   const aeronaveInformada = String(body.aeronave_id || '').trim()
-  if (!aeronaveInformada && !aeronavesHolding.results?.length) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
-  if (!aeronaveInformada && (aeronavesHolding.results || []).length > 1) return c.json({ error: 'holding_com_multiplas_aeronaves' }, 409)
-  const aeronaveId = aeronaveInformada || aeronavesHolding.results[0].aeronave_id
-  const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+  if (holding.aeronave_id && aeronaveInformada && holding.aeronave_id !== aeronaveInformada) return c.json({ error: 'aeronave_divergente_da_holding' }, 409)
+  const aeronaveId = holding.aeronave_id || aeronaveInformada
+  if (!aeronaveId) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT id, modelo FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first<{ id: string; modelo: string | null }>()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
   const soma = await c.env.SHARE_DB.prepare(`SELECT COALESCE(SUM(ca.percentual_sociedade), 0) AS percentual FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'`).bind(holdingId, aeronaveId).first<{ percentual: number }>()
   if (Number(soma?.percentual || 0) + percentual > 100.0001) return c.json({ error: 'rateio_holding_acima_de_100' }, 409)
   const socioId = uuid()
   const cotistaId = uuid()
-  await c.env.SHARE_DB.batch([
-    c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, socio_id, aeronave_id, percentual_sociedade, status) VALUES (?, NULL, ?, ?, ?)').bind(cotistaId, aeronaveId, percentual, 'ativo'),
+  const statements = [
+    c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, socio_id, aeronave_id, percentual_sociedade, modelo_aeronave, codigo_cliente, status) VALUES (?, NULL, ?, ?, ?, ?, ?)').bind(cotistaId, aeronaveId, percentual, aeronave.modelo || null, holding.codigo_cliente, 'ativo'),
     c.env.SHARE_DB.prepare('INSERT INTO hold_socios (id, cotista_id, nome, cpf, email_principal, emails, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone, observacoes, holding_id, cep) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(socioId, cotistaId, nome, cpf, body.email_principal || null, JSON.stringify(body.emails || []), body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone || null, body.observacoes || null, c.req.param('id'), body.cep || null),
     c.env.SHARE_DB.prepare('UPDATE cotista_aeronave SET socio_id = ? WHERE id = ?').bind(socioId, cotistaId),
-  ])
+  ]
+  if (!holding.aeronave_id) statements.push(c.env.SHARE_DB.prepare('UPDATE holdings SET aeronave_id = ? WHERE id = ?').bind(aeronaveId, holdingId))
+  await c.env.SHARE_DB.batch(statements)
   return c.json({ id: socioId, cotista_id: cotistaId, holding_id: c.req.param('id'), cliente_id: clienteId, nome }, 201)
 })
 app.post('/api/sharebrasil/socios/:id/aeronave', async c => {
@@ -2843,9 +2849,11 @@ app.post('/api/sharebrasil/clientes', async c => {
     ? 100
     : Number(body.percentual_sociedade)
   if (aeronaveId && (!Number.isFinite(percentual) || percentual < 0 || percentual > 100)) return c.json({ error: 'percentual_invalido' }, 400)
+  let modeloAeronave: string | null = null
   if (aeronaveId) {
-    const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+    const aeronave = await c.env.SHARE_DB.prepare('SELECT id, modelo FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first<{ id: string; modelo: string | null }>()
     if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
+    modeloAeronave = aeronave.modelo || null
   }
   const id = uuid()
   const identidades = identidadesAdicionais(body)
@@ -2853,7 +2861,7 @@ app.post('/api/sharebrasil/clientes', async c => {
   const statements = [
     c.env.SHARE_DB.prepare('INSERT INTO cliente (id, razao_social, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone_cliente, telefone_outro, email_principal, emails, status, holding, codigo_cliente, observacoes, cep, cnpjs, razao_socials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, body.razao_social.trim(), body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone_cliente || null, body.telefone_outro || null, body.email_principal || null, JSON.stringify(body.emails || []), body.status || 'ativo', body.holding ? 1 : 0, body.codigo_cliente || null, body.observacoes || null, body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials)),
   ]
-  if (aeronaveId) statements.push(c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, status) VALUES (?, ?, ?, ?, ?, ?)').bind(uuid(), id, aeronaveId, percentual, body.codigo_cliente || null, 'ativo'))
+  if (aeronaveId) statements.push(c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, modelo_aeronave, status) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(uuid(), id, aeronaveId, percentual, body.codigo_cliente || null, modeloAeronave, 'ativo'))
   await c.env.SHARE_DB.batch(statements)
   return c.json({ id, aeronave_id: aeronaveId, percentual_sociedade: aeronaveId ? percentual : null }, 201)
 })
@@ -2895,40 +2903,35 @@ app.post('/api/sharebrasil/holdings/:id/aeronave', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const holdingId = c.req.param('id')
-  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first()
+  const holding = await c.env.SHARE_DB.prepare('SELECT id, codigo_cliente FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first<{ id: string; codigo_cliente: string | null }>()
   if (!holding) return c.notFound()
-  const body = await c.req.json<{ aeronave_id?: string; percentual_sociedade?: number }>().catch(() => ({} as any))
+  const body = await c.req.json<{ aeronave_id?: string }>().catch(() => ({} as any))
   const aeronaveId = String(body.aeronave_id || '').trim()
-  const percentual = Number(body.percentual_sociedade ?? 100)
   if (!aeronaveId) return c.json({ error: 'aeronave_obrigatoria' }, 400)
-  if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
-  const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT id, modelo FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first<{ id: string; modelo: string | null }>()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
-  const baseAeronave = await c.env.SHARE_DB.prepare(`
-    SELECT ca.aeronave_id
-    FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
-    WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo'
-    GROUP BY ca.aeronave_id ORDER BY COUNT(DISTINCT ca.socio_id) DESC, ca.aeronave_id LIMIT 1
-  `).bind(holdingId).first<{ aeronave_id: string }>()
-  if (!baseAeronave) return c.json({ error: 'holding_sem_socios_com_aeronave_vinculada' }, 409)
-  const participacoes = await c.env.SHARE_DB.prepare(`
-    SELECT ca.socio_id, ca.percentual_sociedade
-    FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
-    WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'
-  `).bind(holdingId, baseAeronave.aeronave_id).all<{ socio_id: string; percentual_sociedade: number | null }>()
-  const socios = (participacoes.results || []).filter((item) => item.socio_id && Number(item.percentual_sociedade) > 0)
-  const totalBase = socios.reduce((total, item) => total + Number(item.percentual_sociedade), 0)
-  if (!socios.length || totalBase <= 0) return c.json({ error: 'holding_sem_socios_com_aeronave_vinculada' }, 409)
-  const duplicado = await c.env.SHARE_DB.prepare(`
-    SELECT ca.id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id
-    WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo' LIMIT 1
-  `).bind(holdingId, aeronaveId).first()
-  if (duplicado) return c.json({ error: 'holding_ja_vinculada_a_aeronave' }, 409)
-  const statements = socios.map((item) => c.env.SHARE_DB.prepare(
-    'INSERT INTO cotista_aeronave (id, socio_id, aeronave_id, percentual_sociedade, status) VALUES (?, ?, ?, ?, ?)'
-  ).bind(uuid(), item.socio_id, aeronaveId, percentual * Number(item.percentual_sociedade) / totalBase, 'ativo'))
+  const socios = await c.env.SHARE_DB.prepare('SELECT id, cotista_id FROM hold_socios WHERE holding_id = ?1').bind(holdingId).all<{ id: string; cotista_id: string }>()
+  const statements = [c.env.SHARE_DB.prepare('UPDATE holdings SET aeronave_id = ? WHERE id = ?').bind(aeronaveId, holdingId)]
+  for (const socio of socios.results || []) {
+    statements.push(c.env.SHARE_DB.prepare('UPDATE cotista_aeronave SET aeronave_id = ?, modelo_aeronave = ?, codigo_cliente = ?, status = ? WHERE id = ?').bind(aeronaveId, aeronave.modelo || null, holding.codigo_cliente, 'ativo', socio.cotista_id))
+  }
   await c.env.SHARE_DB.batch(statements)
-  return c.json({ success: true, vinculos_criados: statements.length }, 201)
+  return c.json({ success: true, aeronave_id: aeronaveId, percentual_sociedade: 100 }, 200)
+})
+
+app.delete('/api/sharebrasil/holdings/:id/aeronave', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const holdingId = c.req.param('id')
+  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1').bind(holdingId).first()
+  if (!holding) return c.notFound()
+  const socios = await c.env.SHARE_DB.prepare('SELECT cotista_id FROM hold_socios WHERE holding_id = ?1').bind(holdingId).all<{ cotista_id: string }>()
+  const statements = [c.env.SHARE_DB.prepare('UPDATE holdings SET aeronave_id = NULL WHERE id = ?').bind(holdingId)]
+  for (const socio of socios.results || []) {
+    statements.push(c.env.SHARE_DB.prepare("UPDATE cotista_aeronave SET status = 'inativo', atualizado_em = CURRENT_TIMESTAMP WHERE id = ?").bind(socio.cotista_id))
+  }
+  await c.env.SHARE_DB.batch(statements)
+  return c.json({ success: true })
 })
 
 app.post('/api/sharebrasil/clientes/:id/aeronave', async c => {
@@ -2938,12 +2941,12 @@ app.post('/api/sharebrasil/clientes/:id/aeronave', async c => {
   if (!body.aeronave_id) return c.json({ error: 'aeronave_obrigatoria' }, 400)
   const percentual = Number(body.percentual_sociedade || 100)
   if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
-  const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(body.aeronave_id, 'inativa').first()
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT id, modelo FROM aeronave WHERE id = ?1 AND status <> ?2').bind(body.aeronave_id, 'inativa').first<{ id: string; modelo: string | null }>()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
   const duplicado = await c.env.SHARE_DB.prepare('SELECT id FROM cotista_aeronave WHERE cliente_id = ?1 AND aeronave_id = ?2 AND COALESCE(status, ?) <> ?').bind(c.req.param('id'), body.aeronave_id, 'ativo', 'inativo').first()
   if (duplicado) return c.json({ error: 'cliente_ja_vinculado_a_aeronave' }, 409)
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, status) VALUES (?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), body.aeronave_id, percentual, body.codigo_cliente || null, 'ativo').run()
+  await c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, modelo_aeronave, status) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), body.aeronave_id, percentual, body.codigo_cliente || null, aeronave.modelo || null, 'ativo').run()
   return c.json({ id }, 201)
 })
 

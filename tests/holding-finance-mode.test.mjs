@@ -18,9 +18,10 @@ test('cadastro usa a coluna existente fluxo_financeiro e não inventa administra
   assert.doesNotMatch(worker, /administracao_financeira/);
 });
 
-test('cadastro de sócio holding cria cotista_aeronave antes de preencher hold_socios.cotista_id', () => {
-  assert.match(worker, /aeronave_obrigatoria/);
-  assert.match(worker, /INSERT INTO cotista_aeronave \(id, socio_id, aeronave_id, percentual_sociedade, status\)/);
+test('cadastro de sócio holding exige aeronave vinculada e grava código e modelo no cotista', () => {
+  assert.match(worker, /holding_sem_aeronave_vinculada/);
+  assert.match(worker, /INSERT INTO cotista_aeronave \(id, socio_id, aeronave_id, percentual_sociedade, modelo_aeronave, codigo_cliente, status\)/);
+  assert.match(worker, /aeronave\.modelo \|\| null, holding\.codigo_cliente/);
   assert.match(worker, /INSERT INTO hold_socios \(id, cotista_id, nome, cpf/);
   assert.match(worker, /UPDATE cotista_aeronave SET socio_id = \? WHERE id = \?/);
   assert.doesNotMatch(worker, /hold_socios \([^)]*cotista_id[^)]*\) VALUES \(\?, NULL/);
