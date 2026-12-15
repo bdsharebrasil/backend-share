@@ -2777,8 +2777,15 @@ app.patch('/api/sharebrasil/holdings/:id', async c => {
 app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const holdingId = c.req.param('id')
+  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(holdingId).first<{ id: string }>()
+  if (!holding) return c.notFound()
+
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const clienteId = String(body.cliente_id || '').trim() || null
+  // A rota é vinculada à holding pelo path. Nunca interprete o ID da holding
+  // como cliente_id: holdings e clientes são cadastros independentes.
+  const clienteIdInformado = String(body.cliente_id || '').trim() || null
+  const clienteId = clienteIdInformado === holdingId ? null : clienteIdInformado
   const cliente = clienteId
     ? await c.env.SHARE_DB.prepare('SELECT id, razao_social, cnpj FROM cliente WHERE id = ?1').bind(clienteId).first<{ id: string; razao_social: string | null; cnpj: string | null }>()
     : null
@@ -2789,8 +2796,6 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   if (!nome || !cpf) return c.json({ error: 'nome_e_documento_obrigatorios' }, 400)
   const percentual = Number(body.percentual_sociedade ?? 100)
   if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
-  const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(c.req.param('id')).first()
-  if (!holding) return c.notFound()
   const aeronavesHolding = await c.env.SHARE_DB.prepare(`SELECT DISTINCT ca.aeronave_id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo' AND ca.aeronave_id IS NOT NULL ORDER BY ca.aeronave_id`).bind(c.req.param('id')).all<{ aeronave_id: string }>()
   if (!aeronavesHolding.results?.length) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
   if ((aeronavesHolding.results || []).length > 1) return c.json({ error: 'holding_com_multiplas_aeronaves' }, 409)
