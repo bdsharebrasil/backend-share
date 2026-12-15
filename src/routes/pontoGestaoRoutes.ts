@@ -30,6 +30,7 @@ import {
   fecharCompetenciaPonto,
   instantesLinha,
   pendenciasFechamento,
+  resumoFechamentoPonto,
   permissoesPonto,
   podeGerirPonto,
   PontoErro,
@@ -203,7 +204,10 @@ pontoGestaoRoutes.get("/espelho", async (c) => {
     403,
   );
   const resultado = await espelhoPonto(c.env.SHARE_DB, alvo, mes);
-  return c.json(resultado);
+  return c.json({
+    ...resultado,
+    resumo_fechamento: resumoFechamentoPonto(resultado),
+  });
 });
 pontoGestaoRoutes.get("/gestao", async (c) => {
   const user = usuario(c);
@@ -291,6 +295,7 @@ pontoGestaoRoutes.get("/gestao", async (c) => {
       totais: espelho.totais,
       banco: espelho.banco,
       pendencias: pendenciasFechamento(espelho),
+      resumo_fechamento: resumoFechamentoPonto(espelho),
       solicitacoes: espelho.solicitacoes,
     });
   }
@@ -1041,7 +1046,11 @@ pontoGestaoRoutes.post("/fechamentos/:mes/conferir", async (c) => {
       ),
     auditoriaPonto(db, user.id, user.id, "ESPELHO_CONFERIDO", id, { hash }),
   ]);
-  return c.json({ success: true, fonte_hash: hash });
+  return c.json({
+    success: true,
+    fonte_hash: hash,
+    resumo_fechamento: resumoFechamentoPonto(espelho),
+  });
 });
 pontoGestaoRoutes.post("/fechamentos/:mes/aprovar", async (c) => {
   const db = c.env.SHARE_DB;
@@ -1085,7 +1094,10 @@ pontoGestaoRoutes.post("/fechamentos/:mes/aprovar", async (c) => {
     ),
   ]);
   exigir(Number(result[0]?.meta.changes || 0) === 1, "espelho_alterado", 409);
-  return c.json({ success: true });
+  return c.json({
+    success: true,
+    resumo_fechamento: resumoFechamentoPonto(espelho),
+  });
 });
 pontoGestaoRoutes.post("/fechamentos/:mes/fechar", async (c) => {
   const db = c.env.SHARE_DB;

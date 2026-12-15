@@ -681,7 +681,11 @@ export async function espelhoPonto(
         f.recorrente_anual ? `${data.slice(0, 4)}-${f.data.slice(5)}` : f.data,
       );
     const escala = vinculo
-      ? escalaDoDia(data, vinculo.data_base, JSON.parse(vinculo.ciclo_json))
+      ? escalaDoDia(
+          data,
+          vinculo.vigencia_inicio,
+          JSON.parse(vinculo.ciclo_json),
+        )
       : null;
     const marcas = marcacoes.results.filter(
       (m) =>
@@ -779,7 +783,7 @@ export async function espelhoPonto(
         minutos += calcularDiaPonto(
           data,
           null,
-          escalaDoDia(data, v.data_base, JSON.parse(v.ciclo_json)),
+          escalaDoDia(data, v.vigencia_inicio, JSON.parse(v.ciclo_json)),
           parametros,
           v.fuso_horario,
           [],
@@ -810,7 +814,11 @@ export async function espelhoPonto(
         "extras_min",
         "extras_aprovadas_min",
         "extras_pendentes_min",
+        "extras_equivalentes_min",
+        "noturnos_reais_min",
         "noturnos_reduzidos_min",
+        "credito_banco_min",
+        "debito_banco_min",
         "sobreaviso_equivalente_min",
         "banco_min",
       ].map((k) => [k, total(k)]),
@@ -862,6 +870,82 @@ export function pendenciasFechamento(
       .filter((a: string) => bloqueadores.has(a))
       .map((a: string) => `${d.data}: ${a}`),
   );
+}
+export function resumoFechamentoPonto(
+  espelho: Awaited<ReturnType<typeof espelhoPonto>>,
+) {
+  const camposTotais = new Set([
+    ...Object.keys(espelho.totais || {}),
+    "previstos_min",
+    "trabalhados_min",
+    "abonados_min",
+    "extras_min",
+    "extras_aprovadas_min",
+    "extras_pendentes_min",
+    "extras_equivalentes_min",
+    "noturnos_reais_min",
+    "noturnos_reduzidos_min",
+    "credito_banco_min",
+    "debito_banco_min",
+    "sobreaviso_equivalente_min",
+    "banco_min",
+  ]);
+  const totais = Object.fromEntries(
+    [...camposTotais].map((campo) => [
+      campo,
+      Math.round(
+        espelho.dias.reduce(
+          (soma: number, dia: any) => soma + Number(dia[campo] || 0),
+          0,
+        ) * 100,
+      ) / 100,
+    ]),
+  );
+  const percentuaisNoturnos: number[] = [
+    ...new Set<number>(
+      espelho.dias.flatMap((dia: any) =>
+        Number(dia.noturnos_reais_min || 0) > 0 &&
+        typeof dia.adicional_noturno_percentual === "number"
+          ? [dia.adicional_noturno_percentual]
+          : [],
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  const percentuaisNoturnosComDsr: number[] = [
+    ...new Set<number>(
+      espelho.dias.flatMap((dia: any) =>
+        Number(dia.noturnos_reais_min || 0) > 0 &&
+        typeof dia.adicional_noturno_com_dsr_percentual === "number"
+          ? [dia.adicional_noturno_com_dsr_percentual]
+          : [],
+      ),
+    ),
+  ].sort((a, b) => a - b);
+  return {
+    competencia: espelho.competencia,
+    totais,
+    banco_horas: {
+      ...espelho.banco,
+      credito_competencia_min: totais.credito_banco_min,
+      debito_competencia_min: totais.debito_banco_min,
+      saldo_competencia_min: totais.banco_min,
+    },
+    horas_extras: {
+      total_min: totais.extras_min,
+      aprovadas_min: totais.extras_aprovadas_min,
+      pendentes_min: totais.extras_pendentes_min,
+      equivalentes_min: totais.extras_equivalentes_min,
+    },
+    adicional_noturno: {
+      minutos_reais: totais.noturnos_reais_min,
+      minutos_reduzidos: totais.noturnos_reduzidos_min,
+      percentual_adicional:
+        percentuaisNoturnos.length === 1 ? percentuaisNoturnos[0] : null,
+      percentuais_aplicados: percentuaisNoturnos,
+      percentuais_com_dsr: percentuaisNoturnosComDsr,
+    },
+    pendencias: pendenciasFechamento(espelho),
+  };
 }
 export async function prepararFechamentoMensal(
   db: D1Database,
@@ -921,7 +1005,12 @@ export async function fecharCompetenciaPonto(
   agora = Date.now(),
 ) {
   const espelho = await espelhoPonto(db, usuario, mes, agora);
-  if (espelho.congelado) return { success: true, repetida: true };
+  if (espelho.congelado)
+    return {
+      success: true,
+      repetida: true,
+      resumo_fechamento: resumoFechamentoPonto(espelho),
+    };
   const local = horarioNoFuso(agora, await fusoUsuario(db, usuario)).data.slice(
     0,
     7,
@@ -1009,7 +1098,12 @@ export async function fecharCompetenciaPonto(
     "espelho_alterado_durante_o_fechamento",
     409,
   );
-  return { success: true, fonte_hash: hash, banco_minutos: banco };
+  return {
+    success: true,
+    fonte_hash: hash,
+    banco_minutos: banco,
+    resumo_fechamento: resumoFechamentoPonto(espelho),
+  };
 }
 
 export function apurarBancoPonto(

@@ -20,6 +20,7 @@ import {
   registrarMarcacao,
   espelhoPonto,
   hashEspelho,
+  resumoFechamentoPonto,
   fecharCompetenciaPonto,
   apurarBancoPonto,
   podeGerirPonto,
@@ -428,6 +429,53 @@ test("escala recorrente preserva fase nas viradas de mês, ano e ano bissexto", 
     /12x36/,
   );
 });
+test("espelho ancora o ciclo na vigência do vínculo e resume banco, extras, adicional noturno e pendências", async () => {
+  const { db, sql } = banco();
+  const ciclo = cicloPadrao("5X2");
+  ciclo[4] = {
+    tipo: "TRABALHO",
+    entrada: "20:00",
+    saida: "04:00",
+    intervalo_min: 60,
+  };
+  sql.prepare(
+    "INSERT INTO ponto_escalas (id,nome,tipo,ciclo_json,criado_em) VALUES ('escala-sexta','5x2 noturna','5X2',?,?)",
+  ).run(JSON.stringify(ciclo), "2026-11-10T00:00:00.000Z");
+  sql.exec(`
+    INSERT INTO ponto_vinculos (id,user_id,escala_id,regra_id,gestor_id,data_base,vigencia_inicio,fuso_horario,criado_por)
+    VALUES ('v-sexta','ana','escala-sexta','referencia-interna-2026-admin','gestor','2026-11-01','2026-11-02','America/Cuiaba','dp');
+    INSERT INTO lancamento_ponto (id,user_id,data_entrada,entrada_hora,inicio_almoco,fim_almoco,saida_hora,status)
+    VALUES ('p-sexta','ana','2026-11-06','20:00','23:00','23:30','05:30','finished');
+    INSERT INTO ponto_solicitacoes (id,user_id,data_referencia,tipo,minutos,justificativa,status)
+    VALUES ('extra-sexta','ana','2026-11-06','HORA_EXTRA',60,'Hora extra aprovada','APROVADA');
+  `);
+
+  const espelho = await espelhoPonto(
+    db,
+    "ana",
+    "2026-11",
+    Date.parse("2026-12-01T12:00:00.000Z"),
+  );
+  const sexta = espelho.dias.find((dia) => dia.data === "2026-11-06");
+  assert.equal(sexta.escala.tipo, "TRABALHO");
+  assert.equal(sexta.previstos_min, 420);
+  assert.equal(sexta.extras_min, 120);
+  assert.equal(sexta.noturnos_reais_min, 390);
+
+  const resumo = resumoFechamentoPonto(espelho);
+  assert.equal(resumo.horas_extras.total_min, 120);
+  assert.equal(resumo.horas_extras.aprovadas_min, 60);
+  assert.equal(resumo.horas_extras.pendentes_min, 60);
+  assert.equal(resumo.adicional_noturno.minutos_reais, 390);
+  assert.equal(resumo.adicional_noturno.percentual_adicional, 40);
+  assert.equal(resumo.banco_horas.saldo_competencia_min, 120);
+  assert.ok(
+    resumo.pendencias.some((pendencia) =>
+      pendencia.includes("HORA_EXTRA_PENDENTE"),
+    ),
+  );
+  sql.close();
+});
 test("sobreaviso não duplica minutos trabalhados e exige regra própria validada", () => {
   const d = calcularDiaPonto(
     "2026-11-16",
@@ -642,6 +690,10 @@ test("autenticação, escopo e fluxo completo de conferência, aprovação e fec
       200,
       JSON.stringify(await conferir.clone().json()),
     );
+    const resumoConferencia = (await conferir.clone().json()).resumo_fechamento;
+    assert.equal(resumoConferencia.horas_extras.total_min, 480);
+    assert.equal(resumoConferencia.adicional_noturno.minutos_reais, 0);
+    assert.ok(Array.isArray(resumoConferencia.pendencias));
     const proprio = await api("ana", "/fechamentos/2026-10/aprovar", {
       user_id: "ana",
     });
@@ -667,6 +719,10 @@ test("autenticação, escopo e fluxo completo de conferência, aprovação e fec
       200,
       JSON.stringify(await fechar.clone().json()),
     );
+    const resumoFechado = (await fechar.clone().json()).resumo_fechamento;
+    assert.equal(resumoFechado.banco_horas.saldo_competencia_min, 960);
+    assert.equal(resumoFechado.horas_extras.total_min, 480);
+    assert.ok(Array.isArray(resumoFechado.pendencias));
     const depois = await espelhoPonto(db, "ana", "2026-10");
     assert.equal(depois.congelado, true);
     assert.equal(depois.fechamento.status, "FECHADO_DP");
