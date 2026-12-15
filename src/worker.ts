@@ -2798,7 +2798,7 @@ app.get('/api/sharebrasil/clientes/:id/logo/arquivo', async c => {
   return new Response(object.body, { headers: { 'Content-Type': 'image/*', 'Cache-Control': 'private, max-age=300' } })
 })
 
-app.post('/api/sharebrasil/clientes/:id/documentos', async c => {
+async function uploadDocumentoCotista(c: Context<{ Bindings: Bindings }>) {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const form = await c.req.formData()
@@ -2810,13 +2810,14 @@ app.post('/api/sharebrasil/clientes/:id/documentos', async c => {
     const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_cotista/${categoria}/${c.req.param('id')}`)
     const id = uuid()
     await c.env.SHARE_DB.prepare('INSERT INTO documentos_cotista (id, cotista_id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, categoria) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), file.name, key, file.type || 'application/octet-stream', file.size, user.id, categoria).run()
-    return c.json({ id, arquivo_url: `/api/sharebrasil/clientes/documentos/${id}/arquivo` }, 201)
+    const rota = c.req.path.startsWith('/api/sharebrasil/cotistas/') ? 'cotistas' : 'clientes'
+    return c.json({ id, arquivo_url: `/api/sharebrasil/${rota}/documentos/${id}/arquivo` }, 201)
   } catch (error: any) {
     return c.json({ error: error?.message || 'falha_ao_salvar_documento_cliente' }, 400)
   }
-})
+}
 
-app.get('/api/sharebrasil/clientes/documentos/:id/arquivo', async c => {
+async function downloadDocumentoCotista(c: Context<{ Bindings: Bindings }>) {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome_arquivo, tipo_arquivo FROM documentos_cotista WHERE id = ?1').bind(c.req.param('id')).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string }>()
@@ -2824,9 +2825,12 @@ app.get('/api/sharebrasil/clientes/documentos/:id/arquivo', async c => {
   const object = await shareBrasilBucket(c).get(row.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo, 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome_arquivo)}"` } })
-})
+}
 
-
+app.post('/api/sharebrasil/clientes/:id/documentos', uploadDocumentoCotista)
+app.post('/api/sharebrasil/cotistas/:id/documentos', uploadDocumentoCotista)
+app.get('/api/sharebrasil/clientes/documentos/:id/arquivo', downloadDocumentoCotista)
+app.get('/api/sharebrasil/cotistas/documentos/:id/arquivo', downloadDocumentoCotista)
 
 app.post('/api/sharebrasil/socios/:id/documentos', async c => {
   const user = await shareBrasilUser(c)
