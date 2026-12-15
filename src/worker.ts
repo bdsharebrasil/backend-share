@@ -2773,11 +2773,22 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const nome = String(body.nome || '').trim(); const cpf = String(body.cpf || '').trim()
   if (!nome || !cpf) return c.json({ error: 'nome_e_cpf_obrigatorios' }, 400)
+  const aeronaveId = String(body.aeronave_id || '').trim()
+  const percentual = Number(body.percentual_sociedade ?? 100)
+  if (!aeronaveId) return c.json({ error: 'aeronave_obrigatoria' }, 400)
+  if (!Number.isFinite(percentual) || percentual < 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
   const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(c.req.param('id')).first()
   if (!holding) return c.notFound()
-  const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO hold_socios (id, cotista_id, nome, cpf, email_principal, emails, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone, observacoes, holding_id, cep) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, cpf, body.email_principal || null, JSON.stringify(body.emails || []), body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone || null, body.observacoes || null, c.req.param('id'), body.cep || null).run()
-  return c.json({ id, holding_id: c.req.param('id'), nome }, 201)
+  const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
+  if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
+  const socioId = uuid()
+  const cotistaId = uuid()
+  await c.env.SHARE_DB.batch([
+    c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, socio_id, aeronave_id, percentual_sociedade, status) VALUES (?, NULL, ?, ?, ?)').bind(cotistaId, aeronaveId, percentual, 'ativo'),
+    c.env.SHARE_DB.prepare('INSERT INTO hold_socios (id, cotista_id, nome, cpf, email_principal, emails, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone, observacoes, holding_id, cep) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(socioId, cotistaId, nome, cpf, body.email_principal || null, JSON.stringify(body.emails || []), body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone || null, body.observacoes || null, c.req.param('id'), body.cep || null),
+    c.env.SHARE_DB.prepare('UPDATE cotista_aeronave SET socio_id = ? WHERE id = ?').bind(socioId, cotistaId),
+  ])
+  return c.json({ id: socioId, cotista_id: cotistaId, holding_id: c.req.param('id'), nome }, 201)
 })
 app.post('/api/sharebrasil/socios/:id/aeronave', async c => {
   const user = await shareBrasilUser(c)
@@ -2856,6 +2867,44 @@ app.post('/api/sharebrasil/clientes/:id/aeronave', async c => {
   const id = uuid()
   await c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, status) VALUES (?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), body.aeronave_id, Number(body.percentual_sociedade || 100), body.codigo_cliente || null, 'ativo').run()
   return c.json({ id }, 201)
+})
+
+app.patch('/api/sharebrasil/cotista-aeronave/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const body = await c.req.json<{ percentual_sociedade?: number; status?: string }>().catch(() => ({} as any))
+  const percentual = body.percentual_sociedade === undefined ? null : Number(body.percentual_sociedade)
+  if (percentual !== null && (!Number.isFinite(percentual) || percentual < 0 || percentual > 100)) return c.json({ error: 'percentual_invalido' }, 400)
+  const status = body.status === undefined ? null : (body.status === 'inativo' ? 'inativo' : 'ativo')
+  if (percentual === null && status === null) return c.json({ error: 'nenhum_campo_informado' }, 400)
+  const updates: string[] = []
+  const values: unknown[] = []
+  if (percentual !== null) { updates.push('percentual_sociedade = ?'); values.push(percentual) }
+  if (status !== null) { updates.push('status = ?'); values.push(status) }
+  updates.push('atualizado_em = CURRENT_TIMESTAMP')
+  values.push(c.req.param('id'))
+  const result = await c.env.SHARE_DB.prepare(`UPDATE cotista_aeronave SET ${updates.join(', ')} WHERE id = ?`).bind(...values).run()
+  if (!result.meta.changes) return c.notFound()
+  return c.json({ success: true })
+})
+
+app.delete('/api/sharebrasil/cotista-aeronave/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const vinculo = await c.env.SHARE_DB.prepare('SELECT id, socio_id, cliente_id FROM cotista_aeronave WHERE id = ?').bind(id).first<{ id: string; socio_id: string | null; cliente_id: string | null }>()
+  if (!vinculo) return c.notFound()
+  if (vinculo.socio_id) {
+    const socio = await c.env.SHARE_DB.prepare('SELECT cotista_id FROM hold_socios WHERE id = ?').bind(vinculo.socio_id).first<{ cotista_id: string }>()
+    if (socio?.cotista_id === id) {
+      const alternativa = await c.env.SHARE_DB.prepare('SELECT id FROM cotista_aeronave WHERE socio_id = ? AND id <> ? AND COALESCE(status, ?) <> ? ORDER BY criado_em, id LIMIT 1').bind(vinculo.socio_id, id, 'ativo', 'inativo').first<{ id: string }>()
+      if (!alternativa) return c.json({ error: 'vinculo_principal_obrigatorio' }, 409)
+      await c.env.SHARE_DB.prepare('UPDATE hold_socios SET cotista_id = ? WHERE id = ?').bind(alternativa.id, vinculo.socio_id).run()
+    }
+  }
+  const result = await c.env.SHARE_DB.prepare("UPDATE cotista_aeronave SET status = 'inativo', atualizado_em = CURRENT_TIMESTAMP WHERE id = ?").bind(id).run()
+  if (!result.meta.changes) return c.notFound()
+  return c.json({ success: true })
 })
 
 app.post('/api/sharebrasil/clientes/:id/logo', async c => {

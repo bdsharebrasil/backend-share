@@ -17,3 +17,17 @@ test('cadastro usa a coluna existente fluxo_financeiro e não inventa administra
   assert.match(worker, /fluxo_financeiro/);
   assert.doesNotMatch(worker, /administracao_financeira/);
 });
+
+test('cadastro de sócio holding cria cotista_aeronave antes de preencher hold_socios.cotista_id', () => {
+  assert.match(worker, /aeronave_obrigatoria/);
+  assert.match(worker, /INSERT INTO cotista_aeronave \(id, socio_id, aeronave_id, percentual_sociedade, status\)/);
+  assert.match(worker, /INSERT INTO hold_socios \(id, cotista_id, nome, cpf/);
+  assert.match(worker, /UPDATE cotista_aeronave SET socio_id = \? WHERE id = \?/);
+  assert.doesNotMatch(worker, /hold_socios \([^)]*cotista_id[^)]*\) VALUES \(\?, NULL/);
+});
+
+test('vínculos de aeronave podem ser editados e inativados sem apagar histórico', () => {
+  assert.match(worker, /app\.patch\('\/api\/sharebrasil\/cotista-aeronave\/:id'/);
+  assert.match(worker, /app\.delete\('\/api\/sharebrasil\/cotista-aeronave\/:id'/);
+  assert.match(worker, /UPDATE cotista_aeronave SET status = 'inativo'/);
+});
