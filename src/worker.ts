@@ -2780,12 +2780,14 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   // A coluna existente `hold_socios.cpf` armazena o documento informado, CPF ou CNPJ.
   const cpf = String(body.cpf || cliente?.cnpj || '').trim()
   if (!nome || !cpf) return c.json({ error: 'nome_e_documento_obrigatorios' }, 400)
-  const aeronaveId = String(body.aeronave_id || '').trim()
   const percentual = Number(body.percentual_sociedade ?? 100)
-  if (!aeronaveId) return c.json({ error: 'aeronave_obrigatoria' }, 400)
   if (!Number.isFinite(percentual) || percentual <= 0 || percentual > 100) return c.json({ error: 'percentual_invalido' }, 400)
   const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(c.req.param('id')).first()
   if (!holding) return c.notFound()
+  const aeronavesHolding = await c.env.SHARE_DB.prepare(`SELECT DISTINCT ca.aeronave_id FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND COALESCE(ca.status, 'ativo') <> 'inativo' AND ca.aeronave_id IS NOT NULL ORDER BY ca.aeronave_id`).bind(c.req.param('id')).all<{ aeronave_id: string }>()
+  if (!aeronavesHolding.results?.length) return c.json({ error: 'holding_sem_aeronave_vinculada' }, 409)
+  if ((aeronavesHolding.results || []).length > 1) return c.json({ error: 'holding_com_multiplas_aeronaves' }, 409)
+  const aeronaveId = aeronavesHolding.results[0].aeronave_id
   const aeronave = await c.env.SHARE_DB.prepare('SELECT id FROM aeronave WHERE id = ?1 AND status <> ?2').bind(aeronaveId, 'inativa').first()
   if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
   const soma = await c.env.SHARE_DB.prepare(`SELECT COALESCE(SUM(ca.percentual_sociedade), 0) AS percentual FROM cotista_aeronave ca JOIN hold_socios hs ON hs.id = ca.socio_id WHERE hs.holding_id = ?1 AND ca.aeronave_id = ?2 AND COALESCE(ca.status, 'ativo') <> 'inativo'`).bind(c.req.param('id'), aeronaveId).first<{ percentual: number }>()
