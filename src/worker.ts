@@ -23,6 +23,7 @@ import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/
 import { z } from 'zod'
 import { PERIODICIDADES_RATEIO } from '../shared/financeiro-contracts'
 import { financeiroRoutes } from './financeiroRoutes'
+import { normalizeHoldingFinanceMode } from './financeiro/holdingFinanceMode'
 import { abastecimentosRoutes } from './routes/abastecimentosRoutes'
 import { gestorContratosRoutes } from './routes/gestorContratosRoutes'
 import { diarioBordoRoutes } from './routes/diarioBordoRoutes'
@@ -2727,9 +2728,13 @@ app.post('/api/sharebrasil/holdings', async c => {
   if (!nome) return c.json({ error: 'nome_holding_obrigatorio' }, 400)
   const identidades = identidadesAdicionais(body)
   if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
+  const administracaoFinanceira = body.administracao_financeira === undefined
+    ? 'SHARE'
+    : normalizeHoldingFinanceMode(body.administracao_financeira)
+  if (!administracaoFinanceira) return c.json({ error: 'administracao_financeira_invalida' }, 400)
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, body.conta_bancaria || null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials)).run()
-  return c.json({ id, nome }, 201)
+  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials, administracao_financeira) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, body.conta_bancaria || null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials), administracaoFinanceira).run()
+  return c.json({ id, nome, administracao_financeira: administracaoFinanceira }, 201)
 })
 
 app.patch('/api/sharebrasil/holdings/:id', async c => {
@@ -2737,6 +2742,11 @@ app.patch('/api/sharebrasil/holdings/:id', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const updates: Array<{ field: string; value: unknown }> = []
+  if (body.administracao_financeira !== undefined) {
+    const administracaoFinanceira = normalizeHoldingFinanceMode(body.administracao_financeira)
+    if (!administracaoFinanceira) return c.json({ error: 'administracao_financeira_invalida' }, 400)
+    updates.push({ field: 'administracao_financeira', value: administracaoFinanceira })
+  }
   const fields: Record<string, string> = {
     razao_social: 'nome', conta_bancaria: 'conta_bancaria', cnpj: 'cnpj',
     inscricao_estadual: 'inscricao_estadual', proprietario: 'proprietario',
@@ -3289,21 +3299,25 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   if (body.exame_admissional_realizado !== undefined) body.exame_admissional_realizado = body.exame_admissional_realizado ? 1 : 0
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
   if (!updates.length && funcaoNova === undefined) return c.json({ error: 'nenhum_campo_informado' }, 400)
-  if (updates.length) await c.env.SHARE_DB.prepare(`UPDATE user_profiles SET ${updates.map(field => `${field} = ?`).join(', ')}, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(field => body[field] === '' ? null : body[field]), id).run()
+  const db = c.env.SHARE_DB
+  let funcaoExistente: { id: string; funcao: string } | null = null
   if (funcaoNova !== undefined) {
     const funcaoAnterior = normalizarFuncaoColaborador(String(body.funcao_atual || ''))
     const funcaoAlvo = funcaoAnterior || normalizarFuncaoColaborador(String(current.departamento || ''))
-    const existente = funcaoAlvo
-      ? await c.env.SHARE_DB.prepare("SELECT id, funcao FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(trim(funcao), ' ', '_'), '-', '_')) = ?2 ORDER BY id LIMIT 1").bind(id, funcaoAlvo).first<{ id: string; funcao: string }>()
-      : null
-    if (existente && !funcaoProtegidaColaborador(normalizarFuncaoColaborador(existente.funcao))) {
-      if (funcaoNova) await c.env.SHARE_DB.prepare('UPDATE usuarios_funcoes SET funcao = ?1 WHERE id = ?2 AND user_id = ?3').bind(funcaoNova, existente.id, id).run()
-      else await c.env.SHARE_DB.prepare('DELETE FROM usuarios_funcoes WHERE id = ?1 AND user_id = ?2').bind(existente.id, id).run()
-    } else if (funcaoNova) {
-      const duplicada = await c.env.SHARE_DB.prepare("SELECT id FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(trim(funcao), ' ', '_'), '-', '_')) = ?2 LIMIT 1").bind(id, funcaoNova).first()
-      if (!duplicada) await c.env.SHARE_DB.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?1, ?2, ?3)').bind(uuid(), id, funcaoNova).run()
+    if (!funcaoAlvo) return c.json({ error: 'funcao_anterior_obrigatoria' }, 409)
+    funcaoExistente = await db.prepare("SELECT id, funcao FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(trim(funcao), ' ', '_'), '-', '_')) = ?2 ORDER BY id LIMIT 1").bind(id, funcaoAlvo).first<{ id: string; funcao: string }>()
+    if (!funcaoExistente) return c.json({ error: 'funcao_anterior_nao_encontrada' }, 409)
+    if (funcaoProtegidaColaborador(normalizarFuncaoColaborador(funcaoExistente.funcao))) {
+      return c.json({ error: 'funcao_anterior_protegida' }, 403)
     }
   }
+  const operacoes: D1PreparedStatement[] = []
+  if (updates.length) operacoes.push(db.prepare(`UPDATE user_profiles SET ${updates.map(field => `${field} = ?`).join(', ')}, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(field => body[field] === '' ? null : body[field]), id))
+  if (funcaoNova !== undefined && funcaoExistente) {
+    if (funcaoNova) operacoes.push(db.prepare('UPDATE usuarios_funcoes SET funcao = ?1 WHERE id = ?2 AND user_id = ?3').bind(funcaoNova, funcaoExistente.id, id))
+    else operacoes.push(db.prepare('DELETE FROM usuarios_funcoes WHERE id = ?1 AND user_id = ?2').bind(funcaoExistente.id, id))
+  }
+  if (operacoes.length) await db.batch(operacoes)
   if (updates.some(field => ['nome_completo', 'canac', 'status', 'departamento', 'departamentos_email'].includes(field))) await sincronizarTripulacaoColaborador(c, id, body)
   return c.json(await c.env.SHARE_DB.prepare('SELECT * FROM user_profiles WHERE id = ?1').bind(id).first())
 })
