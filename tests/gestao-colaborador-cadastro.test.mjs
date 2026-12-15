@@ -19,6 +19,15 @@ function handler(method, path, allowed = true, sincronizar = async () => {}) {
   }).outputText;
   vm.runInNewContext(code, {
     app: { [method]: (_path, run) => (fn = run) },
+    normalizarFuncaoColaborador: (value) => value.trim().toLowerCase().replace(/[\s-]+/g, "_"),
+    funcaoProtegidaColaborador: (value) => new Set(["admin", "administrador", "financeiro", "financeiro_admin", "financeiro_master", "gestor_master", "rh", "operacoes", "operacao"]).has(value),
+    funcaoPrincipalColaborador: (departamento, funcoes) => {
+      const normalize = (value) => value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+      const restricted = new Set(["admin", "administrador", "financeiro", "financeiro_admin", "financeiro_master", "gestor_master", "rh", "operacoes", "operacao"]);
+      const candidates = funcoes.filter((item) => item !== "colaborador" && !restricted.has(normalize(item)));
+      const selected = candidates.find((item) => normalize(item) === normalize(departamento)) || candidates[0] || "";
+      return selected.replace(/_/g, " ").toLocaleUpperCase("pt-BR");
+    },
     shareBrasilUser: async () => ({ id: "gestor" }),
     isColaboradorManager: async () => allowed,
     gerarEmailEnvioColaborador: async () => "teste@share-brasil.com",
@@ -267,4 +276,42 @@ test("edição dos dados de tripulação continua sincronizando o cadastro", asy
     assert.equal(result.status, 200);
     assert.equal(chamadas, 1);
   } finally { db.close(); }
+});
+
+test("função ocupacional é salva separada do departamento sem apagar funções de acesso", async () => {
+  const db = banco();
+  try {
+    const criado = await handler("post", "/api/gestor/gestao-colaborador")(
+      contexto(db, { ...dados, funcao: "Analista de Operacoes" }),
+    );
+    assert.equal(criado.status, 201);
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE user_id = ?").get("colaborador-1").funcao,
+      "analista_de_operacoes",
+    );
+    db.prepare("INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)")
+      .run("papel-acesso", "colaborador-1", "admin");
+    const patch = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+      contexto(db, { funcao: "Coordenador", funcao_atual: "analista_de_operacoes" }),
+    );
+    assert.equal(patch.status, 200);
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("id-1").funcao,
+      "coordenador",
+    );
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("papel-acesso").funcao,
+      "admin",
+    );
+    const recusado = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+      contexto(db, { funcao: "Admin", funcao_atual: "coordenador" }),
+    );
+    assert.equal(recusado.status, 400);
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("papel-acesso").funcao,
+      "admin",
+    );
+  } finally {
+    db.close();
+  }
 });

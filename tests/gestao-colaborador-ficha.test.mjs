@@ -25,6 +25,13 @@ function handler(path, allowed = true, extras = {}) {
     },
     shareBrasilUser: async () => ({ id: "gestor" }),
     isColaboradorManager: async () => allowed,
+    funcaoPrincipalColaborador: (departamento, funcoes) => {
+      const normalize = (value) => value.trim().toLowerCase().replace(/[\s-]+/g, "_");
+      const restricted = new Set(["admin", "administrador", "financeiro", "financeiro_admin", "financeiro_master", "gestor_master", "rh", "operacoes", "operacao"]);
+      const candidates = funcoes.filter((item) => item !== "colaborador" && !restricted.has(normalize(item)));
+      const selected = candidates.find((item) => normalize(item) === normalize(departamento)) || candidates[0] || "";
+      return selected.replace(/_/g, " ").toLocaleUpperCase("pt-BR");
+    },
     Response,
     ...extras,
   });

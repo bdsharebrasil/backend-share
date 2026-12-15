@@ -3053,7 +3053,20 @@ app.delete('/api/interno/aerodromos/:id', async c => {
 function funcoesColaborador(row: Record<string, any>) {
   const funcoes = String(row.funcoes_raw || '').split(',').map(item => item.trim()).filter(Boolean)
   const { funcoes_raw: _funcoesRaw, ...colaborador } = row
-  return { ...colaborador, funcoes }
+  const funcao = funcaoPrincipalColaborador(String(row.departamento || ''), funcoes)
+  return { ...colaborador, funcoes, funcao }
+}
+function funcaoPrincipalColaborador(departamento: string, funcoes: string[]) {
+  const departamentoNormalizado = normalizarFuncaoColaborador(departamento)
+  const funcoesDeTrabalho = funcoes.filter(item => item !== 'colaborador' && !funcaoProtegidaColaborador(normalizarFuncaoColaborador(item)))
+  const funcao = funcoesDeTrabalho.find(item => normalizarFuncaoColaborador(item) === departamentoNormalizado) || funcoesDeTrabalho[0] || ''
+  return funcao.replace(/_/g, ' ').toLocaleUpperCase('pt-BR')
+}
+function normalizarFuncaoColaborador(value: string) {
+  return value.trim().toLowerCase().replace(/[\s-]+/g, '_')
+}
+function funcaoProtegidaColaborador(value: string) {
+  return new Set(['admin', 'administrador', 'financeiro', 'financeiro_admin', 'financeiro_master', 'gestor_master', 'rh', 'operacoes', 'operacao']).has(value)
 }
 async function sincronizarTripulacaoColaborador(c: Context<{ Bindings: Bindings }>, userId: string, body: Record<string, any> = {}) {
   const db = c.env.SHARE_DB
@@ -3143,7 +3156,9 @@ app.post('/api/gestor/gestao-colaborador', async c => {
   const senha = String(body.senha || '')
   const nome = String(body.nome_completo || '').trim().toUpperCase()
   const departamento = String(body.departamentos_email || body.departamento || '').trim().toUpperCase()
+  const funcao = normalizarFuncaoColaborador(String(body.funcao || ''))
   if (!email || !/^\S+@\S+\.\S+$/.test(email) || senha.length < 6 || !nome) return c.json({ error: 'nome_email_e_senha_validos_sao_obrigatorios' }, 400)
+  if (funcao && funcaoProtegidaColaborador(funcao)) return c.json({ error: 'funcao_reservada_para_perfil_de_acesso' }, 400)
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
   const emailEnvio = await gerarEmailEnvioColaborador(c, nome)
   if (!c.env.SUPABASE_URL || !c.env.SUPABASE_SERVICE_ROLE_KEY) return c.json({ error: 'supabase_admin_nao_configurado' }, 503)
@@ -3155,7 +3170,7 @@ app.post('/api/gestor/gestao-colaborador', async c => {
     const db = c.env.SHARE_DB
     await db.batch([
       db.prepare(`INSERT INTO user_profiles (id, email, email_envio, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, email, emailEnvio, nome, String(body.nome_exibicao || nome).toUpperCase(), body.telefone || null, String(body.cidade || '').toUpperCase() || null, String(body.uf || '').toUpperCase() || null, body.data_nascimento || null, body.data_admissao || null, body.cpf || null, String(body.rg || '').toUpperCase() || null, String(body.canac || '').toUpperCase() || null, 'ativo', 'colaborador', departamento || null, departamento || null, body.exame_admissional_realizado ? 1 : 0, body.exame_admissional_data || null, String(body.exame_admissional_local || '').toUpperCase() || null, String(body.exame_admissional_empresa || '').toUpperCase() || null, body.exame_admissional_prazo || null, body.exame_admissional_documento_id || null, String(body.endereco || '').toUpperCase() || null, String(body.nome_banco || '').toUpperCase() || null, body.tipo_conta || 'corrente', body.conta_numero || null, body.agencia_numero || null, body.tipo_chave_pix || null, body.pix || null),
-      db.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)').bind(uuid(), id, String(departamento || body.funcao || 'colaborador').trim().toLowerCase().replace(/[\s-]+/g, '_')),
+      db.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)').bind(uuid(), id, funcao || 'colaborador'),
       db.prepare('INSERT INTO assinaturas_email (id, usuario_id, nome, cargo, telefone, endereco, email) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(uuid(), id, nome, body.cargo || departamento || null, body.telefone || null, null, emailEnvio),
     ])
     await sincronizarTripulacaoColaborador(c, id, { ...body, departamento })
@@ -3173,16 +3188,32 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const id = c.req.param('id'); const current = await c.env.SHARE_DB.prepare('SELECT id FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first()
+  const id = c.req.param('id'); const current = await c.env.SHARE_DB.prepare('SELECT id, departamento FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first<{ id: string; departamento: string | null }>()
   if (!current) return c.notFound()
+  const funcaoNova = body.funcao === undefined ? undefined : normalizarFuncaoColaborador(String(body.funcao || ''))
+  if (funcaoNova && funcaoProtegidaColaborador(funcaoNova)) return c.json({ error: 'funcao_reservada_para_perfil_de_acesso' }, 400)
   const fields = ['nome_completo', 'nome_exibicao', 'telefone', 'endereco', 'nome_banco', 'tipo_conta', 'conta_numero', 'agencia_numero', 'tipo_chave_pix', 'pix', 'cidade', 'uf', 'data_nascimento', 'data_admissao', 'cpf', 'rg', 'canac', 'departamento', 'departamentos_email', 'status', 'exame_admissional_realizado', 'exame_admissional_data', 'exame_admissional_local', 'exame_admissional_empresa', 'exame_admissional_prazo', 'exame_admissional_documento_id']
   const camposMaiusculos = ['nome_completo', 'nome_exibicao', 'endereco', 'nome_banco', 'cidade', 'uf', 'rg', 'canac', 'departamento', 'departamentos_email', 'exame_admissional_local', 'exame_admissional_empresa']
   for (const campo of camposMaiusculos) if (typeof body[campo] === 'string') body[campo] = body[campo].toUpperCase()
   const updates = fields.filter(field => body[field] !== undefined)
   if (body.exame_admissional_realizado !== undefined) body.exame_admissional_realizado = body.exame_admissional_realizado ? 1 : 0
   if (body.exame_admissional_realizado && (!String(body.exame_admissional_data || '').trim() || !String(body.exame_admissional_local || '').trim() || !String(body.exame_admissional_empresa || '').trim())) return c.json({ error: 'dados_do_exame_admissional_obrigatorios' }, 400)
-  if (!updates.length) return c.json({ error: 'nenhum_campo_informado' }, 400)
-  await c.env.SHARE_DB.prepare(`UPDATE user_profiles SET ${updates.map(field => `${field} = ?`).join(', ')}, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(field => body[field] === '' ? null : body[field]), id).run()
+  if (!updates.length && funcaoNova === undefined) return c.json({ error: 'nenhum_campo_informado' }, 400)
+  if (updates.length) await c.env.SHARE_DB.prepare(`UPDATE user_profiles SET ${updates.map(field => `${field} = ?`).join(', ')}, data_atualizacao = CURRENT_TIMESTAMP WHERE id = ?`).bind(...updates.map(field => body[field] === '' ? null : body[field]), id).run()
+  if (funcaoNova !== undefined) {
+    const funcaoAnterior = normalizarFuncaoColaborador(String(body.funcao_atual || ''))
+    const funcaoAlvo = funcaoAnterior || normalizarFuncaoColaborador(String(current.departamento || ''))
+    const existente = funcaoAlvo
+      ? await c.env.SHARE_DB.prepare("SELECT id, funcao FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(trim(funcao), ' ', '_'), '-', '_')) = ?2 ORDER BY id LIMIT 1").bind(id, funcaoAlvo).first<{ id: string; funcao: string }>()
+      : null
+    if (existente && !funcaoProtegidaColaborador(normalizarFuncaoColaborador(existente.funcao))) {
+      if (funcaoNova) await c.env.SHARE_DB.prepare('UPDATE usuarios_funcoes SET funcao = ?1 WHERE id = ?2 AND user_id = ?3').bind(funcaoNova, existente.id, id).run()
+      else await c.env.SHARE_DB.prepare('DELETE FROM usuarios_funcoes WHERE id = ?1 AND user_id = ?2').bind(existente.id, id).run()
+    } else if (funcaoNova) {
+      const duplicada = await c.env.SHARE_DB.prepare("SELECT id FROM usuarios_funcoes WHERE user_id = ?1 AND lower(replace(replace(trim(funcao), ' ', '_'), '-', '_')) = ?2 LIMIT 1").bind(id, funcaoNova).first()
+      if (!duplicada) await c.env.SHARE_DB.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?1, ?2, ?3)').bind(uuid(), id, funcaoNova).run()
+    }
+  }
   if (updates.some(field => ['nome_completo', 'canac', 'status', 'departamento', 'departamentos_email'].includes(field))) await sincronizarTripulacaoColaborador(c, id, body)
   return c.json(await c.env.SHARE_DB.prepare('SELECT * FROM user_profiles WHERE id = ?1').bind(id).first())
 })
@@ -3343,7 +3374,9 @@ app.get('/api/gestor/gestao-colaborador/:id/ficha', async c => {
     db.prepare('SELECT id, data_inicio, data_fim, quantidade_dias, status, observacoes, motivo_reprovacao, aprovado_em, criado_em, atualizado_em FROM solicitacoes_ferias WHERE colaborador_id = ?1 ORDER BY data_inicio DESC, criado_em DESC').bind(id).all().catch(() => ({ results: [] })),
     db.prepare("SELECT id, colaborador_id, descricao, ROUND(valor_centavos / 100.0, 2) AS valor, data, data_emissao, data_vencimento, data_pagamento, status, observacoes, pago_por, criado_em FROM lancamentos WHERE colaborador_id = ?1 ORDER BY date(COALESCE(data_vencimento, data, criado_em)) DESC, criado_em DESC LIMIT 200").bind(id).all().catch(() => ({ results: [] })),
   ])
-  return c.json({ perfil, documentos: documentos.results, funcoes: funcoes.results, ferias: ferias.results, recebimentos: lancamentos.results })
+  const funcoesDoPerfil = funcoes.results as Array<{ funcao: string }>
+  const perfilComFuncao = { ...perfil, funcao: funcaoPrincipalColaborador(String((perfil as Record<string, any>).departamento || ''), funcoesDoPerfil.map(item => item.funcao)) }
+  return c.json({ perfil: perfilComFuncao, documentos: documentos.results, funcoes: funcoes.results, ferias: ferias.results, recebimentos: lancamentos.results })
 })
 
 app.get('/api/gestor/ferias', async c => {
@@ -3962,7 +3995,36 @@ app.get('/api/colaborador/recados', async c => {
   const user = await authenticatedColaborador(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const result = await c.env.SHARE_DB.prepare("SELECT r.id, r.criado_em, r.atualizado_em, r.autor_id, r.mensagem, r.fixado, r.departamento_id, r.lido_por, COALESCE(a.nome_exibicao, a.nome_completo, a.email) AS autor_nome, uf.funcao AS departamento FROM recados r LEFT JOIN user_profiles a ON a.id = r.autor_id LEFT JOIN usuarios_funcoes uf ON uf.id = r.departamento_id WHERE r.departamento_id IS NULL OR lower(COALESCE(uf.funcao, '')) = lower(COALESCE(?1, '')) ORDER BY r.fixado DESC, r.criado_em DESC LIMIT 100").bind(user.departamento || null).all()
-  return c.json(result.results.map((item: any) => ({ ...item, fixado: Boolean(item.fixado), lido: JSON.parse(item.lido_por || '[]').includes(user.id), pode_excluir: item.autor_id === user.id })))
+  const items = result.results as Array<Record<string, any>>
+  const leitoresPorRecado = new Map<string, string[]>()
+  const idsLeitores = new Set<string>()
+  for (const item of items) {
+    if (item.autor_id !== user.id || item.departamento_id !== null) continue
+    let leitores: unknown = []
+    try { leitores = JSON.parse(String(item.lido_por || '[]')) } catch { leitores = [] }
+    const ids = Array.isArray(leitores) ? [...new Set(leitores.filter((id): id is string => typeof id === 'string'))] : []
+    leitoresPorRecado.set(String(item.id), ids)
+    ids.forEach(id => idsLeitores.add(id))
+  }
+  const nomesLeitores = new Map<string, string>()
+  const ids = [...idsLeitores]
+  for (let inicio = 0; inicio < ids.length; inicio += 400) {
+    const lote = ids.slice(inicio, inicio + 400)
+    const placeholders = lote.map(() => '?').join(', ')
+    const perfis = await c.env.SHARE_DB.prepare(`SELECT id, COALESCE(NULLIF(nome_exibicao, ''), NULLIF(nome_completo, ''), email) AS nome FROM user_profiles WHERE id IN (${placeholders})`).bind(...lote).all<{ id: string; nome: string | null }>()
+    for (const perfil of perfis.results) if (perfil.nome) nomesLeitores.set(perfil.id, perfil.nome)
+  }
+  return c.json(items.map(item => {
+    const idsDoRecado = leitoresPorRecado.get(String(item.id))
+    const { lido_por: _lidoPor, ...publicItem } = item
+    return {
+      ...publicItem,
+      fixado: Boolean(item.fixado),
+      lido: (() => { try { const readers = JSON.parse(String(item.lido_por || '[]')); return Array.isArray(readers) && readers.includes(user.id) } catch { return false } })(),
+      pode_excluir: item.autor_id === user.id,
+      ...(idsDoRecado ? { pode_ver_leitores: true, leitores: idsDoRecado.map(id => nomesLeitores.get(id)).filter((nome): nome is string => Boolean(nome)) } : {}),
+    }
+  }))
 })
 
 app.post('/api/colaborador/recados', async c => {
