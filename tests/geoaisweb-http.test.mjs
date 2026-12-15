@@ -22,6 +22,7 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
   Object.defineProperty(globalThis, 'caches', { configurable: true, value: { default: {
     match: async request => memory.get(request.url)?.clone(),
     put: async (request, response) => { memory.set(request.url, new Response(await response.arrayBuffer(), { headers: response.headers })) },
+    delete: async request => memory.delete(request.url),
   } } })
   globalThis.fetch = async input => {
     const url = new URL(input)
@@ -41,8 +42,9 @@ test('HTTP: zoom, famílias, cache, concorrência e rejeição de respostas inv�
       assert.equal(response.status, 502)
       assert.match((await response.json()).detail, /GetCapabilities respondeu HTTP 403/)
       assert.equal(calls.length, 2)
-      assert.equal(memory.size, 0)
+      assert.equal([...memory.keys()].some(key => key.includes('capabilities-refresh-backoff')), true)
       mode = 'png'
+      for (const key of memory.keys()) if (key.includes('capabilities-refresh-backoff')) memory.delete(key)
       assert.equal((await request('/api/cartas/camadas')).status, 200)
     })
     await t.test('coordenadas de três ou mais dígitos retornam PNG de alta e baixa', async () => {
