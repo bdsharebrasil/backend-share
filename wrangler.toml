@@ -9,14 +9,12 @@ fallthrough = true
 
 # ============= VARS (não sensíveis) =============
 [vars]
-# Recebimento externo: exige também RESEND_WEBHOOK_SECRET configurado no Worker.
 CENTRAL_EMAIL_INBOUND_ENABLED = "true"
-QUIZ_ALLOWED_ORIGINS = "https://conheca.share-brasil.com,https://conheca-share.pages.dev"
 EMAIL_FROM = "Financeiro Share Brasil <financeiro@share-brasil.com>"
 PLN_ENVIO_HABILITADO = "false"
-SUPABASE_URL = "https://jilmlmdgeyzubylncpjy.supabase.co"
+QUIZ_ALLOWED_ORIGINS = "https://conheca.share-brasil.com,https://conheca-share.pages.dev"
 R2_PUBLIC_URL = "https://share-brasil.com"
-ALLOWED_ORIGINS = "https://share-brasil.com,https://*.share-brasil.com,https://sharebrasil.app,https://*.sharebrasil.app,https://gestao.share-brasil.com,https://tripulacao.share-brasil.com,https://portalcliente-2.pages.dev,https://conheca.share-brasil.com,https://fd2466a7518f4a91a46c-powered-citadel-8132i0bb.builderio.dev,https://deskboard.share-brasil.com,https://psychic-space-halibut-97wrvv7775xvh79j9-8082.app.github.dev,https://share-brasil-financeiro.pages.dev,https://*.share-brasil-financeiro.pages.dev"
+SUPABASE_URL = "https://jilmlmdgeyzubylncpjy.supabase.co"
 
 # ============= KV NAMESPACE =============
 [[kv_namespaces]]
