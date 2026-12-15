@@ -2675,7 +2675,7 @@ app.get('/api/sharebrasil/clientes', async c => {
     db.prepare('SELECT * FROM documentos_socio ORDER BY criado_em DESC').all().catch(() => ({ results: [] as any[] })),
     db.prepare('SELECT id, matricula_registro, fabricante, modelo, status FROM aeronave ORDER BY matricula_registro').all().catch(() => ({ results: [] as any[] })),
   ])
-  return c.json({ clientes: clientes.results, holdings: holdings.results, socios: socios.results, vinculos: vinculos.results, aeronaves: aeronave.results, documentos: documentos.results.map((item: any) => ({ ...item, arquivo_url: `/api/sharebrasil/clientes/documentos/${item.id}/arquivo` })), documentos_socios: documentosSocios.results.map((item: any) => ({ ...item, arquivo_url: `/api/sharebrasil/socios/documentos/${item.id}/arquivo` })) })
+  return c.json({ clientes: clientes.results, holdings: holdings.results, socios: socios.results, vinculos: vinculos.results, aeronaves: aeronave.results, documentos: documentos.results.map((item: any) => ({ ...item, arquivo_url: `/api/sharebrasil/cotistas/${item.cotista_id}/documentos/${item.id}/arquivo` })), documentos_socios: documentosSocios.results.map((item: any) => ({ ...item, arquivo_url: `/api/sharebrasil/socios/documentos/${item.id}/arquivo` })) })
 })
 
 app.post('/api/sharebrasil/holdings', async c => {
@@ -2810,8 +2810,9 @@ async function uploadDocumentoCotista(c: Context<{ Bindings: Bindings }>) {
     const key = await salvarArquivoShareBrasil(c, user.id, file, `documentos_cliente/${categoria}/${c.req.param('id')}`)
     const id = uuid()
     await c.env.SHARE_DB.prepare('INSERT INTO documentos_cotista (id, cotista_id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, categoria) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, c.req.param('id'), file.name, key, file.type || 'application/octet-stream', file.size, user.id, categoria).run()
-    const rota = c.req.path.startsWith('/api/sharebrasil/cotistas/') ? 'cotistas' : 'clientes'
-    return c.json({ id, arquivo_url: `/api/sharebrasil/${rota}/documentos/${id}/arquivo` }, 201)
+    const cotistaId = c.req.param('id')
+    const rota = c.req.path.startsWith('/api/sharebrasil/cotistas/') ? `cotistas/${cotistaId}/documentos` : 'clientes/documentos'
+    return c.json({ id, arquivo_url: `/api/sharebrasil/${rota}/${id}/arquivo` }, 201)
   } catch (error: any) {
     return c.json({ error: error?.message || 'falha_ao_salvar_documento_cliente' }, 400)
   }
@@ -2831,6 +2832,7 @@ app.post('/api/sharebrasil/clientes/:id/documentos', uploadDocumentoCotista)
 app.post('/api/sharebrasil/cotistas/:id/documentos', uploadDocumentoCotista)
 app.get('/api/sharebrasil/clientes/documentos/:id/arquivo', downloadDocumentoCotista)
 app.get('/api/sharebrasil/cotistas/documentos/:id/arquivo', downloadDocumentoCotista)
+app.get('/api/sharebrasil/cotistas/:cotistaId/documentos/:id/arquivo', downloadDocumentoCotista)
 
 app.post('/api/sharebrasil/socios/:id/documentos', async c => {
   const user = await shareBrasilUser(c)
