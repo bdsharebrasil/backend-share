@@ -32,6 +32,11 @@ test('fornecedor é validado contra fornecedores_favoritos e nome é resolvido p
   assert.match(operations, /fornecedor_holding_invalido/);
 });
 
+test('opções do caixa Holding incluem os sócios com nome e holding vinculada', () => {
+  assert.match(routes, /SELECT id, COALESCE\(NULLIF\(TRIM\(nome\), ''\), id\) AS nome, holding_id[\s\S]*FROM hold_socios/);
+  assert.match(routes, /return c\.json\(\{ holdings, contas_bancarias: contasBancarias, socios \}\)/);
+});
+
 test('baixa converte entradas em RECEBIDO e saídas em PAGO e aceita somente conta da mesma Holding', () => {
   assert.match(routes, /baixarMovimentoHolding\(c\.env\.SHARE_DB, movimentoId, body, userId\)/);
   assert.match(settlement, /const statusFinal = entrada \? 'RECEBIDO' : 'PAGO'/);

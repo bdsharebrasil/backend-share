@@ -108,14 +108,17 @@ movimentosHoldingRoutes.post('/movimentos-holding', async (c) => {
 movimentosHoldingRoutes.get('/movimentos-holding/opcoes', async (c) => {
   try {
     const db = c.env.SHARE_DB
-    const [holdings, contasBancarias] = await Promise.all([
+    const [holdings, contasBancarias, socios] = await Promise.all([
       listar(db, 'SELECT id, nome, conta_bancaria FROM holdings ORDER BY nome'),
       listar(db, `SELECT id, banco, nome, numero_conta, tipo_caixa, holding_id, ativo
         FROM contas_bancarias
         WHERE UPPER(tipo_caixa) IN ('HOLDING', 'HOLD') AND ativo = 1
         ORDER BY banco, nome, id`),
+      listar(db, `SELECT id, COALESCE(NULLIF(TRIM(nome), ''), id) AS nome, holding_id
+        FROM hold_socios
+        ORDER BY nome COLLATE NOCASE, id`),
     ])
-    return c.json({ holdings, contas_bancarias: contasBancarias })
+    return c.json({ holdings, contas_bancarias: contasBancarias, socios })
   } catch (error) { return errorResponse(c, error) }
 })
 
