@@ -8,6 +8,7 @@
     "deploy": "wrangler deploy",
     "type-check": "tsc --noEmit --pretty false",
     "test:relatorio-financeiro": "pnpm type-check && pnpm test",
+    "test:pln": "vitest run tests/pln-*.vitest.test.ts",
     "test": "tsx --test tests/*.test.mjs"
   },
   "dependencies": {
@@ -16,14 +17,15 @@
     "hono": "^4.13.13",
     "magvar": "2.2.0",
     "node": "^25.6.0",
-    "zod": "^4.5.4",
-    "pdf-lib": "1.17.1"
+    "pdf-lib": "1.17.1",
+    "zod": "^4.5.4"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^4.20240117.0",
+    "esbuild": "^0.28.1",
     "tsx": "^4.23.15",
     "typescript": "^5.3.3",
-    "wrangler": "^4.63.0",
-    "esbuild": "^0.28.1"
+    "vitest": "^5.1.2",
+    "wrangler": "^4.63.0"
   }
 }

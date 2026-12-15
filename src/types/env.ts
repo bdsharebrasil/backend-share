@@ -32,4 +32,7 @@ export type Env = {
   ADSB_PROVIDER?: string
   ADSB_REGIONAL_API_KEY?: string
   API_OPENSTREETMAP?: string
+  SIGMA_USUARIO_KEY?: string
+  SIGMA_SENHA_KEY?: string
+  PLN_ENVIO_HABILITADO?: string
 }

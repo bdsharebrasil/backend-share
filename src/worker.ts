@@ -8,6 +8,7 @@ import { resumoHorasPerfil } from './lib/horasTripulante'
 import { parseNomesPassageiros, validarPassageirosAgendamento } from './lib/pesoBalanceamento'
 import { importarAvatarLegado } from './lib/avatarLegado'
 import { tripAuthRoutes } from './routes/tripAuthRoutes'
+import { plnRoutes } from './routes/pln/routes'
 import { passwordResetRoutes } from './routes/passwordResetRoutes'
 import { carregarCredenciaisTripulante } from './lib/credenciaisTripulante'
 import { codigoAerodromoValido } from "./lib/aerodromo"
@@ -86,7 +87,7 @@ import {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'ADSB_REGIONAL_API_KEY' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS'> & { RESEND_WEBHOOK_SECRET?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
+type Bindings = Pick<Env, 'AISWEB_API_KEY' | 'AISWEB_API_PASS' | 'CACHE_KV' | 'RATE_LIMITER' | 'FILES' | 'SHARE_FILES' | 'SHARE_DB' | 'RESEND_API_KEY' | 'INTERNAL_TOKEN' | 'EMAIL_FROM' | 'SUPABASE_URL' | 'SUPABASE_ANON_KEY' | 'SUPABASE_SERVICE_ROLE_KEY' | 'VITE_SUPABASE_PUBLISHABLE_KEY' | 'WINSOCK_VALUATION_URL' | 'WINSOCK_API_KEY' | 'WINSOCK_AUTH_HEADER' | 'WINSOCK_AUTH_PREFIX' | 'ANTHROPIC_API_KEY' | 'GEMINI_API_KEY' | 'ALLOWED_ORIGINS' | 'TELEGRAM_BOT_TOKEN' | 'CLIENT_SESSION_SECRET' | 'CLIENT_SESSION_TTL_SECONDS' | 'CLOUDFLARE_TURN_KEY_ID' | 'CLOUDFLARE_TURN_API_TOKEN' | 'MEETING_ROOMS' | 'ADSB_PROVIDER' | 'ADSB_REGIONAL_API_KEY' | 'API_OPENSTREETMAP' | 'QUIZ_HASH_SECRET' | 'QUIZ_ALLOWED_ORIGINS' | 'SIGMA_USUARIO_KEY' | 'SIGMA_SENHA_KEY' | 'PLN_ENVIO_HABILITADO'> & { RESEND_WEBHOOK_SECRET?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
 
 interface ReservationRequest {
   hotelId: string
@@ -178,6 +179,7 @@ app.use('/api/sharebrasil/*', async (c, next) => {
 })
 
 app.route('/', tripAuthRoutes)
+app.route('/', plnRoutes)
 app.route('/', passwordResetRoutes)
 app.route('/', abastecimentosRoutes)
 app.route('/api/gestor/contratos', gestorContratosRoutes)
@@ -1672,6 +1674,29 @@ app.post('/api/interno/planos-voo', async c => {
   await c.env.SHARE_DB.prepare(`INSERT INTO planos_voo (id, numero_voo, adep, ades, data_voo, eobt, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)`)
     .bind(id, numeroVoo, adep, ades, dataVoo, eobt, JSON.stringify(savedPayload)).run()
   return c.json({ id, created_at: new Date().toISOString() }, 201)
+})
+
+app.post('/api/interno/planos-voo/:id/protocolo-pln', async c => {
+  const userId = await getAuthenticatedUserId(c)
+  if (!userId) return c.json({ error: 'nao_autorizado' }, 401)
+  const id = c.req.param('id')
+  const body = await c.req.json<Record<string, any>>().catch(() => null)
+  const messageId = typeof body?.messageId === 'string' ? body.messageId.trim() : ''
+  const plano = body?.plano
+  if (!messageId || messageId.length > 200 || !plano || typeof plano !== 'object' || Array.isArray(plano)) return c.json({ error: 'dados_invalidos' }, 400)
+  const row = await c.env.SHARE_DB.prepare("SELECT payload_json FROM planos_voo WHERE id=?1 LIMIT 1").bind(id).first<{ payload_json: string }>()
+  if (!row) return c.json({ error: 'plano_nao_encontrado' }, 404)
+  let original: Record<string, any>
+  try { original = JSON.parse(row.payload_json) } catch { return c.json({ error: 'plano_invalido' }, 409) }
+  if (original.created_by !== userId) return c.json({ error: 'plano_nao_autorizado' }, 403)
+  const formulario = plano.form
+  const adep = String(formulario?.adep ?? '').trim().toUpperCase()
+  const ades = String(formulario?.ades ?? '').trim().toUpperCase()
+  if (!codigoAerodromoValido(adep) || !codigoAerodromoValido(ades)) return c.json({ error: 'adep_ades_obrigatorios' }, 400)
+  const salvo = { ...plano, created_by: userId, pln_message_id: messageId }
+  await c.env.SHARE_DB.prepare('UPDATE planos_voo SET numero_voo=?1,adep=?2,ades=?3,data_voo=?4,eobt=?5,payload_json=?6 WHERE id=?7')
+    .bind(formulario.identificacao || null, adep, ades, formulario.dataVoo || null, formulario.eobt || null, JSON.stringify(salvo), id).run()
+  return c.json({ id, messageId })
 })
 
 app.delete('/api/interno/planos-voo/:id', async c => {
