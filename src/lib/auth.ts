@@ -1,6 +1,6 @@
 export type Colaborador = {
   id: string; email: string; email_envio?: string | null; nome_completo: string; nome_exibicao: string | null
-  url_avatar: string | null; endereco: string | null; cidade: string | null; uf: string | null; telefone: string | null
+  url_avatar: string | null; endereco: string | null; cep: string | null; cidade: string | null; uf: string | null; telefone: string | null
   data_criacao: string; data_atualizacao: string; data_nascimento: string | null; data_admissao: string | null
   cpf: string | null; rg: string | null; canac: string | null; status: string; nome_banco: string | null
   tipo_conta: string | null; conta_numero: string | null; agencia_numero: string | null; tipo_chave_pix: string | null

@@ -1393,7 +1393,7 @@ app.patch('/api/colaborador/perfil', async c => {
   if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<Record<string, unknown>>().catch(() => null)
   if (!body) return c.json({ error: 'corpo_invalido' }, 400)
-  const fields = ['nome_completo', 'nome_exibicao', 'cpf', 'telefone', 'endereco', 'cidade', 'uf', 'data_nascimento', 'rg', 'canac', 'url_avatar'] as const
+  const fields = ['nome_completo', 'nome_exibicao', 'cpf', 'telefone', 'endereco', 'cep', 'cidade', 'uf', 'data_nascimento', 'rg', 'canac', 'url_avatar'] as const
   const updates = fields.filter(field => body[field] !== undefined).map(field => ({ field, value: body[field] === null ? null : String(body[field]).trim() }))
   if (updates.length === 0 && body.tipo_licenca === undefined) {
     const tripulante = await buscarTripulanteColaborador(c.env.SHARE_DB, colaborador)
@@ -2661,6 +2661,22 @@ app.delete('/api/sharebrasil/contatos/:id', async c => {
 async function garantirForeignKeyCotistas(c: Context<{ Bindings: Bindings }>) {
   await validateWorkerSchema(c, [{table:'hold_socios',columns:['id','holding_id']}])
 }
+
+function identidadesAdicionais(body: Record<string, any>) {
+  const cnpjs = body.cnpjs ?? []
+  const razoes = body.razao_socials ?? []
+  if (!Array.isArray(cnpjs) || !Array.isArray(razoes) || cnpjs.length !== razoes.length) return null
+  const pares = cnpjs.map((cnpj: unknown, index: number) => ({
+    cnpj: String(cnpj ?? '').trim(),
+    razao_social: String(razoes[index] ?? '').trim(),
+  }))
+  if (pares.some((par: { cnpj: string; razao_social: string }) => !par.cnpj || !par.razao_social)) return null
+  return {
+    cnpjs: pares.map((par: { cnpj: string }) => par.cnpj),
+    razao_socials: pares.map((par: { razao_social: string }) => par.razao_social.toUpperCase()),
+  }
+}
+
 app.get('/api/sharebrasil/clientes', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
@@ -2684,9 +2700,36 @@ app.post('/api/sharebrasil/holdings', async c => {
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
   const nome = String(body.nome || '').trim()
   if (!nome) return c.json({ error: 'nome_holding_obrigatorio' }, 400)
+  const identidades = identidadesAdicionais(body)
+  if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo) VALUES (?, ?, ?, 1)').bind(id, nome, body.conta_bancaria || null).run()
+  await c.env.SHARE_DB.prepare('INSERT INTO holdings (id, nome, conta_bancaria, ativo, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, emails, cep, cnpjs, razao_socials) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, body.conta_bancaria || null, body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, JSON.stringify(body.emails || []), body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials)).run()
   return c.json({ id, nome }, 201)
+})
+
+app.patch('/api/sharebrasil/holdings/:id', async c => {
+  const user = await shareBrasilUser(c)
+  if (!user) return c.json({ error: 'nao_autorizado' }, 401)
+  const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
+  const updates: Array<{ field: string; value: unknown }> = []
+  const fields: Record<string, string> = {
+    razao_social: 'nome', conta_bancaria: 'conta_bancaria', cnpj: 'cnpj',
+    inscricao_estadual: 'inscricao_estadual', proprietario: 'proprietario',
+    endereco: 'endereco', cep: 'cep', cidade: 'cidade', uf: 'uf', emails: 'emails',
+  }
+  for (const [input, column] of Object.entries(fields)) {
+    if (body[input] !== undefined) updates.push({ field: column, value: input === 'emails' ? JSON.stringify(body[input] || []) : body[input] || null })
+  }
+  if (body.cnpjs !== undefined || body.razao_socials !== undefined) {
+    const identidades = identidadesAdicionais(body)
+    if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
+    updates.push({ field: 'cnpjs', value: JSON.stringify(identidades.cnpjs) }, { field: 'razao_socials', value: JSON.stringify(identidades.razao_socials) })
+  }
+  if (body.ativo !== undefined) updates.push({ field: 'ativo', value: body.ativo ? 1 : 0 })
+  if (!updates.length) return c.json({ error: 'nenhum_campo_informado' }, 400)
+  const result = await c.env.SHARE_DB.prepare(`UPDATE holdings SET ${updates.map(({ field }) => `${field} = ?`).join(', ')} WHERE id = ?`).bind(...updates.map(({ value }) => value), c.req.param('id')).run()
+  if (!result.meta.changes) return c.notFound()
+  return c.json({ success: true })
 })
 app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   const user = await shareBrasilUser(c)
@@ -2697,7 +2740,7 @@ app.post('/api/sharebrasil/holdings/:id/socios', async c => {
   const holding = await c.env.SHARE_DB.prepare('SELECT id FROM holdings WHERE id = ?1 AND ativo = 1').bind(c.req.param('id')).first()
   if (!holding) return c.notFound()
   const id = uuid()
-  await c.env.SHARE_DB.prepare('INSERT INTO hold_socios (id, cotista_id, nome, cpf, email_principal, emails, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone, observacoes, holding_id) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, cpf, body.email_principal || null, JSON.stringify(body.emails || []), body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone || null, body.observacoes || null, c.req.param('id')).run()
+  await c.env.SHARE_DB.prepare('INSERT INTO hold_socios (id, cotista_id, nome, cpf, email_principal, emails, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone, observacoes, holding_id, cep) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, nome, cpf, body.email_principal || null, JSON.stringify(body.emails || []), body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone || null, body.observacoes || null, c.req.param('id'), body.cep || null).run()
   return c.json({ id, holding_id: c.req.param('id'), nome }, 201)
 })
 app.post('/api/sharebrasil/socios/:id/aeronave', async c => {
@@ -2726,8 +2769,10 @@ app.post('/api/sharebrasil/clientes', async c => {
     if (!aeronave) return c.json({ error: 'aeronave_nao_encontrada' }, 400)
   }
   const id = uuid()
+  const identidades = identidadesAdicionais(body)
+  if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
   const statements = [
-    c.env.SHARE_DB.prepare('INSERT INTO cliente (id, razao_social, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone_cliente, telefone_outro, email_principal, emails, status, holding, codigo_cliente, observacoes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, body.razao_social.trim(), body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone_cliente || null, body.telefone_outro || null, body.email_principal || null, JSON.stringify(body.emails || []), body.status || 'ativo', body.holding ? 1 : 0, body.codigo_cliente || null, body.observacoes || null),
+    c.env.SHARE_DB.prepare('INSERT INTO cliente (id, razao_social, cnpj, inscricao_estadual, proprietario, endereco, cidade, uf, contato_financeiro, telefone_financeiro, telefone_cliente, telefone_outro, email_principal, emails, status, holding, codigo_cliente, observacoes, cep, cnpjs, razao_socials) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').bind(id, body.razao_social.trim(), body.cnpj || null, body.inscricao_estadual || null, body.proprietario || null, body.endereco || null, body.cidade || null, body.uf || null, body.contato_financeiro || null, body.telefone_financeiro || null, body.telefone_cliente || null, body.telefone_outro || null, body.email_principal || null, JSON.stringify(body.emails || []), body.status || 'ativo', body.holding ? 1 : 0, body.codigo_cliente || null, body.observacoes || null, body.cep || null, JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials)),
   ]
   if (aeronaveId) statements.push(c.env.SHARE_DB.prepare('INSERT INTO cotista_aeronave (id, cliente_id, aeronave_id, percentual_sociedade, codigo_cliente, status) VALUES (?, ?, ?, ?, ?, ?)').bind(uuid(), id, aeronaveId, percentual, body.codigo_cliente || null, 'ativo'))
   await c.env.SHARE_DB.batch(statements)
@@ -2738,8 +2783,14 @@ app.patch('/api/sharebrasil/clientes/:id', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const fields = ['razao_social','cnpj','inscricao_estadual','proprietario','endereco','cidade','uf','contato_financeiro','telefone_financeiro','telefone_cliente','telefone_outro','email_principal','status','codigo_cliente','observacoes']
+  const fields = ['razao_social','cnpj','inscricao_estadual','proprietario','endereco','cep','cidade','uf','contato_financeiro','telefone_financeiro','telefone_cliente','telefone_outro','email_principal','status','codigo_cliente','observacoes']
   const values = fields.map((field) => body[field] ?? null)
+  if (body.cnpjs !== undefined || body.razao_socials !== undefined) {
+    const identidades = identidadesAdicionais(body)
+    if (!identidades) return c.json({ error: 'identidades_adicionais_invalidas' }, 400)
+    fields.push('cnpjs', 'razao_socials')
+    values.push(JSON.stringify(identidades.cnpjs), JSON.stringify(identidades.razao_socials))
+  }
   const result = await c.env.SHARE_DB.prepare(`UPDATE cliente SET ${fields.map((field) => `${field} = COALESCE(?, ${field})`).join(', ')}, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(...values, c.req.param('id')).run()
   if (!result.meta.changes) return c.notFound()
   if (body.status !== undefined) await c.env.SHARE_DB.prepare('UPDATE cotista_aeronave SET status = ?, atualizado_em = CURRENT_TIMESTAMP WHERE cliente_id = ?').bind(body.status === 'inativo' ? 'inativo' : 'ativo', c.req.param('id')).run()
@@ -2750,7 +2801,7 @@ app.patch('/api/sharebrasil/socios/:id', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
-  const fields = ['nome', 'cpf', 'email_principal', 'telefone', 'endereco', 'cidade', 'uf', 'observacoes']
+  const fields = ['nome', 'cpf', 'email_principal', 'telefone', 'endereco', 'cep', 'cidade', 'uf', 'observacoes']
   const provided = fields.filter((field) => body[field] !== undefined)
   if (!provided.length && body.status === undefined) return c.json({ error: 'nenhum_campo_informado' }, 400)
   const values = provided.map((field) => body[field] ?? null)
@@ -3149,7 +3200,7 @@ app.post('/api/gestor/gestao-colaborador/:id/medicina-trabalho', async c => {
 app.get('/api/gestor/gestao-colaborador', async c => {
   const user = await shareBrasilUser(c)
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
-  const result = await c.env.SHARE_DB.prepare("SELECT p.id, p.email, p.nome_completo, p.nome_exibicao, p.url_avatar, p.telefone, p.cidade, p.uf, p.data_nascimento, p.data_admissao, p.cpf, p.rg, p.canac, p.status, p.tipo_user, p.departamento, p.departamentos_email, p.exame_admissional_realizado, p.exame_admissional_data, p.exame_admissional_local, p.exame_admissional_empresa, p.exame_admissional_prazo, p.exame_admissional_documento_id, p.data_criacao, p.data_atualizacao, GROUP_CONCAT(uf.funcao) AS funcoes_raw FROM user_profiles p LEFT JOIN usuarios_funcoes uf ON uf.user_id = p.id WHERE lower(COALESCE(p.tipo_user, 'colaborador')) = 'colaborador' GROUP BY p.id ORDER BY COALESCE(p.nome_exibicao, p.nome_completo), p.email").all<Record<string, any>>()
+  const result = await c.env.SHARE_DB.prepare("SELECT p.id, p.email, p.nome_completo, p.nome_exibicao, p.url_avatar, p.telefone, p.endereco, p.cep, p.cidade, p.uf, p.data_nascimento, p.data_admissao, p.cpf, p.rg, p.canac, p.status, p.tipo_user, p.departamento, p.departamentos_email, p.exame_admissional_realizado, p.exame_admissional_data, p.exame_admissional_local, p.exame_admissional_empresa, p.exame_admissional_prazo, p.exame_admissional_documento_id, p.data_criacao, p.data_atualizacao, GROUP_CONCAT(uf.funcao) AS funcoes_raw FROM user_profiles p LEFT JOIN usuarios_funcoes uf ON uf.user_id = p.id WHERE lower(COALESCE(p.tipo_user, 'colaborador')) = 'colaborador' GROUP BY p.id ORDER BY COALESCE(p.nome_exibicao, p.nome_completo), p.email").all<Record<string, any>>()
   return c.json(result.results.map(funcoesColaborador))
 })
 
@@ -3174,7 +3225,7 @@ app.post('/api/gestor/gestao-colaborador', async c => {
   try {
     const db = c.env.SHARE_DB
     await db.batch([
-      db.prepare(`INSERT INTO user_profiles (id, email, email_envio, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, email, emailEnvio, nome, String(body.nome_exibicao || nome).toUpperCase(), body.telefone || null, String(body.cidade || '').toUpperCase() || null, String(body.uf || '').toUpperCase() || null, body.data_nascimento || null, body.data_admissao || null, body.cpf || null, String(body.rg || '').toUpperCase() || null, String(body.canac || '').toUpperCase() || null, 'ativo', 'colaborador', departamento || null, departamento || null, body.exame_admissional_realizado ? 1 : 0, body.exame_admissional_data || null, String(body.exame_admissional_local || '').toUpperCase() || null, String(body.exame_admissional_empresa || '').toUpperCase() || null, body.exame_admissional_prazo || null, body.exame_admissional_documento_id || null, String(body.endereco || '').toUpperCase() || null, String(body.nome_banco || '').toUpperCase() || null, body.tipo_conta || 'corrente', body.conta_numero || null, body.agencia_numero || null, body.tipo_chave_pix || null, body.pix || null),
+      db.prepare(`INSERT INTO user_profiles (id, email, email_envio, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, cep, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, email, emailEnvio, nome, String(body.nome_exibicao || nome).toUpperCase(), body.telefone || null, String(body.cidade || '').toUpperCase() || null, String(body.uf || '').toUpperCase() || null, body.data_nascimento || null, body.data_admissao || null, body.cpf || null, String(body.rg || '').toUpperCase() || null, String(body.canac || '').toUpperCase() || null, 'ativo', 'colaborador', departamento || null, departamento || null, body.exame_admissional_realizado ? 1 : 0, body.exame_admissional_data || null, String(body.exame_admissional_local || '').toUpperCase() || null, String(body.exame_admissional_empresa || '').toUpperCase() || null, body.exame_admissional_prazo || null, body.exame_admissional_documento_id || null, String(body.endereco || '').toUpperCase() || null, String(body.cep || '').trim() || null, String(body.nome_banco || '').toUpperCase() || null, body.tipo_conta || 'corrente', body.conta_numero || null, body.agencia_numero || null, body.tipo_chave_pix || null, body.pix || null),
       db.prepare('INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)').bind(uuid(), id, funcao || 'colaborador'),
       db.prepare('INSERT INTO assinaturas_email (id, usuario_id, nome, cargo, telefone, endereco, email) VALUES (?, ?, ?, ?, ?, ?, ?)').bind(uuid(), id, nome, body.cargo || departamento || null, body.telefone || null, null, emailEnvio),
     ])
@@ -3186,7 +3237,7 @@ app.post('/api/gestor/gestao-colaborador', async c => {
     log.error('[gestao-colaborador] falha ao inserir perfil ou função D1:', error)
     return c.json({ error: 'usuario_criado_no_supabase_mas_falha_ao_salvar_perfil_d1' }, 500)
   }
-  return c.json(await c.env.SHARE_DB.prepare('SELECT id, email, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix, data_criacao, data_atualizacao FROM user_profiles WHERE id = ?1').bind(id).first(), 201)
+  return c.json(await c.env.SHARE_DB.prepare('SELECT id, email, nome_completo, nome_exibicao, telefone, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, endereco, cep, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix, data_criacao, data_atualizacao FROM user_profiles WHERE id = ?1').bind(id).first(), 201)
 })
 
 app.patch('/api/gestor/gestao-colaborador/:id', async c => {
@@ -3197,7 +3248,7 @@ app.patch('/api/gestor/gestao-colaborador/:id', async c => {
   if (!current) return c.notFound()
   const funcaoNova = body.funcao === undefined ? undefined : normalizarFuncaoColaborador(String(body.funcao || ''))
   if (funcaoNova && funcaoProtegidaColaborador(funcaoNova)) return c.json({ error: 'funcao_reservada_para_perfil_de_acesso' }, 400)
-  const fields = ['nome_completo', 'nome_exibicao', 'telefone', 'endereco', 'nome_banco', 'tipo_conta', 'conta_numero', 'agencia_numero', 'tipo_chave_pix', 'pix', 'cidade', 'uf', 'data_nascimento', 'data_admissao', 'cpf', 'rg', 'canac', 'departamento', 'departamentos_email', 'status', 'exame_admissional_realizado', 'exame_admissional_data', 'exame_admissional_local', 'exame_admissional_empresa', 'exame_admissional_prazo', 'exame_admissional_documento_id']
+  const fields = ['nome_completo', 'nome_exibicao', 'telefone', 'endereco', 'cep', 'nome_banco', 'tipo_conta', 'conta_numero', 'agencia_numero', 'tipo_chave_pix', 'pix', 'cidade', 'uf', 'data_nascimento', 'data_admissao', 'cpf', 'rg', 'canac', 'departamento', 'departamentos_email', 'status', 'exame_admissional_realizado', 'exame_admissional_data', 'exame_admissional_local', 'exame_admissional_empresa', 'exame_admissional_prazo', 'exame_admissional_documento_id']
   const camposMaiusculos = ['nome_completo', 'nome_exibicao', 'endereco', 'nome_banco', 'cidade', 'uf', 'rg', 'canac', 'departamento', 'departamentos_email', 'exame_admissional_local', 'exame_admissional_empresa']
   for (const campo of camposMaiusculos) if (typeof body[campo] === 'string') body[campo] = body[campo].toUpperCase()
   const updates = fields.filter(field => body[field] !== undefined)
@@ -3371,7 +3422,7 @@ app.get('/api/gestor/gestao-colaborador/:id/ficha', async c => {
   if (!user || !await isColaboradorManager(c, user)) return c.json({ error: 'permissao_necessaria' }, 403)
   const id = c.req.param('id')
   const db = c.env.SHARE_DB
-  const perfil = await db.prepare('SELECT id, email, nome_completo, nome_exibicao, url_avatar, telefone, endereco, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix, data_criacao, data_atualizacao FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first()
+  const perfil = await db.prepare('SELECT id, email, nome_completo, nome_exibicao, url_avatar, telefone, endereco, cep, cidade, uf, data_nascimento, data_admissao, cpf, rg, canac, status, tipo_user, departamento, departamentos_email, exame_admissional_realizado, exame_admissional_data, exame_admissional_local, exame_admissional_empresa, exame_admissional_prazo, exame_admissional_documento_id, nome_banco, tipo_conta, conta_numero, agencia_numero, tipo_chave_pix, pix, data_criacao, data_atualizacao FROM user_profiles WHERE id = ?1 AND lower(COALESCE(tipo_user, \'colaborador\')) = \'colaborador\'').bind(id).first()
   if (!perfil) return c.notFound()
   const [documentos, funcoes, ferias, lancamentos] = await Promise.all([
     db.prepare('SELECT id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, criado_em, categoria FROM documentos_usuarios WHERE user_id = ?1 ORDER BY criado_em DESC').bind(id).all().catch(() => ({ results: [] })),

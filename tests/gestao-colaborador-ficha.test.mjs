@@ -73,6 +73,7 @@ test("ficha retorna dados de exame e lotação para editar sem perder o comprova
     "url_avatar",
     "telefone",
     "endereco",
+    "cep",
     "cidade",
     "uf",
     "data_nascimento",
@@ -103,11 +104,12 @@ test("ficha retorna dados de exame e lotação para editar sem perder o comprova
     `CREATE TABLE user_profiles (${fields.map((f) => `${f} TEXT`).join(", ")})`,
   );
   db.prepare(
-    "INSERT INTO user_profiles (id,tipo_user,departamentos_email,exame_admissional_realizado,exame_admissional_data,exame_admissional_local,exame_admissional_empresa,exame_admissional_documento_id) VALUES (?,?,?,?,?,?,?,?)",
+    "INSERT INTO user_profiles (id,tipo_user,departamentos_email,cep,exame_admissional_realizado,exame_admissional_data,exame_admissional_local,exame_admissional_empresa,exame_admissional_documento_id) VALUES (?,?,?,?,?,?,?,?,?)",
   ).run(
     "colaborador-1",
     "colaborador",
     "CTM",
+    "78000-000",
     "1",
     "2026-11-10",
     "Clínica",
@@ -122,6 +124,7 @@ test("ficha retorna dados de exame e lotação para editar sem perder o comprova
   assert.equal(result.body.perfil.exame_admissional_local, "Clínica");
   assert.equal(result.body.perfil.exame_admissional_empresa, "Saúde");
   assert.equal(result.body.perfil.departamentos_email, "CTM");
+  assert.equal(result.body.perfil.cep, "78000-000");
   db.close();
 });
 test("ficha e foto exigem autorização de gestão antes de consultar dados", async () => {

@@ -51,6 +51,7 @@ function banco() {
     "nome_exibicao",
     "url_avatar",
     "endereco",
+    "cep",
     "cidade",
     "uf",
     "telefone",
@@ -135,6 +136,7 @@ const dados = {
   cpf: "123.456.789-10",
   telefone: "(65)3322-1100",
   endereco: "Rua das Flores, 123, Centro",
+  cep: "78000-000",
   cidade: "Cuiabá",
   uf: "MT",
   nome_banco: "Banco de Teste",
@@ -156,6 +158,7 @@ test("criação grava e retorna endereço e todos os dados bancários com zeros 
     assert.equal(result.status, 201);
     for (const campo of [
       "endereco",
+      "cep",
       "nome_banco",
       "tipo_conta",
       "conta_numero",
@@ -186,12 +189,14 @@ test("ficha retorna os dados e edição parcial mantém campos omitidos e exame 
     )(contexto(db));
     assert.equal(ficha.body.perfil.nome_banco, dados.nome_banco.toUpperCase());
     assert.equal(ficha.body.perfil.pix, dados.pix);
+    assert.equal(ficha.body.perfil.cep, dados.cep);
     const patch = await handler(
       "patch",
       "/api/gestor/gestao-colaborador/:id",
     )(
       contexto(db, {
         endereco: "Novo endereço",
+        cep: "79000-000",
         conta_numero: "000009-2",
         exame_admissional_realizado: false,
         exame_admissional_prazo: "2026-12-01",
@@ -199,6 +204,7 @@ test("ficha retorna os dados e edição parcial mantém campos omitidos e exame 
     );
     assert.equal(patch.status, 200);
     assert.equal(patch.body.endereco, "NOVO ENDEREÇO");
+    assert.equal(patch.body.cep, "79000-000");
     assert.equal(patch.body.conta_numero, "000009-2");
     assert.equal(patch.body.agencia_numero, "0001");
     assert.equal(patch.body.nome_banco, dados.nome_banco.toUpperCase());
