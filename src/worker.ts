@@ -124,6 +124,13 @@ function originFor(env: Bindings, origin: string): string {
 }
 
 app.onError((error, c) => {
+  if (String(error?.message || error).includes('Currently processing a long-running import')) {
+    c.header('Retry-After', '5')
+    return c.json({
+      error: 'banco_em_importacao',
+      detail: 'O banco de dados está processando uma importação. Aguarde alguns segundos e tente novamente.',
+    }, 503)
+  }
   if (error instanceof FinanceError) {
     return c.json({ error: error.message, code: error.code }, error.status as any)
   }
