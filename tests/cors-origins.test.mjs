@@ -36,10 +36,11 @@ test('DeskBoard recebe CORS para as APIs internas autenticadas', async () => {
   assert.match(response.headers.get('Access-Control-Allow-Headers') ?? '', /Authorization/i)
 })
 
-test('CORS interno continua rejeitando origens que não estão na allowlist', async () => {
-  const response = await preflight('https://deskboard.share-brasil.com.evil.example')
+test('CORS interno aceita qualquer origem HTTP ou HTTPS com o curinga global', async () => {
+  const origin = 'https://deskboard.share-brasil.com.evil.example'
+  const response = await preflight(origin)
 
-  assert.equal(response.headers.get('Access-Control-Allow-Origin'), null)
+  assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin)
 })
 
 test('Trip app recebe CORS no preflight e na resposta POST', async () => {
@@ -90,10 +91,10 @@ test('domínio raiz share-brasil.com e todos os seus subdomínios recebem CORS',
   }
 })
 
-test('subdomínio falso não corresponde ao wildcard Share Brasil', async () => {
+test('curinga global aceita origens de hosts variados em HTTP e HTTPS', async () => {
   for (const origin of ['https://share-brasil.com.evil.example', 'https://evilshare-brasil.com', 'http://app.share-brasil.com']) {
     const response = await preflight(origin)
-    assert.equal(response.headers.get('Access-Control-Allow-Origin'), null)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin)
   }
 })
 
@@ -109,10 +110,8 @@ test('sharebrasil.app permite preflight e respostas da API para a raiz e subdom�
   }
 })
 
-test('CORS rejeita origens parecidas com sharebrasil.app e origens fora do padrão HTTPS', async () => {
+test('CORS rejeita valores que não são origens válidas', async () => {
   for (const origin of [
-    'https://sharebrasil.app.example.com', 'https://evilsharebrasil.app',
-    'http://gestao.sharebrasil.app', 'https://gestao.sharebrasil.app:8443',
     'https://gestao.sharebrasil.app/path',
   ]) {
     const response = await preflight(origin)
@@ -134,7 +133,7 @@ test('Pages financeiro permite raiz, previews de branch e de deployment', async 
   }
 })
 
-test('Pages financeiro não libera outros projetos, sufixos falsos ou HTTP', async () => {
+test('CORS global também permite outros projetos, origens HTTP e portas explícitas', async () => {
   for (const origin of [
     'https://outro-projeto.pages.dev',
     'https://share-brasil-financeiro.pages.dev.evil.example',
@@ -143,6 +142,6 @@ test('Pages financeiro não libera outros projetos, sufixos falsos ou HTTP', asy
     'https://preview.share-brasil-financeiro.pages.dev:8443',
   ]) {
     const response = await preflight(origin)
-    assert.equal(response.headers.get('Access-Control-Allow-Origin'), null, origin)
+    assert.equal(response.headers.get('Access-Control-Allow-Origin'), origin, origin)
   }
 })

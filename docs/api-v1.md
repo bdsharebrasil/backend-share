@@ -49,7 +49,7 @@ Hoje as três rotas são públicas, como as legadas. Quando o app tiver login, o
 
 ## CORS
 
-`/api/v1/*` passa pelo middleware global (`src/lib/cors.ts`), que responde apenas às origens listadas em `ALLOWED_ORIGINS` (`wrangler.toml`). O app nativo não precisa de CORS; o build web do Expo no Cloudflare Pages precisa: inclua o domínio do Pages em `ALLOWED_ORIGINS` antes de publicar a versão web.
+`/api/v1/*` passa pelo middleware global (`src/lib/cors.ts`). Com `ALLOWED_ORIGINS = "*"` no `wrangler.toml`, o Worker reflete qualquer origem HTTP ou HTTPS válida no cabeçalho CORS, inclusive em preflight. O app nativo não precisa de CORS; o build web pode acessar a API de qualquer domínio.
 
 ## Ordem de deploy (importante)
 

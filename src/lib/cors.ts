@@ -29,6 +29,7 @@ function matchesAllowedOrigin(rule: string, origin: string): boolean {
 
 export function corsOriginFor(allowedOrigins: string | undefined, origin: string): string {
   const origins = allowedOrigins?.split(',').map(value => value.trim()).filter(Boolean) ?? []
+  if (origins.includes('*')) return isOrigin(origin) ? origin : ''
   return origins.some(value => matchesAllowedOrigin(value, origin)) ? origin : ''
 }
 
