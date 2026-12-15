@@ -792,13 +792,14 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   }
   const pai = paiId ? await db.prepare(`SELECT * FROM ${tabelaPai} WHERE id = ?`).bind(paiId).first<Record<string, unknown>>() : null
   const pago = rows.some(r => Number(r.valor_pago_real_centavos || 0) > 0 || ['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))
-  if (pago && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) throw new Error('lancamento_baixado_edicao_restrita_gestor')
+  const podeCorrigirPagador = Boolean(userId && await usuarioPodeEditarLancamentoPago(db, userId))
+  if (pago && !podeCorrigirPagador) throw new Error('lancamento_baixado_edicao_restrita_gestor')
   if (rows.some(r => !['EM_ABERTO','EM_ATRASO','ABERTO','EM ABERTO','PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))) throw new Error('status_rateio_nao_editavel')
   const totalAtual = Number(pai?.valor_centavos ?? rows[0].valor_total_centavos)
   const total = Number(body.valor_centavos ?? body.valorCentavos ?? totalAtual)
   if (!Number.isSafeInteger(total) || total <= 0) throw new Error('valor_centavos_invalido')
   const somado = rows.reduce((sum,r)=>sum+Number(r.valor_pago_real_centavos || 0),0)
-  if (Object.prototype.hasOwnProperty.call(body,'pago_por') && !rows.every(r=>String(r.pago_por ?? '') === String(body.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
+  if (Object.prototype.hasOwnProperty.call(body,'pago_por') && !podeCorrigirPagador && !rows.every(r=>String(r.pago_por ?? '') === String(body.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   if (body.valor_pago_centavos != null && Number(body.valor_pago_centavos) !== somado) throw new Error('altere_pagamento_pela_conciliacao')
   const statusPedido = String(body.status ?? '').toUpperCase()
   const statusEquivalente = pago && rows.every(r => Number(r.valor_pago_real_centavos || 0) >= Number(r.valor_rateado_centavos)) ? 'PAGO' : rows.some(r=>r.status==='EM_ATRASO') ? 'EM_ATRASO' : 'EM_ABERTO'
@@ -809,7 +810,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const pesos = rows.map((r,i)=>Number(selecionadas[i]?.percentual ?? selecionadas[i]?.percentual_uso ?? r.percentual_uso ?? r.percentual_sociedade))
   const mudouPercentual = Boolean(linhas && rows.some((r,i)=>Math.abs(pesos[i]-Number(r.percentual_uso ?? r.percentual_sociedade))>0.000001))
   const mudouValores = Boolean(linhas && rows.some((r,i)=>Number(selecionadas[i]?.valor_centavos ?? selecionadas[i]?.valor_rateado_centavos) !== Number(r.valor_rateado_centavos)))
-  if (linhas && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
+  if (linhas && !podeCorrigirPagador && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   const mudouRateio = total !== totalAtual || mudouPercentual || mudouValores
   if (mudouRateio && (pago || !pai || (!holding && (String(pai.tipo_caixa) !== 'CLIENTE' || Number(pai.reembolsavel)===1 || ['NF_SAIDA','RECIBO_SAIDA','REEMBOLSO','RELATORIO_DESPESA_VIAGEM'].includes(String(pai.origem_tipo)))))) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
   let valores = rows.map(r=>Number(r.valor_rateado_centavos))
@@ -835,11 +836,17 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
     comum.tipo_rateio=tipo
   }
   if (Object.prototype.hasOwnProperty.call(body,'documento_numero') || Object.prototype.hasOwnProperty.call(body,'documento')) comum.documento_numero=body.documento_numero ?? body.documento ?? null
+  if (!holding && podeCorrigirPagador && Object.prototype.hasOwnProperty.call(body,'pago_por')) comum.pago_por=body.pago_por ?? null
   const camposDocumento=['numero_doc','numero_nf','numero_recibo','numero_demonstrativo','documento_numero']
   if (rows.length>1 && camposDocumento.some(c=>Object.prototype.hasOwnProperty.call(comum,c)) && camposDocumento.some(c=>new Set(rows.map(r=>String(r[c] ?? '')).filter(Boolean)).size>1)) throw new Error('documentos_individuais_distintos_edite_na_origem')
   if (holding && Object.prototype.hasOwnProperty.call(body,'fornecedor')) comum.fornecedor=body.fornecedor || null
   if (!pai && (Object.prototype.hasOwnProperty.call(body,'fornecedor') || mudouRateio)) throw new Error('edicao_exige_origem_vinculada')
-  for (const [i,r] of rows.entries()) atualizar(tabela,{...comum,...(mudouRateio ? {valor_total_centavos:total,valor_rateado_centavos:valores[i],percentual_uso:pesos[i]} : {})},'id = ?',[r.id])
+  for (const [i,r] of rows.entries()) {
+    const pagadorLinha = podeCorrigirPagador && linhas && Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por')
+      ? selecionadas[i]?.pago_por ?? null
+      : undefined
+    atualizar(tabela,{...comum,...(mudouRateio ? {valor_total_centavos:total,valor_rateado_centavos:valores[i],percentual_uso:pesos[i]} : {}),...(pagadorLinha !== undefined ? {pago_por:pagadorLinha} : {})},'id = ?',[r.id])
+  }
   if (pai) {
     const camposPai={...comum}
     if ('descricao_despesa' in camposPai) {camposPai.descricao=camposPai.descricao_despesa;delete camposPai.descricao_despesa}
@@ -848,6 +855,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
     if ('categoria_id' in camposPai && !holding) {camposPai.categoria_cliente_id=camposPai.categoria_id;delete camposPai.categoria_id}
     if ('fornecedor_id' in camposPai && !holding) {camposPai.fornecedores_favoritos_id=camposPai.fornecedor_id;delete camposPai.fornecedor_id}
     if (Object.prototype.hasOwnProperty.call(body,'fornecedor')) camposPai.fornecedor_nome=body.fornecedor || null
+    if (!holding && podeCorrigirPagador && linhas && selecionadas.every(l=>l && Object.prototype.hasOwnProperty.call(l,'pago_por')) && selecionadas.every(l=>String(l?.pago_por ?? '')===String(selecionadas[0]?.pago_por ?? ''))) camposPai.pago_por=selecionadas[0]?.pago_por ?? null
     if (mudouRateio) camposPai.valor_centavos=total
     atualizar(tabelaPai,camposPai,'id = ?',[paiId])
     const espelho:Record<string,unknown>={}
