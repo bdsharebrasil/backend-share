@@ -9,12 +9,14 @@ fallthrough = true
 
 # ============= VARS (não sensíveis) =============
 [vars]
+ALLOWED_ORIGINS = "*"
 CENTRAL_EMAIL_INBOUND_ENABLED = "true"
 EMAIL_FROM = "Financeiro Share Brasil <financeiro@share-brasil.com>"
 PLN_ENVIO_HABILITADO = "false"
 QUIZ_ALLOWED_ORIGINS = "https://conheca.share-brasil.com,https://conheca-share.pages.dev"
 R2_PUBLIC_URL = "https://share-brasil.com"
 SUPABASE_URL = "https://jilmlmdgeyzubylncpjy.supabase.co"
+
 
 # ============= KV NAMESPACE =============
 [[kv_namespaces]]
