@@ -322,6 +322,79 @@ test("função ocupacional é salva separada do departamento sem apagar funçõe
   }
 });
 
+test("edição falha sem inserir função quando a função anterior não existe", async () => {
+  const db = banco();
+  try {
+    const criado = await handler("post", "/api/gestor/gestao-colaborador")(
+      contexto(db, { ...dados, funcao: "Analista de Operacoes" }),
+    );
+    assert.equal(criado.status, 201);
+    db.prepare("INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)")
+      .run("papel-admin", "colaborador-1", "admin");
+    db.prepare("INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)")
+      .run("papel-master", "colaborador-1", "gestor_master");
+
+    const resultado = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+      contexto(db, {
+        nome_completo: "Nome que não deve ser salvo",
+        funcao: "Coordenador",
+        funcao_atual: "funcao_inexistente",
+      }),
+    );
+    assert.equal(resultado.status, 409);
+    assert.equal(resultado.body.error, "funcao_anterior_nao_encontrada");
+    assert.equal(
+      db.prepare("SELECT nome_completo FROM user_profiles WHERE id = ?").get("colaborador-1").nome_completo,
+      "COLABORADOR TESTE",
+    );
+    assert.deepEqual(
+      db.prepare("SELECT id, funcao FROM usuarios_funcoes WHERE user_id = ? ORDER BY id")
+        .all("colaborador-1").map(({ id, funcao }) => [id, funcao]),
+      [
+        ["id-1", "analista_de_operacoes"],
+        ["papel-admin", "admin"],
+        ["papel-master", "gestor_master"],
+      ],
+    );
+  } finally {
+    db.close();
+  }
+});
+
+test("edição nunca substitui nem remove uma função protegida de acesso", async () => {
+  const db = banco();
+  try {
+    const criado = await handler("post", "/api/gestor/gestao-colaborador")(
+      contexto(db, { ...dados, funcao: "Analista de Operacoes" }),
+    );
+    assert.equal(criado.status, 201);
+    db.prepare("INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)")
+      .run("papel-admin", "colaborador-1", "admin");
+    db.prepare("INSERT INTO usuarios_funcoes (id, user_id, funcao) VALUES (?, ?, ?)")
+      .run("papel-master", "colaborador-1", "Gestor Master");
+
+    for (const funcaoAtual of ["admin", "gestor_master"]) {
+      const resultado = await handler("patch", "/api/gestor/gestao-colaborador/:id")(
+        contexto(db, { funcao: "Coordenador", funcao_atual: funcaoAtual }),
+      );
+      assert.equal(resultado.status, 403);
+      assert.equal(resultado.body.error, "funcao_anterior_protegida");
+    }
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("papel-admin").funcao,
+      "admin",
+    );
+    assert.equal(
+      db.prepare("SELECT funcao FROM usuarios_funcoes WHERE id = ?").get("papel-master").funcao,
+      "Gestor Master",
+    );
+    assert.equal(db.prepare("SELECT COUNT(*) AS total FROM usuarios_funcoes WHERE user_id = ?")
+      .get("colaborador-1").total, 3);
+  } finally {
+    db.close();
+  }
+});
+
 test("Financeiro e Financeiro Master podem ser atribuídos como funções, sem liberar Master como departamento", async () => {
   const db = banco();
   try {
