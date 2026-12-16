@@ -7,6 +7,8 @@ import { dadosIcaoAeronave, CadastroAeronaveInvalido } from '../src/lib/cadastro
 const source = await readFile(new URL('../src/routes/rastreioRoutes.ts', import.meta.url), 'utf8')
 const cadastro = await readFile(new URL('../src/lib/cadastroAeronave.ts', import.meta.url), 'utf8')
 const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8')
+const icaoHexMigration = await readFile(new URL('../migrations/20261015_aeronave_icao_hex.sql', import.meta.url), 'utf8')
+const rastreioHexMigration = await readFile(new URL('../migrations/20261214_aeronave_hex_rastreio.sql', import.meta.url), 'utf8')
 
 test('rastreio D1 tolera aeronave sem coluna icao_hex e mantém fallback por matrícula', () => {
   assert.match(source, /pragma_table_info\('aeronave'\)/)
@@ -47,7 +49,9 @@ test('HEX Mode-S é editável, validado e gravado em maiúsculas no cadastro', (
   assert.match(source, /UPDATE aeronave SET icao_hex = \?1 WHERE id = \?2/)
 })
 
-test('deploy garante a coluna HEX antes de aplicar os endereços Mode-S', () => {
-  assert.ok(deploy.includes('20261015_aeronave_icao_hex.sql'))
-  assert.ok(deploy.includes('20261214_aeronave_hex_rastreio.sql'))
+test('migrations HEX existem, mas não são executadas automaticamente no deploy', () => {
+  assert.match(icaoHexMigration, /ALTER TABLE aeronave ADD COLUMN icao_hex TEXT;/)
+  assert.match(rastreioHexMigration, /SET icao_hex = 'E4A733'/)
+  assert.match(rastreioHexMigration, /SET icao_hex = 'E49899'/)
+  assert.doesNotMatch(deploy, /wrangler d1\s+(?:execute|migrations\s+apply)\b/)
 })
