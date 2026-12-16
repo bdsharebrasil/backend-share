@@ -15,12 +15,19 @@ export async function consultar(db: any, id: string) {
   const temIcaoAerodromo = (colunasAerodromo.results || []).some((x: any) => x.name === 'designativo_icao');
   const temCpfTripulacao = (colunasTripulacao.results || []).some((x: any) => x.name === 'cpf');
   const temCpfFreelancer = (colunasFreelancer.results || []).some((x: any) => x.name === 'cpf');
+  const temTelefoneTripulacao = (colunasTripulacao.results || []).some((x: any) => x.name === 'telefone');
+  const temTelefoneFreelancer = (colunasFreelancer.results || []).some((x: any) => x.name === 'telefone');
   const temUserIdTripulacao = (colunasTripulacao.results || []).some((x: any) => x.name === 'user_id');
   const temPerfil = temUserIdTripulacao && (colunasPerfil.results || []).some((x: any) => x.name === 'id') && (colunasPerfil.results || []).some((x: any) => x.name === 'cpf');
+  const temTelefonePerfil = temPerfil && (colunasPerfil.results || []).some((x: any) => x.name === 'telefone');
   const cpfPiloto = [temCpfTripulacao ? 'p.cpf' : '', temPerfil ? 'pp.cpf' : '', temCpfFreelancer ? 'pf.cpf' : ''].filter(Boolean);
   const cpfCopiloto = [temCpfTripulacao ? 'cp.cpf' : '', temPerfil ? 'pcp.cpf' : '', temCpfFreelancer ? 'cf.cpf' : ''].filter(Boolean);
   const cpfPilotoSql = cpfPiloto.length ? `COALESCE(${cpfPiloto.join(',')}, '')` : "''";
   const cpfCopilotoSql = cpfCopiloto.length ? `COALESCE(${cpfCopiloto.join(',')}, '')` : "''";
+  const telefonePiloto = [temTelefoneTripulacao ? 'p.telefone' : '', temTelefonePerfil ? 'pp.telefone' : '', temTelefoneFreelancer ? 'pf.telefone' : ''].filter(Boolean);
+  const telefoneCopiloto = [temTelefoneTripulacao ? 'cp.telefone' : '', temTelefonePerfil ? 'pcp.telefone' : '', temTelefoneFreelancer ? 'cf.telefone' : ''].filter(Boolean);
+  const telefonePilotoSql = telefonePiloto.length ? `COALESCE(${telefonePiloto.join(',')}, '')` : "''";
+  const telefoneCopilotoSql = telefoneCopiloto.length ? `COALESCE(${telefoneCopiloto.join(',')}, '')` : "''";
   const perfis = temPerfil ? 'LEFT JOIN user_profiles pp ON pp.id=p.user_id LEFT JOIN user_profiles pcp ON pcp.id=cp.user_id' : '';
   const joinsAerodromo = temNomeAerodromo && temIcaoAerodromo
     ? 'LEFT JOIN aerodromo ao ON upper(ao.designativo_icao)=upper(s.origem) LEFT JOIN aerodromo ad ON upper(ad.designativo_icao)=upper(s.destino)'
@@ -30,6 +37,8 @@ export async function consultar(db: any, id: string) {
     COALESCE(cp.nome_completo,cf.nome_completo) copiloto_nome,
     ${cpfPilotoSql} piloto_cpf,
     ${cpfCopilotoSql} copiloto_cpf,
+    ${telefonePilotoSql} piloto_telefone,
+    ${telefoneCopilotoSql} copiloto_telefone,
     ${temNomeAerodromo && temIcaoAerodromo ? "COALESCE(ao.nome, '')" : "''"} origem_cidade,
     ${temNomeAerodromo && temIcaoAerodromo ? "COALESCE(ad.nome, '')" : "''"} destino_cidade
     FROM solicitacoes_reserva_voo s LEFT JOIN aeronave a ON a.id=s.aeronave_id
