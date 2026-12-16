@@ -8,12 +8,21 @@ type OperationEndpoint = {
 }
 
 export const SIGMA_ENDPOINTS = {
-  // TODO DevTools: preencher URL, método, body, headers e extração de sessão da captura real.
   login: {
-    url: null as string | null,
-    method: null as string | null,
-    buildRequest: null as ((usuario: string, senha: string) => RequestInit) | null,
-    extractToken: null as ((response: Response) => Promise<string | null>) | null,
+    url: 'https://sigma.decea.mil.br/sigma-api/v1/auth/login?source=PLNI_UI',
+    method: 'POST',
+    buildRequest: (usuario: string, senha: string): RequestInit => ({
+      headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: usuario, password: senha }),
+    }),
+    extractToken: async (response: Response): Promise<string | null> => {
+      let data: unknown
+      try { data = await response.json() }
+      catch { throw new SigmaError('SIGMA_RESPOSTA_LOGIN_NAO_RECONHECIDA', 503) }
+      if (!data || typeof data !== 'object' || Array.isArray(data)) return null
+      const token = (data as Record<string, unknown>).accessToken
+      return typeof token === 'string' && token.trim() ? token.trim() : null
+    },
   },
   validateMessage: { url: null, method: null, buildRequest: null, parseResponse: null } as OperationEndpoint,
   sendMessage: { url: null, method: null, buildRequest: null, parseResponse: null } as OperationEndpoint,
