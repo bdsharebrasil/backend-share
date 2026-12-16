@@ -33,12 +33,16 @@ function interactiveRedirect(response: Response): boolean {
 }
 
 export function assertSigmaConfigured(): void {
-  const login = SIGMA_ENDPOINTS.login
-  const missingLogin = !login.url || !login.method || !login.buildRequest || !login.extractToken
+  assertSigmaLoginConfigured()
   const operations = [SIGMA_ENDPOINTS.validateMessage, SIGMA_ENDPOINTS.sendMessage, SIGMA_ENDPOINTS.getUserDetails, SIGMA_ENDPOINTS.getAftnAddress]
-  if (missingLogin || operations.some(endpoint => !endpoint.url || !endpoint.method || !endpoint.buildRequest || !endpoint.parseResponse)) {
+  if (operations.some(endpoint => !endpoint.url || !endpoint.method || !endpoint.buildRequest || !endpoint.parseResponse)) {
     throw new SigmaError('SIGMA_ENDPOINTS_TODO', 503)
   }
+}
+
+export function assertSigmaLoginConfigured(): void {
+  const login = SIGMA_ENDPOINTS.login
+  if (!login.url || !login.method || !login.buildRequest || !login.extractToken) throw new SigmaError('SIGMA_ENDPOINTS_TODO', 503)
 }
 
 export async function sigmaLogin(usuario: string, senha: string): Promise<string> {

@@ -5,7 +5,7 @@ import { getAuthenticatedUserId } from '../../lib/auth'
 import { mapearPayloadPln, textoIcao, type SigmaIdentity } from './mapper'
 import { validarFormulario } from './validacao'
 import type { FormularioIcao } from './tipos'
-import { assertSigmaConfigured, SigmaError, sigmaLogin, sigmaRequest } from './sigma-client'
+import { assertSigmaLoginConfigured, SigmaError, sigmaLogin, sigmaRequest } from './sigma-client'
 
 type Env = {
   SHARE_DB: D1Database; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace
@@ -27,7 +27,7 @@ plnRoutes.use('/pln/*', async (c, next) => {
   await next()
 })
 
-async function limit(c: any, operation: 'validar' | 'enviar', max: number) {
+async function limit(c: any, operation: 'conectar' | 'desconectar' | 'validar' | 'enviar', max: number) {
   try {
     if (await checkRateLimit(c, `pln:${operation}:${c.get('plnUserId')}`, max)) return true
     c.header('Retry-After', '60')
@@ -35,6 +35,9 @@ async function limit(c: any, operation: 'validar' | 'enviar', max: number) {
   } catch { return null }
 }
 function hasCredentials(env: Env) { return Boolean(env.SIGMA_USUARIO_KEY?.trim() && env.SIGMA_SENHA_KEY) }
+async function sessionCacheKey(env: Env) {
+  return `${CACHE_PREFIX}${await digest(env.SIGMA_USUARIO_KEY?.trim() ?? '')}`
+}
 function mask(value: string | undefined) {
   const s = value?.trim() ?? ''
   if (!s) return null
@@ -60,9 +63,9 @@ function formBody(value: unknown): FormularioIcao | null {
 }
 async function cachedToken(c: any): Promise<string> {
   const env = c.env as Env
-  assertSigmaConfigured()
+  assertSigmaLoginConfigured()
   if (!hasCredentials(env)) throw new SigmaError('SIGMA_CREDENCIAIS_DO_WORKER_NAO_CONFIGURADAS', 503)
-  const cacheKey = `${CACHE_PREFIX}${await digest(env.SIGMA_USUARIO_KEY!.trim())}`
+  const cacheKey = await sessionCacheKey(env)
   const cached = await env.CACHE_KV.get(cacheKey)
   if (cached) return cached
   const token = await sigmaLogin(env.SIGMA_USUARIO_KEY!.trim(), env.SIGMA_SENHA_KEY!)
@@ -71,7 +74,7 @@ async function cachedToken(c: any): Promise<string> {
 }
 async function callWithSession<T>(c: any, name: 'getUserDetails' | 'getAftnAddress' | 'validateMessage' | 'sendMessage', body?: unknown): Promise<T> {
   const env = c.env as Env
-  const cacheKey = `${CACHE_PREFIX}${await digest(env.SIGMA_USUARIO_KEY!.trim())}`
+  const cacheKey = await sessionCacheKey(env)
   let token = await cachedToken(c)
   try { return await sigmaRequest<T>(name, token, body) }
   catch (error) {
@@ -87,6 +90,32 @@ function safeError(error: unknown) {
 }
 
 plnRoutes.get('/pln/credenciais', c => c.json({ cadastrado: hasCredentials(c.env), usuarioMascarado: mask(c.env.SIGMA_USUARIO_KEY), atualizadoEm: null, origem: 'worker_secret', envioHabilitado: c.env.PLN_ENVIO_HABILITADO === 'true' }))
+
+plnRoutes.post('/pln/conectar', async c => {
+  const allowed = await limit(c, 'conectar', 5)
+  if (allowed === false) return c.json({ erro: 'limite_de_conexoes_excedido' }, 429)
+  if (allowed === null) return c.json({ erro: 'rate_limit_indisponivel' }, 503)
+  try {
+    await cachedToken(c)
+    return c.json({ conectado: true })
+  } catch (error) {
+    const e = safeError(error)
+    return c.json({ erro: e.erro }, e.status as any)
+  }
+})
+
+plnRoutes.post('/pln/desconectar', async c => {
+  const allowed = await limit(c, 'desconectar', 5)
+  if (allowed === false) return c.json({ erro: 'limite_de_desconexoes_excedido' }, 429)
+  if (allowed === null) return c.json({ erro: 'rate_limit_indisponivel' }, 503)
+  try {
+    await c.env.CACHE_KV.delete(await sessionCacheKey(c.env))
+    return c.json({ desconectado: true })
+  } catch (error) {
+    const e = safeError(error)
+    return c.json({ erro: e.erro }, e.status as any)
+  }
+})
 
 plnRoutes.post('/pln/validar', async c => {
   const allowed = await limit(c, 'validar', 10)
