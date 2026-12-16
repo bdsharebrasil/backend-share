@@ -40,7 +40,7 @@ export function inicial(voo: any, legado: any): Preparacao {
   const horario=instante?instante.slice(11,16):((previsto.match(/(?:T|^)(\d{2}:\d{2})/)||[])[1]||'');
   return { modelo:1,itens,nivel_oleo:legado?.nivel_oleo || '',observacoes:legado?.observacoes || '',
     trechos:[{ id:'t1',origem_escala_id:'e1',destino_escala_id:'e2',origem:voo.origem || '',destino:voo.destino || '',data,horario,fuso:comFuso?'UTC':'',pernoite:Number(voo.dias_duracao)>1 }],
-    escalas:[novaEscala('e1',voo.origem || ''),novaEscala('e2',voo.destino || '')] };
+    escalas:[{...novaEscala('e1',voo.origem || ''),cidade:voo.origem_cidade || ''},{...novaEscala('e2',voo.destino || ''),cidade:voo.destino_cidade || ''}] };
 }
 function resposta(v: any): Resposta {
   if(!v || !ESTADOS.includes(v.estado)) throw new Error('estado_invalido');

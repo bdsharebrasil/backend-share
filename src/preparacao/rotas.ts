@@ -40,8 +40,10 @@ preparacaoRoutes.get(root,async c=>{
 preparacaoRoutes.get(root+'/opcoes',async c=>{
  const negado=await acesso(c);if(negado)return negado;await estado(c);
  const db=c.env.SHARE_DB;
+ const hotelColunas=await db.prepare('PRAGMA table_info(hoteis)').all().catch(()=>({results:[]}));
+ const codigoIcao=(hotelColunas.results||[]).some((x:any)=>x.name==='codigo_icao')?'codigo_icao':"'' AS codigo_icao";
  const [h,f,fc,ff,diario]=await Promise.all([
-  db.prepare('SELECT id,nome,telefone,telefone_reservas,endereco,cidade,uf,email,email_comercial,preco_single,preco_duplo,cafe_manha,convenio,observacoes FROM hoteis ORDER BY nome').all(),
+  db.prepare(`SELECT id,nome,telefone,telefone_reservas,endereco,cidade,uf,email,email_comercial,preco_single,preco_duplo,cafe_manha,convenio,observacoes,${codigoIcao} FROM hoteis ORDER BY nome`).all(),
   db.prepare('SELECT * FROM agenda_contatos_fornecedores ORDER BY empresa,nome_contato_responsavel').all(),
   db.prepare('SELECT * FROM fornecedores_combustivel ORDER BY nome_fornecedor').all(),
   db.prepare('SELECT * FROM fornecedores_favoritos ORDER BY nome_completo').all(),
@@ -118,7 +120,33 @@ preparacaoRoutes.post(root+'/reservar-hotel',async c=>{
   db.prepare("INSERT INTO reservas_hoteis(id,hotel_id,criado_por,data_checkin,data_checkout,tipo_quarto,quantidade_hospedes,hospede_nome,hospede_telefone,hospede_email,observacoes,destinatario_email,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING").bind(envio.reserva_id,d.hotel_id,envio.criado_por,d.checkin,d.checkout,d.tipo_quarto||null,Number(d.quantidade_hospedes||1),d.hospedes,d.telefone_hospede,d.email_hospede||null,d.observacao||null,d.destinatario,'SOLICITADA'),
   db.prepare("UPDATE preparacao_voo_reservas SET status='ENVIADO',enviado_em=COALESCE(enviado_em,CURRENT_TIMESTAMP),erro=NULL WHERE id=?").bind(envio.id),
  ]);
- return c.json({id:envio.reserva_id,enviado:true,destinatario:d.destinatario},201);
+	return c.json({id:envio.reserva_id,enviado:true,destinatario:d.destinatario},201);
+});
+// O compositor de e-mail envia pelo serviço central. Esta rota somente confirma
+// o envio já aceito e grava a reserva, evitando disparo duplicado pelo checklist.
+preparacaoRoutes.post(root+'/reservar-hotel/confirmar',async c=>{
+ const negado=await acesso(c);if(negado)return negado;const u=await usuario(c),s=await estado(c),db=c.env.SHARE_DB;
+ if(s.somente_leitura)return c.json({error:'voo_encerrado'},409);
+ const b=await c.req.json<any>(),e=s.dados.escalas.find((x:any)=>x.id===b.escala_id),serv=e?.servicos.find((x:any)=>x.id===b.servico_id&&x.tipo==='HOTEL');
+ if(!e||!serv)return c.json({error:'servico_invalido'},400);
+ if(b.versao!==s.versao)return c.json({error:'versao_desatualizada'},409);
+ const destinatario=txt(b.destinatario);if(!/^[^\s@<>]+@[^\s@<>]+\.[^\s@<>]+$/.test(destinatario))return c.json({error:'destinatario_invalido'},400);
+ const d=serv.dados,qtd=Number(d.quantidade_hospedes||0),hospedes=(()=>{try{const x=JSON.parse(d.hospedes_json||'[]');return Array.isArray(x)?x:[];}catch{return [];}})();
+ if(!dataValida(d.checkin||'')||!dataValida(d.checkout||'')||d.checkout<=d.checkin||!hospedes.length||!Number.isInteger(qtd)||qtd<1||!txt(d.telefone_hospede))return c.json({error:'reserva_incompleta'},400);
+ const hotel=await db.prepare('SELECT id,nome FROM hoteis WHERE id=?').bind(serv.cadastro_id).first<any>();if(!hotel)return c.json({error:'hotel_invalido'},400);
+ let envio=await db.prepare('SELECT * FROM preparacao_voo_reservas WHERE requisicao_id=?').bind(txt(b.requisicao_id)).first<any>();
+ if(envio?.status==='ENVIADO')return c.json({id:envio.reserva_id,enviado:true,repetido:true});
+ const payload={...d,hotel_id:hotel.id,nome:hotel.nome,destinatario,assunto:txt(b.assunto),mensagem:txt(b.mensagem),email_id:txt(b.email_id),observacao:serv.observacao,numero_voo:s.voo.numero_voo,escala:e.icao,hospedes_json:JSON.stringify(hospedes)};
+ const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(payload)));const assinatura=Array.from(new Uint8Array(digest)).map(n=>n.toString(16).padStart(2,'0')).join('');
+ const envioId=uuid(),reservaId=uuid();
+ await db.prepare('INSERT INTO preparacao_voo_reservas(id,solicitacao_id,escala_id,servico_id,requisicao_id,assinatura,reserva_id,payload_json,criado_por) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT DO NOTHING').bind(envioId,idVoo(c),e.id,serv.id,txt(b.requisicao_id),assinatura,reservaId,JSON.stringify(payload),u.id).run();
+ envio=await db.prepare('SELECT * FROM preparacao_voo_reservas WHERE requisicao_id=?').bind(txt(b.requisicao_id)).first<any>();
+ const nomeHospedes=hospedes.map((x:any)=>[txt(x.nome),txt(x.cpf)?`CPF: ${txt(x.cpf)}`:''].filter(Boolean).join(' — ')).filter(Boolean).join('\n');
+ await db.batch([
+  db.prepare("INSERT INTO reservas_hoteis(id,hotel_id,criado_por,data_checkin,data_checkout,tipo_quarto,quantidade_hospedes,hospede_nome,hospede_telefone,hospede_email,observacoes,destinatario_email,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING").bind(envio.reserva_id,hotel.id,u.id,d.checkin,d.checkout,d.tipo_quarto_outro||d.tipo_quarto||null,qtd,nomeHospedes,d.telefone_hospede,d.email_hospede||null,txt(b.mensagem)||serv.observacao||null,destinatario,'SOLICITADA'),
+  db.prepare("UPDATE preparacao_voo_reservas SET status='ENVIADO',enviado_em=COALESCE(enviado_em,CURRENT_TIMESTAMP),erro=NULL,payload_json=? WHERE id=?").bind(JSON.stringify(payload),envio.id),
+ ]);
+ return c.json({id:envio.reserva_id,enviado:true,destinatario},201);
 });
 preparacaoRoutes.post(root+'/anexos',async c=>{
  const negado=await acesso(c);if(negado)return negado;const u=await usuario(c),s=await estado(c);if(s.somente_leitura)return c.json({error:'voo_encerrado'},409);

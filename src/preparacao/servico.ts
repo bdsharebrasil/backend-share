@@ -5,11 +5,39 @@ export async function abastecimentosDoVoo(db:any,id:string) {
 }
 import { inicial, validarDados, carimbar, resumo, type Preparacao } from './dominio';
 export async function consultar(db: any, id: string) {
+  const [colunasAerodromo, colunasTripulacao, colunasFreelancer, colunasPerfil] = await Promise.all([
+    db.prepare('PRAGMA table_info(aerodromo)').all().catch(() => ({ results: [] })),
+    db.prepare('PRAGMA table_info(tripulacao)').all().catch(() => ({ results: [] })),
+    db.prepare('PRAGMA table_info(tripulacao_freelancer)').all().catch(() => ({ results: [] })),
+    db.prepare('PRAGMA table_info(user_profiles)').all().catch(() => ({ results: [] })),
+  ]);
+  const temNomeAerodromo = (colunasAerodromo.results || []).some((x: any) => x.name === 'nome');
+  const temIcaoAerodromo = (colunasAerodromo.results || []).some((x: any) => x.name === 'designativo_icao');
+  const temCpfTripulacao = (colunasTripulacao.results || []).some((x: any) => x.name === 'cpf');
+  const temCpfFreelancer = (colunasFreelancer.results || []).some((x: any) => x.name === 'cpf');
+  const temUserIdTripulacao = (colunasTripulacao.results || []).some((x: any) => x.name === 'user_id');
+  const temPerfil = temUserIdTripulacao && (colunasPerfil.results || []).some((x: any) => x.name === 'id') && (colunasPerfil.results || []).some((x: any) => x.name === 'cpf');
+  const cpfPiloto = [temCpfTripulacao ? 'p.cpf' : '', temPerfil ? 'pp.cpf' : '', temCpfFreelancer ? 'pf.cpf' : ''].filter(Boolean);
+  const cpfCopiloto = [temCpfTripulacao ? 'cp.cpf' : '', temPerfil ? 'pcp.cpf' : '', temCpfFreelancer ? 'cf.cpf' : ''].filter(Boolean);
+  const cpfPilotoSql = cpfPiloto.length ? `COALESCE(${cpfPiloto.join(',')}, '')` : "''";
+  const cpfCopilotoSql = cpfCopiloto.length ? `COALESCE(${cpfCopiloto.join(',')}, '')` : "''";
+  const perfis = temPerfil ? 'LEFT JOIN user_profiles pp ON pp.id=p.user_id LEFT JOIN user_profiles pcp ON pcp.id=cp.user_id' : '';
+  const joinsAerodromo = temNomeAerodromo && temIcaoAerodromo
+    ? 'LEFT JOIN aerodromo ao ON upper(ao.designativo_icao)=upper(s.origem) LEFT JOIN aerodromo ad ON upper(ad.designativo_icao)=upper(s.destino)'
+    : '';
   const voo = await db.prepare(`SELECT s.*, a.matricula_registro, a.modelo,
-    COALESCE(p.nome_completo,pf.nome_completo) piloto_nome, COALESCE(cp.nome_completo,cf.nome_completo) copiloto_nome
+    COALESCE(p.nome_completo,pf.nome_completo) piloto_nome,
+    COALESCE(cp.nome_completo,cf.nome_completo) copiloto_nome,
+    ${cpfPilotoSql} piloto_cpf,
+    ${cpfCopilotoSql} copiloto_cpf,
+    ${temNomeAerodromo && temIcaoAerodromo ? "COALESCE(ao.nome, '')" : "''"} origem_cidade,
+    ${temNomeAerodromo && temIcaoAerodromo ? "COALESCE(ad.nome, '')" : "''"} destino_cidade
     FROM solicitacoes_reserva_voo s LEFT JOIN aeronave a ON a.id=s.aeronave_id
     LEFT JOIN tripulacao p ON p.id=s.piloto_id LEFT JOIN tripulacao_freelancer pf ON pf.id=s.piloto_id
-    LEFT JOIN tripulacao cp ON cp.id=s.copiloto_id LEFT JOIN tripulacao_freelancer cf ON cf.id=s.copiloto_id WHERE s.id=?`).bind(id).first();
+    LEFT JOIN tripulacao cp ON cp.id=s.copiloto_id LEFT JOIN tripulacao_freelancer cf ON cf.id=s.copiloto_id
+    ${perfis}
+    ${joinsAerodromo}
+    WHERE s.id=?`).bind(id).first();
   if(!voo) return null;
   const atual=await db.prepare('SELECT * FROM preparacoes_voo WHERE solicitacao_id=?').bind(id).first();
   const legado=await db.prepare('SELECT * FROM checklists_pre_voo WHERE solicitacao_id=? ORDER BY criado_em DESC LIMIT 1').bind(id).first();
