@@ -38,8 +38,7 @@ function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}
       subcategoria_3 TEXT, subcategoria_4 TEXT
     );
     CREATE TABLE categoria_movimentacao_share (
-      id TEXT PRIMARY KEY, nome TEXT, grupo_categoria TEXT, categoria_cliente_id TEXT,
-      subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT
+      id TEXT PRIMARY KEY, nome TEXT, grupo_categoria TEXT, categoria_cliente_id TEXT
     );
     CREATE TABLE fornecedores_favoritos (
       id TEXT PRIMARY KEY, nome_completo TEXT, apelido TEXT
@@ -52,10 +51,10 @@ function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}
       VALUES ('cliente-cat', 'DESPESAS AERONAVE', 'Operação', NULL, NULL, NULL);
     INSERT INTO categoria_movimentacao_share
       VALUES ('share-cat-aircraft', 'DESPESAS AERONAVE SHARE', 'DESPESAS REEMBOLSÁVEIS',
-        'cliente-cat', NULL, NULL, NULL, NULL);
+        'cliente-cat');
     INSERT INTO categoria_movimentacao_share
       VALUES ('share-cat-company', 'DESPESAS ADMINISTRATIVAS', 'DESPESAS EMPRESA',
-        NULL, NULL, NULL, NULL, NULL);
+        NULL);
     INSERT INTO recibos VALUES
       ('recibo-1', 'recibo_colaborador', '${status}', '${grupo}', 'share-cat-aircraft',
        'DESPESAS AERONAVE SHARE', '2026-12-21', 'lancamento-1', 3005,

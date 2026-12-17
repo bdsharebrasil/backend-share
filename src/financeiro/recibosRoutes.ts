@@ -46,9 +46,11 @@ async function programarReciboColaborador(
 
   const categoriaId = String(body.categoria_id ?? receipt.categoria_movimentacao_id ?? '').trim()
   if (!categoriaId) throw new FinanceError('Categoria obrigatória', 'categoria_obrigatoria')
+  // categoria_movimentacao_share não possui colunas subcategoria_1..4
+  // (são da categoria_movimentacao_cliente); selecionar apenas o que existe.
   const categoriaCompartilhada = despesaEmpresa
     ? await db.prepare(`
-        SELECT id, nome, grupo_categoria, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4
+        SELECT id, nome, grupo_categoria
           FROM categoria_movimentacao_share WHERE id = ? LIMIT 1
       `).bind(categoriaId).first<Record<string, unknown>>()
     : null
