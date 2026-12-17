@@ -3112,7 +3112,7 @@ async function buildReceiptColaborador(
   _schema: SchemaCache,
   command: Row,
   input: Row,
-  _receiptId: string,
+  receiptId: string,
   userId: string | null,
 ): Promise<Row> {
   if (!text(input.colaborador_id)) {
@@ -3122,14 +3122,44 @@ async function buildReceiptColaborador(
     )
   }
 
+  const grupoCategoria = upper(command.grupo_categoria ?? input.grupo_categoria)
+  const categoriaInformadaId = text(input.categoria_movimentacao_id)
+  const despesaAeronave = grupoCategoria === 'DESPESAS REEMBOLSÁVEIS'
+  const categoriaCliente = despesaAeronave
+    ? await db.prepare('SELECT id FROM categoria_movimentacao_cliente WHERE id = ? LIMIT 1')
+      .bind(categoriaInformadaId).first<{ id: string }>()
+    : null
+  const categoriaShare = despesaAeronave
+    ? await db.prepare(`SELECT id, nome, grupo_categoria FROM categoria_movimentacao_share
+        WHERE categoria_cliente_id = ? ORDER BY id LIMIT 1`)
+      .bind(categoriaInformadaId).first<{ id: string; nome: string | null; grupo_categoria: string | null }>()
+    : await db.prepare('SELECT id, nome, grupo_categoria FROM categoria_movimentacao_share WHERE id = ? LIMIT 1')
+      .bind(categoriaInformadaId).first<{ id: string; nome: string | null; grupo_categoria: string | null }>()
+  if (despesaAeronave && !categoriaCliente) {
+    throw new FinanceError('Categoria de cliente não encontrada', 'categoria_cliente_nao_encontrada')
+  }
+  if (!categoriaShare?.id || !categoriaShare.nome || !categoriaShare.grupo_categoria) {
+    throw new FinanceError(
+      despesaAeronave
+        ? 'Categoria cliente não possui categoria Share vinculada'
+        : 'Categoria Share inválida',
+      despesaAeronave ? 'categoria_share_vinculada_nao_encontrada' : 'categoria_share_invalida',
+    )
+  }
+
   return createExpense(db, {
     ...command,
     tipo_caixa: 'SHARE',
     fluxo: 'SAIDA',
+    categoria_id: categoriaShare.id,
+    categoria_cliente_id: categoriaCliente?.id ?? null,
+    categoria_nome: categoriaShare.nome,
+    grupo_categoria: categoriaShare.grupo_categoria,
     sem_rateio: true,
     colaborador_id: input.colaborador_id,
     pago_diretamente: false,
     reembolsavel: false,
+    idempotency_key: `recibo-colaborador:${receiptId}`,
   }, userId, { internal: true })
 }
 
