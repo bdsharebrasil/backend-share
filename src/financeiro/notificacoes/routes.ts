@@ -47,7 +47,7 @@ notificacoesRoutes.get('/', requireNotificationAccess, async (c) => {
     FROM contas_apagar cp
     JOIN lancamentos l ON l.id = cp.lancamentos_id
     LEFT JOIN aeronave a ON a.id = cp.aeronave_id
-    LEFT JOIN cotista_aeronave ca ON ca.id = cp.cotista_aeronave_id
+    LEFT JOIN cotista_aeronave ca ON ca.id = cp.cotista_id
     LEFT JOIN cliente cl ON cl.id = ca.cliente_id
     LEFT JOIN hold_socios hs ON hs.id = ca.socio_id
     LEFT JOIN fornecedores_favoritos ff ON ff.id = COALESCE(cp.fornecedor_id, l.fornecedores_favoritos_id)

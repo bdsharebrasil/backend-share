@@ -13,6 +13,12 @@ test("dashboard financeiro projeta abastecimento pendente como movimentação", 
   assert.match(dashboard, /NOT EXISTS \(SELECT 1 FROM lancamentos l WHERE l\.abastecimentos_id = a\.id/);
 });
 
+test("dashboard financeiro usa as colunas de cotista corretas em lançamentos e contas a pagar", () => {
+  assert.match(dashboard, /l\.cotista_aeronave_id AS lancamento_cotista_aeronave_id/);
+  assert.match(dashboard, /row\.cotista_id \?\? row\.lancamento_cotista_aeronave_id/);
+  assert.doesNotMatch(dashboard, /l\.cotista_id/);
+});
+
 test("rateio do abastecimento materializa o lançamento financeiro oficial", () => {
   assert.match(financeRoutes, /origem\.origemTipo === 'abastecimentos'/);
   assert.match(financeRoutes, /abastecimentos_id: c\.req\.param\('origemId'\)/);

@@ -15,7 +15,7 @@ function ambiente(tipoUser = 'admin') {
     CREATE TABLE contas_apagar (
       id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, status TEXT,
       data_vencimento TEXT, valor_centavos INTEGER, descricao TEXT, categoria_nome TEXT,
-      aeronave_id TEXT, cotista_aeronave_id TEXT, fornecedor_id TEXT, colaborador_id TEXT,
+      aeronave_id TEXT, cotista_id TEXT REFERENCES cotista_aeronave(id), fornecedor_id TEXT, colaborador_id TEXT,
       atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE lancamentos (
@@ -30,6 +30,8 @@ function ambiente(tipoUser = 'admin') {
     CREATE TABLE hold_socios (id TEXT PRIMARY KEY, nome TEXT);
     CREATE TABLE fornecedores_favoritos (id TEXT PRIMARY KEY, nome_completo TEXT, apelido TEXT);
     INSERT INTO user_profiles(id, tipo_user) VALUES ('u', '${tipoUser}');
+    INSERT INTO cotista_aeronave(id, cliente_id, codigo_cliente) VALUES ('cotista-1', 'cliente-1', 'COT-01');
+    INSERT INTO cliente(id, razao_social) VALUES ('cliente-1', 'Cliente do cotista');
   `)
   sqlite.exec(migration)
 
@@ -58,13 +60,14 @@ function inserirDespesa(sqlite, {
   status = 'EM_ABERTO',
   lembrete = null,
   movimentosId = null,
+  cotistaId = 'cotista-1',
   dataVencimento = '2026-12-20',
 } = {}) {
   sqlite.prepare('INSERT INTO lancamentos(id, descricao, tipo_caixa) VALUES (?, ?, ?)').run(`l-${id}`, 'Reembolso colaborador', tipoCaixa)
   sqlite.prepare(`
-    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, colaborador_id, lembrete_30min)
-    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', 'colaborador-1', ?)
-  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, lembrete)
+    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, cotista_id, colaborador_id, lembrete_30min)
+    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', ?, NULL, ?)
+  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, cotistaId, lembrete)
 }
 
 test('notificações listam apenas despesas Share pendentes e incluem o beneficiário', async (t) => {
@@ -80,7 +83,7 @@ test('notificações listam apenas despesas Share pendentes e incluem o benefici
   assert.equal(response.status, 200)
   const body = await response.json()
   assert.deepEqual(body.despesas.map((despesa) => despesa.id), ['despesa-1'])
-  assert.equal(body.despesas[0].beneficiario, 'Augusto Silva')
+  assert.equal(body.despesas[0].beneficiario, 'Cliente do cotista')
   assert.equal(body.despesas[0].data_vencimento, '2026-12-20')
 })
 
