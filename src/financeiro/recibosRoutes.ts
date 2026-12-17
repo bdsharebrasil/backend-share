@@ -212,13 +212,17 @@ async function programarReciboColaborador(
             subcategoria_2 = ?, subcategoria_3 = ?, subcategoria_4 = ?,
             fornecedores_favoritos_id = ?, fornecedor_nome = ?, periodicidade = ?,
             observacoes = ?, escopo_financeiro = 'CAIXA_SHARE',
+            numero_recibo = COALESCE(NULLIF(TRIM(COALESCE(?, '')), ''), numero_recibo),
+            url_recibo = COALESCE(NULLIF(TRIM(COALESCE(?, '')), ''), url_recibo),
             origem_tipo = 'RECIBO', origem_id = ?
         WHERE id = ? AND ${existeContaEmAberto}`)
       .bind(dataVencimento, categoriaShare.id, categoriaClienteId, categoriaNomeShare,
         grupoCategoriaShare, subcategoriasPayload.subcategoria_1, subcategoriasPayload.subcategoria_2,
         subcategoriasPayload.subcategoria_3, subcategoriasPayload.subcategoria_4, fornecedorIdConta,
         fornecedorNome, body.periodicidade ?? lancamento.periodicidade ?? null,
-        body.observacoes ?? lancamento.observacoes ?? null, receipt.id, lancamentoId, contaPagarId),
+        body.observacoes ?? lancamento.observacoes ?? null,
+        receipt.numero_recibo ?? null, receipt.url_recibo ?? null,
+        receipt.id, lancamentoId, contaPagarId),
     db.prepare(`UPDATE recibos
         SET data_vencimento = ?, categoria_movimentacao_id = ?, categoria_nome = ?
         WHERE id = ? AND ${existeContaEmAberto}`)
@@ -949,7 +953,7 @@ recibosRoutes.post('/recibos/:id/pdf', async (c) => {
     if (!(arquivo instanceof File)) return c.json({ error: 'arquivo_obrigatorio' }, 400)
     if (arquivo.size <= 0 || (arquivo.type && arquivo.type !== 'application/pdf')) return c.json({ error: 'arquivo_pdf_invalido' }, 400)
     const reciboId = c.req.param('id')
-    const recibo = await c.env.SHARE_DB.prepare('SELECT status FROM recibos WHERE id = ?').bind(reciboId).first<{ status: string }>()
+    const recibo = await c.env.SHARE_DB.prepare('SELECT status, numero_recibo, lancamento_id FROM recibos WHERE id = ?').bind(reciboId).first<{ status: string; numero_recibo: string | null; lancamento_id: string | null }>()
     if (!recibo) return c.json({ error: 'recibo_nao_encontrado' }, 404)
     if (!await requisitantePodeAcessarRecibo(c, reciboId)) return c.notFound()
     // Permite regenerar o PDF de um recibo já emitido sem criar novo recibo.
@@ -970,6 +974,13 @@ recibosRoutes.post('/recibos/:id/pdf', async (c) => {
       await c.env.SHARE_DB.prepare('INSERT INTO recibo_anexos (id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, recibo_id, finalidade) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(anexoId, arquivo.name || `${reciboId}.pdf`, key, 'application/pdf', arquivo.size, c.get('userId') || null, reciboId, 'PDF').run()
     }
     await c.env.SHARE_DB.prepare('UPDATE recibos SET url_recibo = ? WHERE id = ?').bind(pdfUrl, reciboId).run()
+    // Mantém o lançamento vinculado com o número e o PDF do recibo (recibo de colaborador etc.)
+    if (recibo.lancamento_id) {
+      await c.env.SHARE_DB.prepare(`UPDATE lancamentos
+          SET numero_recibo = COALESCE(NULLIF(TRIM(COALESCE(numero_recibo, '')), ''), ?),
+              url_recibo = ?
+        WHERE id = ?`).bind(recibo.numero_recibo ?? null, pdfUrl, recibo.lancamento_id).run()
+    }
     await c.env.SHARE_DB.prepare("UPDATE recibos SET status = 'EMITIDO' WHERE id = ?").bind(reciboId).run()
     // O PDF deixa o recibo pronto para envio, mas não materializa lançamentos.
     // A criação financeira ocorre somente na programação após o e-mail.

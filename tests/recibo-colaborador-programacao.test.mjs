@@ -15,7 +15,7 @@ function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}
       id TEXT PRIMARY KEY, tipo_recibo TEXT, status TEXT, grupo_categoria TEXT,
       categoria_movimentacao_id TEXT, categoria_nome TEXT, data_vencimento TEXT,
       lancamento_id TEXT, valor INTEGER, descricao TEXT, aeronave_id TEXT,
-      url_recibo TEXT, colaborador_id TEXT
+      numero_recibo TEXT, url_recibo TEXT, colaborador_id TEXT
     );
     CREATE TABLE lancamentos (
       id TEXT PRIMARY KEY, status TEXT, tipo_caixa TEXT, fluxo TEXT,
@@ -24,7 +24,8 @@ function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}
       categoria_cliente_id TEXT, categoria_nome TEXT, grupo_categoria TEXT,
       periodicidade TEXT, observacoes TEXT, data_vencimento TEXT,
       subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT,
-      escopo_financeiro TEXT, origem_tipo TEXT, origem_id TEXT
+      escopo_financeiro TEXT, origem_tipo TEXT, origem_id TEXT,
+      numero_recibo TEXT, url_recibo TEXT
     );
     CREATE TABLE contas_apagar (
       id TEXT PRIMARY KEY, data_vencimento TEXT, valor_centavos INTEGER,
@@ -58,13 +59,13 @@ function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}
     INSERT INTO recibos VALUES
       ('recibo-1', 'recibo_colaborador', '${status}', '${grupo}', 'share-cat-aircraft',
        'DESPESAS AERONAVE SHARE', '2026-12-21', 'lancamento-1', 3005,
-       'Envio de documentos', 'aeronave-1', 'https://share-brasil.com/recibos/recibo-1/gerado.pdf',
-       'colaborador-1');
+       'Envio de documentos', 'aeronave-1', 'SHR-001/26',
+       'https://share-brasil.com/recibos/recibo-1/gerado.pdf', 'colaborador-1');
     INSERT INTO lancamentos VALUES
       ('lancamento-1', 'EM_ABERTO', 'SHARE', 'SAIDA', 3005, 'Envio de documentos',
        'aeronave-1', NULL, NULL, 'share-cat-aircraft', NULL,
        'DESPESAS AERONAVE SHARE', 'DESPESAS REEMBOLSÁVEIS', 'ÚNICO', NULL,
-       '2026-12-21', NULL, NULL, NULL, NULL, 'FINANCEIRO', 'DESPESA', 'lancamento-1');
+       '2026-12-21', NULL, NULL, NULL, NULL, 'FINANCEIRO', 'DESPESA', 'lancamento-1', NULL, NULL);
     INSERT INTO contas_apagar VALUES
       ('conta-1', '2026-12-21', 3005, 'share-cat-aircraft', 'DESPESAS AERONAVE SHARE',
        'Envio de documentos', 'aeronave-1', NULL, NULL, 'colaborador-1', 'lancamento-1',
@@ -113,9 +114,10 @@ test('programa recibo de colaborador no caixa Share usando categoria de aeronave
   assert.deepEqual({ ...sqlite.prepare('SELECT data_vencimento, categoria_id, status, escopo_financeiro FROM contas_apagar').get() }, {
     data_vencimento: '2027-01-15', categoria_id: 'share-cat-aircraft', status: 'EM_ABERTO', escopo_financeiro: 'CAIXA_SHARE',
   })
-  assert.deepEqual({ ...sqlite.prepare('SELECT categoria_cliente_id, categoria_share_id, origem_tipo, origem_id, escopo_financeiro FROM lancamentos').get() }, {
+  assert.deepEqual({ ...sqlite.prepare('SELECT categoria_cliente_id, categoria_share_id, origem_tipo, origem_id, escopo_financeiro, numero_recibo, url_recibo FROM lancamentos').get() }, {
     categoria_cliente_id: 'cliente-cat', categoria_share_id: 'share-cat-aircraft',
     origem_tipo: 'RECIBO', origem_id: 'recibo-1', escopo_financeiro: 'CAIXA_SHARE',
+    numero_recibo: 'SHR-001/26', url_recibo: 'https://share-brasil.com/recibos/recibo-1/gerado.pdf',
   })
 })
 

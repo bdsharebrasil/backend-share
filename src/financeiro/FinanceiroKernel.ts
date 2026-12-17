@@ -1447,6 +1447,8 @@ export async function createExpense(
         data_emissao: command.data,
         data_vencimento: command.data_vencimento,
         numero_doc: nullableText(command.numero_doc),
+        numero_recibo: nullableText(command.numero_recibo),
+        url_recibo: nullableText(command.url_recibo),
         pago_diretamente: 0,
         reembolsavel: reembolsavel ? 1 : 0,
         reembolso_quitado: 0,
@@ -3147,6 +3149,9 @@ async function buildReceiptColaborador(
     )
   }
 
+  const receiptMeta = await db.prepare('SELECT numero_recibo, url_recibo FROM recibos WHERE id = ? LIMIT 1')
+    .bind(receiptId).first<{ numero_recibo: string | null; url_recibo: string | null }>()
+
   return createExpense(db, {
     ...command,
     tipo_caixa: 'SHARE',
@@ -3159,6 +3164,8 @@ async function buildReceiptColaborador(
     colaborador_id: input.colaborador_id,
     pago_diretamente: false,
     reembolsavel: false,
+    numero_recibo: receiptMeta?.numero_recibo ?? null,
+    url_recibo: receiptMeta?.url_recibo ?? null,
     idempotency_key: `recibo-colaborador:${receiptId}`,
   }, userId, { internal: true })
 }
