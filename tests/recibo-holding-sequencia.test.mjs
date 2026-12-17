@@ -12,6 +12,7 @@ function banco() {
   CREATE TABLE hold_socios (id TEXT PRIMARY KEY, holding_id TEXT REFERENCES holdings(id));
   CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, socio_id TEXT REFERENCES hold_socios(id), aeronave_id TEXT REFERENCES aeronave(id), percentual_sociedade REAL, cliente_id TEXT, codigo_cliente TEXT);
   CREATE TABLE sequencia_numeros_recibos (id TEXT PRIMARY KEY, cotista_aeronave_id TEXT NOT NULL REFERENCES cotista_aeronave(id), codigo_cliente TEXT NOT NULL, ano TEXT NOT NULL, proximo_numero INTEGER NOT NULL DEFAULT 1, UNIQUE(codigo_cliente,ano));
+  CREATE TABLE sequencia_recibos_share (id TEXT PRIMARY KEY, codigo TEXT, ano TEXT NOT NULL, proximo_numero INTEGER NOT NULL DEFAULT 1, UNIQUE(codigo,ano));
   CREATE TABLE recibos (id TEXT PRIMARY KEY, numero_recibo TEXT UNIQUE, tipo_recibo TEXT, colaborador_id TEXT, aeronave_id TEXT, rateado INTEGER DEFAULT 0,
    pagador_tipo TEXT, pagador_id TEXT, nome_pagador TEXT, documento_pagador TEXT, endereco_pagador TEXT, cidade_pagador TEXT, uf_pagador TEXT,
    valor INTEGER, descricao TEXT, data_emissao TEXT, data_vencimento TEXT, forma_pagamento TEXT, tipo_caixa TEXT,
@@ -91,12 +92,12 @@ for (const codigo of [null,'','   ','---']) test(`holding sem código válido ($
  } finally {sqlite.close()}
 });
 
-for (const [tipo,emitir] of [['recibo_colaborador',emitirReciboColaborador],['recibo_reembolso',emitirReciboReembolso]]) {
- test(`${tipo} também usa a sequência da holding`,async()=>{
+for (const [tipo,emitir,esperado] of [['recibo_colaborador',emitirReciboColaborador,'SHR-001/26'],['recibo_reembolso',emitirReciboReembolso,'REC-DGA001/26']]) {
+ test(`${tipo} usa a sequência correta (${esperado})`,async()=>{
   const {sqlite,db}=banco();
   try {
    const result=await emitir(db,comando({tipo_recibo:tipo}),'usuario');
-   assert.equal(result.numero_recibo,'REC-DGA001/26');
+   assert.equal(result.numero_recibo,esperado);
    const recibo=sqlite.prepare('SELECT holding_id,tipo_caixa FROM recibos WHERE id=?').get(result.recibo_id);
    assert.deepEqual({...recibo},{holding_id:'h1',tipo_caixa:'holding'});
   } finally {sqlite.close()}
