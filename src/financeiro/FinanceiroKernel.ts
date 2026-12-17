@@ -4585,10 +4585,10 @@ export async function reclassificarPagamentoDiretoShare(
       valor_rateado_centavos: pago, percentual_uso: round3((pago / total) * 100),
       status: 'PAGO_DIRETAMENTE', atualizado_em: new Date().toISOString(),
     }, 'id = ?', [rateioId])] : []),
-    ...(lancamento.id ? [db.prepare(`UPDATE lancamentos SET valor_centavos = ?, status = ?, data_pagamento = ?,
-      atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
+    ...(lancamento.id ? [db.prepare(`UPDATE lancamentos SET valor_centavos = ?, status = ?, data_pagamento = ?, registrado_por = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
         valorDireto || lancamento.valor_centavos, valorDireto ? parcelasAbertas ? 'EM_ABERTO' : 'PAGO' : 'CANCELADO',
-        valorDireto && !parcelasAbertas ? ultimaDataDireta : null, origemId,
+        valorDireto && !parcelasAbertas ? ultimaDataDireta : null, registroPor || '', origemId,
+        lancamentoId,
       )] : []),
     ...(atual.envio_id && !parcelasAbertas ? [db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO',
       atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')`).bind(atual.envio_id)] : []),

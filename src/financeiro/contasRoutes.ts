@@ -50,7 +50,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? " LEFT JOIN relatorio_despesa_viagem rv ON rv.id = cr.origem_id AND UPPER(COALESCE(cr.origem_tipo, '')) = 'RELATORIO_DESPESA_VIAGEM'"
     : ''
   const joinsCotista = table === 'contas_areceber'
-    ? ' LEFT JOIN cotista_aeronave ca ON ca.id = COALESCE(cr.cotista_id, l.cotista_aeronave_id) LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id'
+    ? ' LEFT JOIN cotista_aeronave ca ON ca.id = COALESCE(cr.cotista_id) LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id'
     : ''
   const nomeCotista = table === 'contas_areceber'
     ? "COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS cotista_nome"
