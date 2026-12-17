@@ -1,6 +1,6 @@
 import { opcoesCustoEmprestimo, registrarCustoEmprestimo } from './custosEmprestimo'
 import { Hono } from "hono"
-import { loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
+import { FinanceError, loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
 import { selecionarColunaOpcional } from "./schemaSql"
 import { errorResponse } from "./errorResponse"
 import { listar } from "./repositories/d1"
@@ -18,6 +18,215 @@ function normalizarTipoCaixaRecibo(value: unknown, pagadorTipo?: unknown): 'SHAR
   if (tipoPagador === 'EMPRESA') return 'SHARE'
   if (tipoPagador === 'HOLDING') return 'HOLDING'
   return 'CLIENTE'
+}
+
+function dataIsoValida(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const date = new Date(`${value}T00:00:00.000Z`)
+  return !Number.isNaN(date.valueOf()) && date.toISOString().slice(0, 10) === value
+}
+
+async function programarReciboColaborador(
+  db: D1Database,
+  receipt: Record<string, unknown>,
+  body: Record<string, unknown>,
+  userId: string | null,
+  fornecedorSolicitado: { id: string; nome: string | null } | null,
+): Promise<Record<string, unknown>> {
+  const grupoRecibo = String(receipt.grupo_categoria ?? '').trim().toUpperCase()
+  const despesaEmpresa = grupoRecibo === 'DESPESAS EMPRESA'
+  if (!despesaEmpresa && grupoRecibo !== 'DESPESAS REEMBOLSÁVEIS') {
+    throw new FinanceError('Natureza da despesa do recibo inválida', 'natureza_despesa_recibo_invalida')
+  }
+
+  const dataVencimento = String(body.data_vencimento ?? receipt.data_vencimento ?? '').trim()
+  if (!dataIsoValida(dataVencimento)) {
+    throw new FinanceError('Data de vencimento inválida', 'data_vencimento_invalida')
+  }
+
+  const categoriaId = String(body.categoria_id ?? receipt.categoria_movimentacao_id ?? '').trim()
+  if (!categoriaId) throw new FinanceError('Categoria obrigatória', 'categoria_obrigatoria')
+  const categoriaCompartilhada = despesaEmpresa
+    ? await db.prepare(`
+        SELECT id, nome, grupo_categoria, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4
+          FROM categoria_movimentacao_share WHERE id = ? LIMIT 1
+      `).bind(categoriaId).first<Record<string, unknown>>()
+    : null
+  const categoriaCliente = despesaEmpresa
+    ? null
+    : await db.prepare(`
+        SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4
+          FROM categoria_movimentacao_cliente WHERE id = ? LIMIT 1
+      `).bind(categoriaId).first<Record<string, unknown>>()
+  if (despesaEmpresa && !categoriaCompartilhada) {
+    throw new FinanceError('Categoria Share não encontrada', 'categoria_share_nao_encontrada')
+  }
+  if (!despesaEmpresa && !categoriaCliente) {
+    throw new FinanceError('Categoria de cliente não encontrada', 'categoria_cliente_nao_encontrada')
+  }
+  const categoriaShare = categoriaCompartilhada ?? await db.prepare(`
+    SELECT id, nome, grupo_categoria
+      FROM categoria_movimentacao_share
+     WHERE categoria_cliente_id = ?
+     ORDER BY id
+     LIMIT 1
+  `).bind(categoriaId).first<Record<string, unknown>>()
+  if (!categoriaShare) {
+    throw new FinanceError('Categoria cliente não possui categoria Share vinculada', 'categoria_share_vinculada_nao_encontrada')
+  }
+  if (!String(categoriaShare.nome ?? '').trim() || !String(categoriaShare.grupo_categoria ?? '').trim()) {
+    throw new FinanceError('Categoria Share incompleta', 'categoria_share_invalida')
+  }
+
+  const camposSubcategoria = ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4'] as const
+  const subcategoriasInformadas = [...new Set(
+    camposSubcategoria
+      .map((campo) => String(body[campo] ?? '').trim())
+      .filter(Boolean),
+  )]
+  if (subcategoriasInformadas.length > 1) {
+    throw new FinanceError('Subcategorias inconsistentes', 'subcategorias_inconsistentes')
+  }
+  const subcategoriasPayload: Record<(typeof camposSubcategoria)[number], string | null> = {
+    subcategoria_1: null,
+    subcategoria_2: null,
+    subcategoria_3: null,
+    subcategoria_4: null,
+  }
+  const subcategoriaSelecionada = subcategoriasInformadas[0]
+  if (subcategoriaSelecionada && !despesaEmpresa) {
+    const correspondencias = camposSubcategoria.filter(
+      (campo) => String(categoriaCliente?.[campo] ?? '').trim() === subcategoriaSelecionada,
+    )
+    if (correspondencias.length !== 1) {
+      throw new FinanceError('Subcategoria de cliente inválida', 'subcategoria_cliente_invalida')
+    }
+    const campo = correspondencias[0]
+    subcategoriasPayload[campo] = String(categoriaCliente?.[campo]).trim()
+  }
+
+  const lancamentoId = String(receipt.lancamento_id ?? '').trim()
+  if (!lancamentoId) {
+    throw new FinanceError('Lançamento do recibo não encontrado', 'lancamento_do_recibo_nao_encontrado', 409)
+  }
+  const lancamento = await db.prepare(`
+    SELECT id, status, tipo_caixa, fluxo, valor_centavos, descricao, aeronave_id,
+           fornecedores_favoritos_id, fornecedor_nome, categoria_share_id,
+           periodicidade, observacoes
+      FROM lancamentos WHERE id = ? LIMIT 1
+  `).bind(lancamentoId).first<Record<string, unknown>>()
+  if (!lancamento || String(lancamento.tipo_caixa).toUpperCase() !== 'SHARE' || String(lancamento.fluxo).toUpperCase() !== 'SAIDA') {
+    throw new FinanceError('Lançamento Share do recibo não encontrado', 'lancamento_share_do_recibo_nao_encontrado', 409)
+  }
+  if (String(lancamento.status).toUpperCase() !== 'EM_ABERTO') {
+    throw new FinanceError('A despesa do recibo não está em aberto', 'despesa_recibo_nao_esta_em_aberto', 409)
+  }
+
+  const contaAtiva = await db.prepare(`
+    SELECT id, status, fornecedor_id
+      FROM contas_apagar
+     WHERE lancamentos_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
+     LIMIT 1
+  `).bind(lancamentoId).first<Record<string, unknown>>()
+  if (contaAtiva && String(contaAtiva.status).toUpperCase() !== 'EM_ABERTO') {
+    throw new FinanceError('A conta a pagar do recibo não está em aberto', 'conta_recibo_nao_esta_em_aberto', 409)
+  }
+  if (!contaAtiva) {
+    const contaCancelada = await db.prepare(`
+      SELECT id FROM contas_apagar
+       WHERE lancamentos_id = ? AND UPPER(COALESCE(status, '')) = 'CANCELADO'
+       LIMIT 1
+    `).bind(lancamentoId).first()
+    if (contaCancelada) {
+      throw new FinanceError('A conta cancelada exige conciliação antes de programar novamente', 'conta_recibo_cancelada', 409)
+    }
+  }
+
+  const fornecedorFavorito = fornecedorSolicitado
+    ? await db.prepare('SELECT id FROM fornecedores_favoritos WHERE id = ? LIMIT 1')
+      .bind(fornecedorSolicitado.id).first<{ id: string }>()
+    : null
+  const fornecedorFavoritoPorNome = fornecedorFavorito ?? (fornecedorSolicitado?.nome
+    ? await db.prepare(`SELECT id FROM fornecedores_favoritos
+        WHERE lower(trim(COALESCE(nome_completo, ''))) = lower(trim(?1))
+           OR lower(trim(COALESCE(apelido, ''))) = lower(trim(?1))
+        LIMIT 1`).bind(fornecedorSolicitado.nome).first<{ id: string }>()
+    : null)
+  const fornecedorIdConta = fornecedorFavoritoPorNome?.id
+    ?? contaAtiva?.fornecedor_id
+    ?? lancamento.fornecedores_favoritos_id
+    ?? null
+  const fornecedorNome = fornecedorSolicitado?.nome ?? lancamento.fornecedor_nome ?? null
+  const valorCentavos = Number(lancamento.valor_centavos ?? receipt.valor)
+  if (!Number.isInteger(valorCentavos) || valorCentavos <= 0) {
+    throw new FinanceError('Valor do recibo inválido para programação', 'valor_recibo_invalido')
+  }
+
+  const contaPagarId = String(contaAtiva?.id ?? crypto.randomUUID())
+  const boletoUrl = String(body.boleto_url ?? '').trim() || null
+  const aeronaveId = String(body.aeronave_id ?? lancamento.aeronave_id ?? receipt.aeronave_id ?? '').trim() || null
+  const categoriaNomeRecibo = String((categoriaCompartilhada ?? categoriaCliente)?.nome ?? '').trim()
+  const categoriaNomeShare = String(categoriaShare.nome ?? '').trim()
+  const grupoCategoriaShare = String(categoriaShare.grupo_categoria ?? '').trim()
+  const categoriaClienteId = despesaEmpresa ? null : categoriaId
+  const contaStatement = contaAtiva
+    ? db.prepare(`UPDATE contas_apagar
+        SET data_vencimento = ?, valor_centavos = ?, categoria_id = ?, categoria_nome = ?,
+            descricao = ?, aeronave_id = ?, fornecedor_id = ?, colaborador_id = ?,
+            boleto_url = COALESCE(?, boleto_url), cotista_id = NULL,
+            origem_tipo = 'RECIBO', escopo_financeiro = 'CAIXA_SHARE'
+        WHERE id = ? AND UPPER(COALESCE(status, '')) = 'EM_ABERTO'`)
+      .bind(dataVencimento, valorCentavos, categoriaShare.id, categoriaNomeShare,
+        lancamento.descricao ?? receipt.descricao, aeronaveId, fornecedorIdConta,
+        receipt.colaborador_id ?? null, boletoUrl, contaPagarId)
+    : db.prepare(`INSERT INTO contas_apagar
+        (id, data_vencimento, valor_centavos, categoria_id, categoria_nome, descricao,
+         aeronave_id, fornecedor_id, cotista_id, colaborador_id, lancamentos_id,
+         boleto_url, criado_por, origem_tipo, idempotency_key, status, escopo_financeiro)
+        SELECT ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, 'RECIBO', ?, 'EM_ABERTO', 'CAIXA_SHARE'
+         WHERE NOT EXISTS (
+           SELECT 1 FROM contas_apagar
+            WHERE lancamentos_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
+         )`)
+      .bind(contaPagarId, dataVencimento, valorCentavos, categoriaShare.id, categoriaNomeShare,
+        lancamento.descricao ?? receipt.descricao, aeronaveId, fornecedorIdConta,
+        receipt.colaborador_id ?? null, lancamentoId, boletoUrl, userId,
+        `recibo:${receipt.id}`, lancamentoId)
+  const existeContaEmAberto = `EXISTS (SELECT 1 FROM contas_apagar WHERE id = ? AND UPPER(COALESCE(status, '')) = 'EM_ABERTO')`
+  await db.batch([
+    contaStatement,
+    db.prepare(`UPDATE lancamentos
+        SET data_vencimento = ?, categoria_share_id = ?, categoria_cliente_id = ?,
+            categoria_nome = ?, grupo_categoria = ?, subcategoria_1 = ?,
+            subcategoria_2 = ?, subcategoria_3 = ?, subcategoria_4 = ?,
+            fornecedores_favoritos_id = ?, fornecedor_nome = ?, periodicidade = ?,
+            observacoes = ?, escopo_financeiro = 'CAIXA_SHARE',
+            origem_tipo = 'RECIBO', origem_id = ?
+        WHERE id = ? AND ${existeContaEmAberto}`)
+      .bind(dataVencimento, categoriaShare.id, categoriaClienteId, categoriaNomeShare,
+        grupoCategoriaShare, subcategoriasPayload.subcategoria_1, subcategoriasPayload.subcategoria_2,
+        subcategoriasPayload.subcategoria_3, subcategoriasPayload.subcategoria_4, fornecedorIdConta,
+        fornecedorNome, body.periodicidade ?? lancamento.periodicidade ?? null,
+        body.observacoes ?? lancamento.observacoes ?? null, receipt.id, lancamentoId, contaPagarId),
+    db.prepare(`UPDATE recibos
+        SET data_vencimento = ?, categoria_movimentacao_id = ?, categoria_nome = ?
+        WHERE id = ? AND ${existeContaEmAberto}`)
+    .bind(dataVencimento, categoriaId, categoriaNomeRecibo, receipt.id, contaPagarId),
+  ])
+  const contaFinal = await db.prepare(`
+    SELECT id, status FROM contas_apagar
+     WHERE lancamentos_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
+     LIMIT 1
+  `).bind(lancamentoId).first<{ id: string; status: string }>()
+  if (!contaFinal || String(contaFinal.status).toUpperCase() !== 'EM_ABERTO') {
+    throw new FinanceError('A conta a pagar não permaneceu em aberto', 'conta_recibo_nao_esta_em_aberto', 409)
+  }
+  return {
+    ok: true,
+    conta_pagar_id: contaFinal.id,
+    rateio_ids: [],
+    idempotent: Boolean(contaAtiva),
+  }
 }
 
 function storage(c: any): R2Bucket | undefined { return c.env.SHARE_FILES || c.env.FILES }
@@ -336,7 +545,16 @@ recibosRoutes.post('/recibos/:id/programar-contas-apagar', async (c) => {
     const body = await c.req.json<Record<string, unknown>>()
     const receiptInicial = await c.env.SHARE_DB.prepare('SELECT * FROM recibos WHERE id = ?').bind(reciboId).first<Record<string, unknown>>()
     if (!receiptInicial) return c.json({ error: 'recibo_nao_encontrado' }, 404)
-    if (String(receiptInicial.status).toUpperCase() !== 'EMAIL_ENVIADO') return c.json({ error: 'recibo_precisa_ser_enviado_por_email' }, 409)
+    const statusRecibo = String(receiptInicial.status).toUpperCase()
+    const colaboradorSemEmail = receiptInicial.tipo_recibo === 'recibo_colaborador'
+    const statusProgramavel = colaboradorSemEmail
+      ? ['EMITIDO', 'EMAIL_ENVIADO'].includes(statusRecibo)
+      : statusRecibo === 'EMAIL_ENVIADO'
+    if (!statusProgramavel) {
+      return c.json({
+        error: colaboradorSemEmail ? 'recibo_precisa_estar_emitido' : 'recibo_precisa_ser_enviado_por_email',
+      }, 409)
+    }
     if (receiptInicial.holding_id) {
       const result = await programarReciboHolding(c.env.SHARE_DB, receiptInicial, c.get('userId') || null)
       return c.json({ ok: true, ...result }, result.idempotent ? 200 : 201)
@@ -350,6 +568,16 @@ recibosRoutes.post('/recibos/:id/programar-contas-apagar', async (c) => {
       : null
     if (fornecedorIdSolicitado && !fornecedorSolicitado) return c.json({ error: 'fornecedor_nao_encontrado' }, 400)
     if (!fornecedorIdSolicitado && String(body.fornecedor_nome ?? '').trim()) return c.json({ error: 'fornecedor_precisa_ser_selecionado_da_lista' }, 400)
+    if (receiptInicial.tipo_recibo === 'recibo_colaborador') {
+      const result = await programarReciboColaborador(
+        c.env.SHARE_DB,
+        receiptInicial,
+        body,
+        c.get('userId') || null,
+        fornecedorSolicitado,
+      )
+      return c.json(result, result.idempotent ? 200 : 201)
+    }
     const camposSubcategoria = ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4'] as const
     const categoriaId = String(body.categoria_id ?? receiptInicial.categoria_movimentacao_id ?? '').trim()
     const categoriaCliente = categoriaId
