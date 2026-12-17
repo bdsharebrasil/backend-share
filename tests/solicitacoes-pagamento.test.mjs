@@ -46,6 +46,10 @@ test("reembolsos incluem campos do lançamento e resolvem categoria, cotista e n
   assert.match(rota, /solicitacoes_reserva_voo voo ON voo\.id = l\.numero_voo/);
 });
 
+test("fila de reembolso colaborador inclui contas a pagar geradas por recibo de colaborador", () => {
+  assert.match(rota, /UPPER\(COALESCE\(cp\.origem_tipo, ''\)\) IN \('RELATORIO_DESPESA_VIAGEM', 'RECIBO'\)/);
+});
+
 test("edição do lançamento aceita recibo e sincroniza o valor da conta a pagar", () => {
   assert.match(source, /const camposLegados = \[[^\]]*'numero_recibo'/);
   assert.match(source, /UPDATE contas_apagar SET valor_centavos = \? WHERE lancamentos_id = \?/);

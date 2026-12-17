@@ -186,7 +186,7 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
         LEFT JOIN aeronave a ON a.id = cp.aeronave_id
         LEFT JOIN user_profiles u ON u.id = cp.colaborador_id
         WHERE (COALESCE(l.reembolsavel, 0) = 1
-          OR UPPER(COALESCE(cp.origem_tipo, '')) = 'RELATORIO_DESPESA_VIAGEM'
+          OR UPPER(COALESCE(cp.origem_tipo, '')) IN ('RELATORIO_DESPESA_VIAGEM', 'RECIBO')
           OR UPPER(COALESCE(cp.categoria_nome, '')) LIKE '%REEMBOLS%')
           AND NULLIF(TRIM(cp.colaborador_id), '') IS NOT NULL
           AND UPPER(cp.status) NOT IN ('PAGO', 'CANCELADO')
