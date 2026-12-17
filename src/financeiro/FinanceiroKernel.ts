@@ -4016,7 +4016,7 @@ async function issueReceiptInternal(
   // Recibos da holding usam exclusivamente o cadastro dela, nunca código de sócio ou do payload.
   const codigo = input.holding_id ? codigoHolding : text(body.codigo_cliente) || codigoCotista || 'SHARE'
   const ano = input.data_emissao.slice(0, 4)
-  const numero = existingReceiptId ? text(body.numero_recibo) : await allocateReceiptNumber(db, cotistaId, codigo, ano)
+  const numero = existingReceiptId ? text(body.numero_recibo) : await allocateReceiptNumber(db, cotistaId, codigo, ano, input.tipo_recibo ?? 'recibo_reembolso')
   if (!numero) throw new FinanceError('Número do recibo não encontrado', 'numero_recibo_ausente', 500)
   let financeiroCriado: Row | null = null
   try {

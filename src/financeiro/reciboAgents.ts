@@ -90,17 +90,19 @@ export function receiptStatusIsValid(status: string): boolean {
   return (RECEIPT_STATUSES as readonly string[]).includes(status)
 }
 
-export async function allocateReceiptNumber(db: D1Database, cotistaId: string | null, codigo: string, ano: string): Promise<string> {
+export async function allocateReceiptNumber(db: D1Database, cotistaId: string | null, codigo: string, ano: string, tipoRecibo: string): Promise<string> {
   const codigoCliente = String(codigo || 'SHARE').trim().toUpperCase().replace(/[^A-Z0-9]/g, '') || 'SHARE'
   const anoCompleto = String(ano)
-  const row = await db.prepare(`
-    INSERT INTO sequencia_numeros_recibos (id, cotista_aeronave_id, codigo_cliente, ano, proximo_numero)
-    VALUES (?1, ?2, ?3, ?4, 2)
-    ON CONFLICT(codigo_cliente, ano) DO UPDATE SET
-      proximo_numero = sequencia_numeros_recibos.proximo_numero + 1,
-      cotista_aeronave_id = COALESCE(excluded.cotista_aeronave_id, sequencia_numeros_recibos.cotista_aeronave_id)
-    RETURNING proximo_numero - 1 AS numero
-  `).bind(crypto.randomUUID(), cotistaId, codigoCliente, anoCompleto).first<{ numero: number }>()
+
+  // Para recibo de colaborador, usar tabela sequencia_recibos_share (sem cotista exigido)
+  if (tipoRecibo === 'recibo_colaborador') {
+    const row = await db.prepare(`\n      INSERT INTO sequencia_recibos_share (id, codigo, ano, proximo_numero)\n      VALUES (?1, ?2, ?3, 2)\n      ON CONFLICT(codigo, ano) DO UPDATE SET\n        proximo_numero = sequencia_recibos_share.proximo_numero + 1\n      RETURNING proximo_numero - 1 AS numero\n    `).bind(crypto.randomUUID(), codigoCliente, anoCompleto).first<{ numero: number }>()
+    if (!row) throw new Error('falha_ao_gerar_sequencia_recibos_share')
+    return `SHR-${String(row.numero).padStart(3, '0')}/${anoCompleto.slice(-2)}`
+  }
+
+  // Para outros tipos (reembolso, pagamento, saída), usar tabela original que exige cotista
+  const row = await db.prepare(`\n    INSERT INTO sequencia_numeros_recibos (id, cotista_aeronave_id, codigo_cliente, ano, proximo_numero)\n    VALUES (?1, ?2, ?3, ?4, 2)\n    ON CONFLICT(codigo_cliente, ano) DO UPDATE SET\n      proximo_numero = sequencia_numeros_recibos.proximo_numero + 1,\n      cotista_aeronave_id = COALESCE(excluded.cotista_aeronave_id, sequencia_numeros_recibos.cotista_aeronave_id)\n    RETURNING proximo_numero - 1 AS numero\n  `).bind(crypto.randomUUID(), cotistaId, codigoCliente, anoCompleto).first<{ numero: number }>()
   if (!row) throw new Error('falha_ao_gerar_sequencia_numeros_recibos')
   return `REC-${codigoCliente}${String(row.numero).padStart(3, '0')}/${anoCompleto.slice(-2)}`
 }
