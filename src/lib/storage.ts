@@ -9,6 +9,12 @@ export function shareBrasilBucket(c: StorageContext): R2Bucket {
   return c.env.SHARE_FILES || c.env.FILES
 }
 
+export async function getShareBrasilObject(bucket: R2Bucket, key: string): Promise<R2ObjectBody | null> {
+  const object = await bucket.get(key)
+  if (object || !key.startsWith('share/nf-boletos-clients/')) return object
+  return bucket.get(key.slice('share/'.length))
+}
+
 export function shareBrasilFileName(name: string): string {
   return name.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 180)
 }

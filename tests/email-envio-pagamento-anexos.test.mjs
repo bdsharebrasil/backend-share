@@ -2,8 +2,10 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { selecionarAnexosEnvioPagamento } from "../src/financeiro/paymentEmailAttachments.ts";
+import { getShareBrasilObject } from "../src/lib/storage.ts";
 
 const source = await readFile(new URL("../src/routes/emailsRoutes.ts", import.meta.url), "utf8");
+const uploadSource = await readFile(new URL("../src/financeiro/enviosPagamentoRoutes.ts", import.meta.url), "utf8");
 
 test("resolve anexos por UUID a partir do envio persistido no rascunho", () => {
   const anexosSalvos = JSON.stringify([
@@ -31,9 +33,46 @@ test("mantém anexos com escopo quando o email não é individualizado por cotis
 test("o envio falha se um UUID selecionado não existir no envio ou não estiver acessível no R2", () => {
   assert.match(source, /anexo_envio_despesa_nao_encontrado/);
   assert.match(source, /anexo_envio_despesa_indisponivel/);
-  assert.match(source, /share\/nf-boletos-clients\//);
+  assert.match(source, /(?:share\\\/)?nf-boletos-clients/);
+  assert.match(source, /getShareBrasilObject\(bucket, caminho\)/);
   assert.match(source, /anexo\.storage_key \|\| anexo\.url/);
   assert.match(source, /anexo_envio_despesa_invalido/);
   assert.match(source, /attachments: \[\.\.\.logoInline, \.\.\.anexos\]/);
   assert.match(source, /JSON\.stringify\(anexosDetalhes\), anexos\.length/);
+});
+
+test("novos uploads usam a raiz do bucket share, sem repetir o prefixo share/", () => {
+  assert.match(uploadSource, /const key = `nf-boletos-clients\/\$\{userId\}\//);
+  assert.match(uploadSource, /getShareBrasilObject\(bucket, key\)/);
+});
+
+test("uma chave antiga share/nf-boletos-clients é resolvida após migração para a raiz", async () => {
+  const tentativas = [];
+  const objetoRaiz = { key: "nf-boletos-clients/u/arquivo.pdf" };
+  const bucket = {
+    async get(key) {
+      tentativas.push(key);
+      return key === objetoRaiz.key ? objetoRaiz : null;
+    },
+  };
+
+  const objeto = await getShareBrasilObject(bucket, `share/${objetoRaiz.key}`);
+
+  assert.equal(objeto, objetoRaiz);
+  assert.deepEqual(tentativas, [`share/${objetoRaiz.key}`, objetoRaiz.key]);
+});
+
+test("uma chave legada ainda é usada quando o objeto continua no caminho original", async () => {
+  const chave = "share/nf-boletos-clients/u/arquivo.pdf";
+  const objetoLegado = { key: chave };
+  const tentativas = [];
+  const bucket = {
+    async get(key) {
+      tentativas.push(key);
+      return key === chave ? objetoLegado : null;
+    },
+  };
+
+  assert.equal(await getShareBrasilObject(bucket, chave), objetoLegado);
+  assert.deepEqual(tentativas, [chave]);
 });

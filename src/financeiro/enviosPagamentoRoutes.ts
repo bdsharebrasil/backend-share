@@ -7,6 +7,7 @@ import { convertPaymentRequest, createPaymentRequest, findMatchingClientRateios,
 import { mensagemFinanceiraStatements } from "./financeiroNotifications"
 import { errorResponse } from "./errorResponse"
 import { usuarioPodeGerenciarFinanceiro } from "./financeiroAuth"
+import { getShareBrasilObject } from '../lib/storage'
 
 type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES?: R2Bucket; R2_PUBLIC_URL?: string }
 type Variables = { userId: string | null }
@@ -282,7 +283,7 @@ enviosPagamentoRoutes.post('/envios-pagamento/anexos', async (c) => {
   if (!bucket) return c.json({ error: 'storage_nao_configurado' }, 503)
   const userId = c.get('userId') || 'interno'
   const safeName = arquivo.name.replace(/[^a-zA-Z0-9._-]/g, '_')
-  const key = `share/nf-boletos-clients/${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`
+  const key = `nf-boletos-clients/${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`
   await bucket.put(key, await arquivo.arrayBuffer(), { httpMetadata: { contentType: arquivo.type || 'application/octet-stream' } })
   const publicUrl = c.env.R2_PUBLIC_URL ? `${c.env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}` : `${new URL(c.req.url).origin}/api/financeiro/envios-pagamento/anexos/arquivo?key=${encodeURIComponent(key)}`
   return c.json({ key, url: publicUrl }, 201)
@@ -290,8 +291,8 @@ enviosPagamentoRoutes.post('/envios-pagamento/anexos', async (c) => {
 enviosPagamentoRoutes.get('/envios-pagamento/anexos/arquivo', async (c) => {
   const key = c.req.query('key')
   const bucket = c.env.SHARE_FILES || c.env.FILES
-  if (!key || !bucket || !key.startsWith('share/nf-boletos-clients/')) return c.notFound()
-  const object = await bucket.get(key)
+  if (!key || !bucket || !/^(?:share\/)?nf-boletos-clients\//.test(key)) return c.notFound()
+  const object = await getShareBrasilObject(bucket, key)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': object.httpMetadata?.contentType || 'application/octet-stream', 'Content-Disposition': 'inline' } })
 })

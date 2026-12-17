@@ -5,7 +5,7 @@ import { escapeHtml } from '../lib/format'
 import { MAX_ATTACHMENT_TOTAL_SIZE, arrayBufferToBase64, uuid } from '../lib/strings'
 import { validateWorkerSchema } from '../lib/schema'
 import { authenticatedColaborador, checkInternalAuth, extractSupabaseUserId, requireAuthenticatedUser, shareBrasilUser } from '../lib/auth'
-import { chaveStorageDeUrl, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
+import { chaveStorageDeUrl, getShareBrasilObject, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
 import { holdingMovementColumn, loadSchema } from '../financeiro/FinanceiroKernel'
 import { selecionarAnexosEnvioPagamento } from '../financeiro/paymentEmailAttachments'
 
@@ -528,9 +528,9 @@ emailRoutes.post('/api/interno/emails', async c => {
       // com o identificador do contexto de upload, embora continuem
       // vinculados à despesa autorizada.
       const caminho = chaveStorageDeUrl(anexo.storage_key || anexo.url || anexo.url_arquivo || anexo.caminho_arquivo)
-      if (!caminho.startsWith('share/nf-boletos-clients/')) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
+      if (!/^(?:share\/)?nf-boletos-clients\//.test(caminho)) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
       const bucket = shareBrasilBucket(c)
-      const object = caminho && bucket ? await bucket.get(caminho) : null
+      const object = caminho && bucket ? await getShareBrasilObject(bucket, caminho) : null
       if (!object) { erroAnexo = `anexo_envio_despesa_indisponivel:${id}`; continue }
       const nomeArquivo = String(anexo.nome_arquivo || anexo.filename || anexo.nome || caminho.split('/').pop() || 'documento-da-despesa')
       anexos.push({ filename: nomeArquivo, content: arrayBufferBase64(await object.arrayBuffer()), content_type: String(anexo.tipo_arquivo || anexo.content_type || object.httpMetadata?.contentType || 'application/octet-stream') })
@@ -615,8 +615,11 @@ emailRoutes.post('/api/interno/emails', async c => {
   for (const arquivo of arquivosPersistidos) {
     const key = String(arquivo?.key || '')
     const filename = String(arquivo?.filename || '')
-    if (!key.startsWith(`share/nf-boletos-clients/${user.id}/`) || !filename) { erroAnexo = 'anexo_persistido_invalido'; continue }
-    const object = await shareBrasilBucket(c)?.get(key)
+    const prefixoAtual = `nf-boletos-clients/${user.id}/`
+    const prefixoLegado = `share/${prefixoAtual}`
+    if (!(key.startsWith(prefixoAtual) || key.startsWith(prefixoLegado)) || !filename) { erroAnexo = 'anexo_persistido_invalido'; continue }
+    const bucket = shareBrasilBucket(c)
+    const object = await getShareBrasilObject(bucket, key)
     if (!object) { erroAnexo = `anexo_persistido_indisponivel:${filename}`; continue }
     anexos.push({ filename, content: arrayBufferBase64(await object.arrayBuffer()), content_type: String(arquivo?.content_type || object.httpMetadata?.contentType || 'application/octet-stream') })
   }
