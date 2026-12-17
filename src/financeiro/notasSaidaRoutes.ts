@@ -354,7 +354,7 @@ notasSaidaRoutes.post('/notas-saida/anexos', async (c) => {
     const documentoId = String(form.documento_id ?? '').trim() || crypto.randomUUID()
     const prefixo = origem === 'recibo_saida' ? 'recibo_saida' : origem === 'lancamento' ? 'lancamento' : 'nota_fiscal_saida'
     const id = crypto.randomUUID()
-    const key = `share/${prefixo}/${documentoId}/${id}-${arquivo.name}`
+    const key = `${prefixo}/${documentoId}/${id}-${arquivo.name}`
     await bucket.put(key, conteudoPdf ?? await arquivo.arrayBuffer(), { httpMetadata: { contentType: arquivo.type || 'application/octet-stream' } })
     const publicBase = String(c.env.R2_PUBLIC_URL ?? '').trim().replace(/\/+$/, '')
     const url = origem !== 'lancamento' && publicBase

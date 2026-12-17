@@ -10,9 +10,14 @@ export function shareBrasilBucket(c: StorageContext): R2Bucket {
 }
 
 export async function getShareBrasilObject(bucket: R2Bucket, key: string): Promise<R2ObjectBody | null> {
-  const object = await bucket.get(key)
-  if (object || !key.startsWith('share/nf-boletos-clients/')) return object
-  return bucket.get(key.slice('share/'.length))
+  const limpa = String(key || '').replace(/^\/+/, '')
+  if (!limpa) return null
+  const object = await bucket.get(limpa)
+  if (object) return object
+  // No bucket `share`, a chave correta não repete a pasta `share/`.
+  // Chaves legadas gravadas como `share/...` (ou o contrário) ainda são aceitas.
+  const alternativa = limpa.startsWith('share/') ? limpa.slice('share/'.length) : `share/${limpa}`
+  return alternativa ? bucket.get(alternativa) : null
 }
 
 export function shareBrasilFileName(name: string): string {

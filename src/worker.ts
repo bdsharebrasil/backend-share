@@ -61,7 +61,7 @@ import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento, remarcarHorarioAgendamento } from './lib/schedule'
 import { AGENDAMENTO_SOBREPOE_PERIODO_SQL } from './lib/agendamentoPeriodoSql'
 import { checkRateLimit, clientIp } from './lib/cache'
-import { normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
+import { getShareBrasilObject, normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
 import { nextPortalFlightSequence } from './lib/flightSequence'
 import { uuid, arrayBufferToBase64 } from './lib/strings'
 import { prepararFechamentoMensal } from './lib/pontoServico'
@@ -1774,7 +1774,7 @@ app.get('/api/interno/planos-voo/:id/pdf', async c => {
   const payload = JSON.parse(plan.payload_json || '{}')
   const key = payload?.pdf?.key
   if (!key) return c.notFound()
-  const object = await shareBrasilBucket(c).get(key)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), key)
   if (!object) return c.notFound()
   const headers = new Headers()
   object.writeHttpMetadata(headers)
@@ -2458,7 +2458,7 @@ app.get('/api/sharebrasil/ponto/anexos/:id/arquivo', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome_arquivo, tipo_arquivo FROM lancamento_ponto_anexos WHERE id = ?1 AND user_id = ?2').bind(c.req.param('id'), user.id).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string | null }>()
   if (!row) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.caminho_arquivo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome_arquivo)}"` } })
 })
@@ -2512,7 +2512,7 @@ app.get('/api/sharebrasil/documentos/:id/arquivo', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome, tipo_arquivo FROM documentos_internos WHERE id = ?1').bind(c.req.param('id')).first<{ caminho_arquivo: string; nome: string; tipo_arquivo: string }>()
   if (!row) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.caminho_arquivo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo, 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome)}"` } })
 })
@@ -3033,7 +3033,7 @@ app.get('/api/sharebrasil/clientes/:id/logo/arquivo', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT url_logo FROM cliente WHERE id = ?1').bind(c.req.param('id')).first<{ url_logo: string | null }>()
   if (!row?.url_logo) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.url_logo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.url_logo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': 'image/*', 'Cache-Control': 'private, max-age=300' } })
 })
@@ -3063,7 +3063,7 @@ async function downloadDocumentoCotista(c: Context<{ Bindings: Bindings }>) {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome_arquivo, tipo_arquivo FROM documentos_cotista WHERE id = ?1').bind(c.req.param('id')).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string }>()
   if (!row) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.caminho_arquivo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo, 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome_arquivo)}"` } })
 }
@@ -3099,7 +3099,7 @@ app.get('/api/sharebrasil/socios/documentos/:id/arquivo', async c => {
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
   const row = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome_arquivo, tipo_arquivo FROM documentos_socio WHERE id = ?1').bind(c.req.param('id')).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string }>()
   if (!row) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.caminho_arquivo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo, 'Content-Disposition': `attachment; filename="${shareBrasilFileName(row.nome_arquivo)}"` } })
 })
@@ -4157,7 +4157,7 @@ app.get('/api/sharebrasil/centro-treinamento/materiais/:id/arquivo', async c => 
   await ensureTrainingTables(c)
   const row = await c.env.SHARE_DB.prepare('SELECT arquivo_url, tipo_arquivo, titulo FROM manual_tutoriais WHERE id = ?1').bind(c.req.param('id')).first<{ arquivo_url: string | null; tipo_arquivo: string | null; titulo: string }>()
   if (!row?.arquivo_url) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.arquivo_url)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.arquivo_url)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': row.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(row.titulo)}"`, 'Cache-Control': 'private, max-age=3600' } })
 })
@@ -5533,7 +5533,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id/anexos-tripulante/:anexoI
       FROM relatorio_despesa_viagem_anexos WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2`)
       .bind(c.req.param('anexoId'), idRelatorio).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string | null }>()
     if (!anexo) return c.notFound()
-    const objeto = await shareBrasilBucket(c).get(anexo.caminho_arquivo)
+    const objeto = await getShareBrasilObject(shareBrasilBucket(c), anexo.caminho_arquivo)
     if (!objeto) return c.notFound()
     return new Response(objeto.body, { headers: { 'Content-Type': anexo.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(anexo.nome_arquivo)}"` } })
   } catch (error: any) {
@@ -5695,7 +5695,7 @@ app.get('/api/public/relatorios-despesa-viagem/aprovacao/:token/pdf', async c =>
         AND (r.token_aprovacao_tripulante_1 = ?1 OR r.token_aprovacao_tripulante_2 = ?1)
       LIMIT 1`).bind(token).first<{ pdf_path: string; numero_relatorio: string | null }>()
     if (!row?.pdf_path) return c.notFound()
-    const object = await shareBrasilBucket(c).get(row.pdf_path)
+    const object = await getShareBrasilObject(shareBrasilBucket(c), row.pdf_path)
     if (!object) return c.notFound()
     return new Response(object.body, {
       headers: {
@@ -5717,7 +5717,7 @@ app.get('/api/public/relatorios-despesa-viagem/aprovacao/:token/comprovantes/:an
       FROM relatorio_despesa_viagem_anexos a JOIN relatorio_despesa_viagem r ON r.id = a.relatorio_despesa_viagem_id
       WHERE a.id = ?1 AND (r.token_aprovacao_tripulante_1 = ?2 OR r.token_aprovacao_tripulante_2 = ?2)`).bind(c.req.param('anexoId'), token).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string | null }>()
     if (!anexo) return c.notFound()
-    const object = await shareBrasilBucket(c).get(anexo.caminho_arquivo)
+    const object = await getShareBrasilObject(shareBrasilBucket(c), anexo.caminho_arquivo)
     if (!object) return c.notFound()
     return new Response(object.body, { headers: { 'Content-Type': anexo.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(anexo.nome_arquivo)}"` } })
   } catch (error: any) {
@@ -6165,7 +6165,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id/anexos/:anexoId/arquivo',
   try {
     const anexo = await c.env.SHARE_DB.prepare('SELECT caminho_arquivo, nome_arquivo, tipo_arquivo FROM relatorio_despesa_viagem_anexos WHERE id = ?1 AND relatorio_despesa_viagem_id = ?2').bind(c.req.param('anexoId'), c.req.param('id')).first<{ caminho_arquivo: string; nome_arquivo: string; tipo_arquivo: string | null }>()
     if (!anexo) return c.notFound()
-    const object = await shareBrasilBucket(c).get(anexo.caminho_arquivo)
+    const object = await getShareBrasilObject(shareBrasilBucket(c), anexo.caminho_arquivo)
     if (!object) return c.notFound()
     return new Response(object.body, { headers: { 'Content-Type': anexo.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(anexo.nome_arquivo)}"` } })
   } catch (error: any) {
@@ -6184,7 +6184,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id/anexos-rejeicao/:anexoId/
     try { const parsed = JSON.parse(String(row.anexos_rejeicao || '[]')); if (Array.isArray(parsed)) anexos = parsed } catch { return c.json({ error: 'anexo_invalido' }, 500) }
     const anexo = anexos.find((item) => item?.id === c.req.param('anexoId'))
     if (!anexo?.caminho_arquivo) return c.notFound()
-    const object = await shareBrasilBucket(c).get(anexo.caminho_arquivo)
+    const object = await getShareBrasilObject(shareBrasilBucket(c), anexo.caminho_arquivo)
     if (!object) return c.notFound()
     return new Response(object.body, { headers: { 'Content-Type': anexo.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(anexo.nome_arquivo || 'anexo-rejeicao')}"`, 'Cache-Control': 'private, no-store' } })
   } catch (error: any) {
@@ -6228,7 +6228,7 @@ app.get('/api/financeiro/relatorios-despesa-viagem/:id/pdf', async c => {
     await garantirTabelaRelatorioDespesaViagem(c)
     const row = await c.env.SHARE_DB.prepare('SELECT pdf_path, numero_relatorio FROM relatorio_despesa_viagem WHERE id = ?1').bind(c.req.param('id')).first<{ pdf_path: string | null; numero_relatorio: string }>()
     if (!row?.pdf_path) return c.notFound()
-    const object = await shareBrasilBucket(c).get(row.pdf_path)
+    const object = await getShareBrasilObject(shareBrasilBucket(c), row.pdf_path)
     if (!object) return c.notFound()
     return new Response(object.body, {
       headers: {

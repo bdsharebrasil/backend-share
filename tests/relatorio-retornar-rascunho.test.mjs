@@ -170,7 +170,7 @@ function ambiente(campos = {}) {
       )
         .bind(id)
         .first(),
-    shareBrasilBucket: () => ({ delete: async (p) => apagados.push(p) }),
+    shareBrasilBucket: () => ({ delete: async (p) => apagados.push(p), get: async () => null }), getShareBrasilObject: async () => null,
     statusRelatorioViagem: (v) =>
       String(v || 'rascunho')
         .trim()

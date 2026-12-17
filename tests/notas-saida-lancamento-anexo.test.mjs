@@ -48,7 +48,7 @@ test('aceita e armazena PDF válido como anexo de lançamento, inclusive com nom
 
   assert.equal(response.status, 201, JSON.stringify(body));
   assert.equal(uploads.length, 1);
-  assert.match(uploads[0].key, /^share\/lancamento\/lancamento-1\//);
+  assert.match(uploads[0].key, /^lancamento\/lancamento-1\//);
   assert.match(uploads[0].key, /2 - FGTS 09-2026 - EMPR CONSIGNADO\.PDF$/);
   assert.equal(uploads[0].options.httpMetadata.contentType, 'application/pdf');
   assert.deepEqual(new Uint8Array(uploads[0].value), conteudo);

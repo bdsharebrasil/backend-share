@@ -341,7 +341,7 @@ emailRoutes.get('/api/interno/emails/:id/anexos/:indice', async c => {
   try { detalhes = JSON.parse(row.anexos_detalhes || '[]') } catch { detalhes = [] }
   const detalhe = detalhes[Number(c.req.param('indice'))]
   if (!detalhe?.key) return c.notFound()
-  const object = await shareBrasilBucket(c).get(detalhe.key)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), detalhe.key)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': detalhe.tipo_arquivo || object.httpMetadata?.contentType || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(detalhe.nome_arquivo || 'anexo')}"` } })
 })
@@ -553,7 +553,7 @@ emailRoutes.post('/api/interno/emails', async c => {
       const urls = [row?.url_doc, row?.url_nf, row?.url_boleto, row?.url_demonstrativo].filter(Boolean).map((url) => ({ url: String(url), nome: 'Documento da despesa' }))
       for (const anexo of [...anexosLancamento, ...urls]) {
         const caminho = chaveStorageDeUrl(anexo.url || anexo.url_arquivo || anexo.caminho_arquivo)
-        const object = caminho && shareBrasilBucket(c) ? await shareBrasilBucket(c).get(caminho) : null
+        const object = caminho && shareBrasilBucket(c) ? await getShareBrasilObject(shareBrasilBucket(c), caminho) : null
         if (object) anexos.push({ filename: anexo.nome || anexo.filename || 'documento-da-despesa', content: arrayBufferBase64(await object.arrayBuffer()), content_type: anexo.tipo || anexo.tipo_arquivo || object.httpMetadata?.contentType || 'application/octet-stream' })
       }
       continue
@@ -563,7 +563,7 @@ emailRoutes.post('/api/interno/emails', async c => {
       const urls = [row?.url_doc, row?.url_nf, row?.url_boleto, row?.comprovante_url].filter(Boolean).map((url) => ({ url: String(url), nome: 'Documento da despesa' }))
       for (const anexo of urls) {
         const caminho = chaveStorageDeUrl(anexo.url)
-        const object = caminho && shareBrasilBucket(c) ? await shareBrasilBucket(c).get(caminho) : null
+        const object = caminho && shareBrasilBucket(c) ? await getShareBrasilObject(shareBrasilBucket(c), caminho) : null
         if (object) anexos.push({ filename: caminho.split('/').pop() || 'documento-da-despesa', content: arrayBufferBase64(await object.arrayBuffer()), content_type: object.httpMetadata?.contentType || 'application/octet-stream' })
       }
       continue

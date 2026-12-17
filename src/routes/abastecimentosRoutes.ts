@@ -1,7 +1,7 @@
 import { Context, Hono } from 'hono'
 import { extractSupabaseUserId, requireShareInternal } from '../lib/auth'
 import { validateWorkerSchema } from '../lib/schema'
-import { salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
+import { getShareBrasilObject, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -199,7 +199,7 @@ abastecimentosRoutes.get('/api/interno/abastecimentos/:id/arquivo/:tipo', async 
   if (!tiposArquivo[tipo]) return c.json({ error: 'tipo_arquivo_invalido' }, 400)
   const row = await c.env.SHARE_DB.prepare(`SELECT ${tiposArquivo[tipo]} AS caminho FROM abastecimentos WHERE id = ?`).bind(c.req.param('id')).first<{ caminho: string | null }>()
   if (!row?.caminho) return c.notFound()
-  const object = await shareBrasilBucket(c).get(row.caminho)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.caminho)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': object.httpMetadata?.contentType || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(`${tipo}-${c.req.param('id')}`)}"`, 'Cache-Control': 'private, max-age=3600' } })
 })

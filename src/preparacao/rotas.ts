@@ -2,7 +2,7 @@ import { notifyChecklistAbastecimento } from './notificacoes';
 import { Hono } from 'hono';
 import type { Env } from '../types/env';
 import { authenticatedColaborador, requireFlightOperationAccess, requireFlightCrewOrOperationsWriteAccess } from '../lib/auth';
-import { salvarArquivoShareBrasil, shareBrasilBucket } from '../lib/storage';
+import { getShareBrasilObject, salvarArquivoShareBrasil, shareBrasilBucket } from '../lib/storage';
 import { consultar, gravar, abastecimentosDoVoo } from './servico';
 import { cafeDaManha, SECOES, ESTADOS, TIPOS_SERVICO } from './dominio';
 import { gerarBriefing } from './pdf';
@@ -160,7 +160,7 @@ preparacaoRoutes.post(root+'/anexos',async c=>{
 preparacaoRoutes.get(root+'/anexos/:anexo',async c=>{
  const negado=await acesso(c);if(negado)return negado;
  const row=await c.env.SHARE_DB.prepare('SELECT * FROM preparacao_voo_anexos WHERE id=? AND solicitacao_id=?').bind(c.req.param('anexo'),idVoo(c)).first<any>();if(!row)return c.notFound();
- const f=await shareBrasilBucket(c).get(row.caminho);if(!f)return c.notFound();return new Response(f.body,{headers:{'Content-Type':row.mime,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(row.nome)}`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
+ const f=await getShareBrasilObject(shareBrasilBucket(c), row.caminho);if(!f)return c.notFound();return new Response(f.body,{headers:{'Content-Type':row.mime,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(row.nome)}`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
 });
 preparacaoRoutes.post(root+'/abastecimento-realizado',async c=>{
  const negado=await acesso(c);if(negado)return negado;const u=await usuario(c),s=await estado(c),db=c.env.SHARE_DB;
