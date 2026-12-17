@@ -2,6 +2,7 @@ import { Context, Hono } from 'hono'
 import { shareBrasilUser, type Colaborador } from '../lib/auth'
 import {
   chaveStorageDeUrl,
+  getShareBrasilObject,
   salvarArquivoShareBrasil,
   shareBrasilBucket,
   shareBrasilFileName,
@@ -793,7 +794,7 @@ gestorContratosRoutes.get('/:id/anexos/:anexoId', async (c) => {
     .first<{ nome: string; url: string }>()
   if (!anexo) return c.notFound()
   const key = chaveStorageDeUrl(anexo.url)
-  const objeto = key ? await shareBrasilBucket(c).get(key) : null
+  const objeto = key ? await getShareBrasilObject(shareBrasilBucket(c), key) : null
   if (!objeto) return c.notFound()
   const nomeArquivo = shareBrasilFileName(anexo.nome || 'anexo')
   return new Response(objeto.body, {

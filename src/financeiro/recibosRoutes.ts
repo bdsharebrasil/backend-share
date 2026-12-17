@@ -931,7 +931,7 @@ recibosRoutes.post('/recibos/demonstrativo', async (c) => {
     }
     const id = crypto.randomUUID()
     const safeName = (arquivo.name || 'demonstrativo-rateado.pdf').replace(/[^a-zA-Z0-9._-]/g, '_')
-    const key = `share/recibos/demonstrativos/${reciboId || 'avulso'}-${id}-${safeName}`
+    const key = `recibos/demonstrativos/${reciboId || 'avulso'}-${id}-${safeName}`
     const publicUrl = publicStorageUrl(c, key)
     await bucket.put(key, await arquivo.arrayBuffer(), { httpMetadata: { contentType: 'application/pdf' } })
     await c.env.SHARE_DB.prepare('INSERT INTO recibo_anexos (id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, recibo_id, finalidade) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, arquivo.name || safeName, key, 'application/pdf', arquivo.size, c.get('userId') || null, reciboId, 'DEMONSTRATIVO').run()

@@ -2,7 +2,7 @@ import { Hono, type Context } from 'hono'
 import { caixasDeResposta, inboundPronto, aliasResposta, guardaCaixaAdm, ativo } from '../lib/remetentesEmail'
 import { authenticatedColaborador, type Colaborador } from '../lib/auth'
 import { escapeHtml } from '../lib/format'
-import { shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
+import { getShareBrasilObject, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
 import { uuid } from '../lib/strings'
 
 type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES: R2Bucket; RESEND_API_KEY?: string; RESEND_WEBHOOK_SECRET?: string; EMAIL_FROM?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
@@ -256,4 +256,4 @@ centralEmailRoutes.post('/api/webhooks/resend', async c => {
 
 })
 
-centralEmailRoutes.get('/api/central-email/anexos/:id', async c => { const user = await authenticatedColaborador(c); if (!user) return c.json({ error: 'nao_autorizado' }, 401); const row = await c.env.SHARE_DB.prepare(`SELECT a.*,m.caixa_id FROM central_email_anexos a JOIN central_email_messages m ON m.id=a.mensagem_id WHERE a.id=?`).bind(c.req.param('id')).first<any>(); if (!row || !(await membro(c.env.SHARE_DB,row.caixa_id,user.id,'visualizar'))) return c.notFound(); const object = await shareBrasilBucket(c).get(row.r2_key); if (!object) return c.notFound(); return new Response(object.body,{headers:{'Content-Type':row.mime_type || 'application/octet-stream','Content-Disposition':`inline; filename="${shareBrasilFileName(row.nome_arquivo)}"`,'Cache-Control':'private, max-age=300'}}) })
+centralEmailRoutes.get('/api/central-email/anexos/:id', async c => { const user = await authenticatedColaborador(c); if (!user) return c.json({ error: 'nao_autorizado' }, 401); const row = await c.env.SHARE_DB.prepare(`SELECT a.*,m.caixa_id FROM central_email_anexos a JOIN central_email_messages m ON m.id=a.mensagem_id WHERE a.id=?`).bind(c.req.param('id')).first<any>(); if (!row || !(await membro(c.env.SHARE_DB,row.caixa_id,user.id,'visualizar'))) return c.notFound(); const object = await getShareBrasilObject(shareBrasilBucket(c), row.r2_key); if (!object) return c.notFound(); return new Response(object.body,{headers:{'Content-Type':row.mime_type || 'application/octet-stream','Content-Disposition':`inline; filename="${shareBrasilFileName(row.nome_arquivo)}"`,'Cache-Control':'private, max-age=300'}}) })

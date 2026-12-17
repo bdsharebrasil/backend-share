@@ -9,7 +9,7 @@ import { semSegredos } from '../src/relatorioDespesaViagemResposta.ts'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL } from '../src/financeiro/financeiroAuth.ts'
 import { authenticatedColaborador, getAuthenticatedUserId } from '../src/lib/auth.ts'
 import { validateWorkerSchema } from '../src/lib/schema.ts'
-import { shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../src/lib/storage.ts'
+import { getShareBrasilObject, shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../src/lib/storage.ts'
 import { CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio } from '../src/financeiro/relatorioRascunho.ts'
 import { despesaImportadaShare, validarDespesasShareVooProntas } from '../src/despesasShareVoo.ts'
 
@@ -99,7 +99,7 @@ function ambiente(t) {
     },
   }
   const deps = { semSegredos, ESTADO_SINCRONIZACAO_REEMBOLSO_SQL, REEMBOLSO_HOLDING_SQL, authenticatedColaborador, getAuthenticatedUserId, validateWorkerSchema,
-    usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, shareBrasilBucket, shareBrasilFileName, despesaImportadaShare, validarDespesasShareVooProntas,
+    usuarioPodeGerenciarFinanceiro, ESCOPO_LEITURA_RELATORIO_SQL, getShareBrasilObject, shareBrasilBucket, shareBrasilFileName, despesaImportadaShare, validarDespesasShareVooProntas,
     CONCORRENCIA_RELATORIO_SQL, valoresConcorrenciaRelatorio, notifyReportDecision: async () => {},
     log: { error: console.error, warn: console.warn } }
   for (const nome of ['despesasRelatorioViagem', 'statusRelatorioViagem', 'buscarPosicaoTripulanteRelatorio', 'garantirTabelaRelatorioDespesaViagem',

@@ -1,6 +1,6 @@
 import { Hono, Context } from 'hono'
 import { authenticatedColaborador } from '../lib/auth'
-import { shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../lib/storage'
+import { getShareBrasilObject, shareBrasilBucket, shareBrasilFileName, salvarArquivoShareBrasil } from '../lib/storage'
 import { uuid } from '../lib/strings'
 import { assinaturaOperacional } from './emailsRoutes'
 
@@ -249,7 +249,7 @@ mensagensRoutes.get('/api/mensagens/:id/anexos/:anexoId', async (c) => {
   `).bind(user.id, mensagemId).first<{ anexos_mensagens: unknown }>()
   const anexo = lerAnexosMensagem(mensagemComAnexos?.anexos_mensagens).find((item) => item.id === c.req.param('anexoId'))
   if (!anexo) return c.notFound()
-  const object = await shareBrasilBucket(c).get(anexo.caminho_arquivo)
+  const object = await getShareBrasilObject(shareBrasilBucket(c), anexo.caminho_arquivo)
   if (!object) return c.notFound()
   return new Response(object.body, { headers: { 'Content-Type': anexo.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(anexo.nome_arquivo)}"`, 'Cache-Control': 'private, max-age=3600' } })
 })
