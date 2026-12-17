@@ -1,6 +1,6 @@
 import { opcoesCustoEmprestimo, registrarCustoEmprestimo } from './custosEmprestimo'
 import { Hono } from "hono"
-import { FinanceError, loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
+import { FinanceError, loadSchema, allocateCentsByPercentages, emitirReciboColaborador, emitirReciboPagamento, emitirReciboReembolso, emitirReciboSaida, enviarReciboPagamentoParaRateio, finalizarRecibo, programarReciboReembolso, programarReciboHolding, validateFinanceSchema } from "./FinanceiroKernel"
 import { selecionarColunaOpcional } from "./schemaSql"
 import { errorResponse } from "./errorResponse"
 import { listar } from "./repositories/d1"
@@ -105,7 +105,16 @@ async function programarReciboColaborador(
     subcategoriasPayload[campo] = String(categoriaCliente?.[campo]).trim()
   }
 
-  const lancamentoId = String(receipt.lancamento_id ?? '').trim()
+  let lancamentoId = String(receipt.lancamento_id ?? '').trim()
+  if (!lancamentoId) {
+    await finalizarRecibo(db, String(receipt.id), userId, { data_vencimento: dataVencimento })
+    const reciboAtualizado = await db.prepare('SELECT * FROM recibos WHERE id = ? LIMIT 1')
+      .bind(String(receipt.id)).first<Record<string, unknown>>()
+    lancamentoId = String(reciboAtualizado?.lancamento_id ?? '').trim()
+    if (!lancamentoId) {
+      throw new FinanceError('Não foi possível criar o lançamento Share do recibo', 'lancamento_do_recibo_nao_encontrado', 409)
+    }
+  }
   if (!lancamentoId) {
     throw new FinanceError('Lançamento do recibo não encontrado', 'lancamento_do_recibo_nao_encontrado', 409)
   }

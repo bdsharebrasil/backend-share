@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Hono } from 'hono'
 import { recibosRoutes } from '../src/financeiro/recibosRoutes.ts'
+
+const financeKernel = readFileSync(new URL('../src/financeiro/FinanceiroKernel.ts', import.meta.url), 'utf8')
+const receiptRoutes = readFileSync(new URL('../src/financeiro/recibosRoutes.ts', import.meta.url), 'utf8')
 
 function ambiente({ grupo = 'DESPESAS REEMBOLSÁVEIS', status = 'EMITIDO' } = {}) {
   const sqlite = new DatabaseSync(':memory:')
@@ -144,4 +148,22 @@ test('recusa programação de recibo de colaborador ainda não emitido', async (
 
   assert.equal(response.status, 409)
   assert.deepEqual(await response.json(), { error: 'recibo_precisa_estar_emitido' })
+})
+
+test('materializa despesa Share de colaborador sem rateio e converte categoria Cliente para Share', () => {
+  const inicioBuilder = financeKernel.indexOf('async function buildReceiptColaborador(')
+  const fimBuilder = financeKernel.indexOf('async function buildReceiptPagamento(', inicioBuilder)
+  const builder = financeKernel.slice(inicioBuilder, fimBuilder)
+  assert.match(builder, /WHERE categoria_cliente_id = \? ORDER BY id LIMIT 1/)
+  assert.match(builder, /categoria_id: categoriaShare\.id/)
+  assert.match(builder, /categoria_cliente_id: categoriaCliente\?\.id \?\? null/)
+  assert.match(builder, /tipo_caixa: 'SHARE'/)
+  assert.match(builder, /sem_rateio: true/)
+  assert.match(builder, /idempotency_key: `recibo-colaborador:\$\{receiptId\}`/)
+
+  const inicioProgramacao = receiptRoutes.indexOf('async function programarReciboColaborador(')
+  const fimProgramacao = receiptRoutes.indexOf('\n}\n', inicioProgramacao)
+  const programacao = receiptRoutes.slice(inicioProgramacao, fimProgramacao)
+  assert.match(programacao, /await finalizarRecibo\(db, String\(receipt\.id\), userId, \{ data_vencimento: dataVencimento \}\)/)
+  assert.match(programacao, /rateio_ids: \[\]/)
 })
