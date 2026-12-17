@@ -42,6 +42,7 @@ import { dashboardCotistaRoutes } from './financeiro/dashboardCotistaRoutes'
 import { dashboardShareRoutes } from './financeiro/dashboardShareRoutes'
 import { notasSaidaRoutes } from './financeiro/notasSaidaRoutes'
 import { recibosSaidaRoutes } from './financeiro/recibosSaidaRoutes'
+import { notificacoesRoutes } from "./financeiro/notificacoes/routes"
 import { movimentosHoldingRoutes } from './financeiro/movimentosHoldingRoutes'
 import { demonstrativoIARoutes } from './financeiro/demonstrativoIARoutes'
 import { recibosRoutes } from './financeiro/recibosRoutes'
@@ -89,6 +90,7 @@ financeiroRoutes.route('/', recibosRoutes)
 financeiroRoutes.route('/', enviosPagamentoRoutes)
 financeiroRoutes.route('/', portalClienteRoutes)
 financeiroRoutes.route('/', portalBaixasRoutes)
+financeiroRoutes.route( "/notificacoes", notificacoesRoutes)
 
 /*
  * Esta rota somente valida o schema. Ela não cria, altera ou exclui tabelas.
