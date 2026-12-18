@@ -1410,10 +1410,7 @@ financeiroRoutes.post('/contas-apagar/:id/comprovante-upload', async (c) => {
   if (!formato.assinatura(bytes)) return c.json({ error: 'conteudo_do_comprovante_invalido' }, 415)
   const key = `financeiro/reembolsos/${id}/comprovante/${crypto.randomUUID()}.${formato.extensao}`
   await bucket.put(key, bytes, { httpMetadata: { contentType: arquivo.type, contentDisposition: 'inline' } })
-  const publicBase = String(c.env.R2_PUBLIC_URL ?? '').trim().replace(/\/+$/, '')
-  const url = publicBase
-    ? `${publicBase}/${key.split('/').map((segment) => encodeURIComponent(segment)).join('/')}`
-    : `/api/financeiro/contas-apagar/${encodeURIComponent(id)}/comprovante/arquivo?key=${encodeURIComponent(key)}`
+  const url = `/api/financeiro/contas-apagar/${encodeURIComponent(id)}/comprovante/arquivo?key=${encodeURIComponent(key)}`
   // Anexar um comprovante não altera status, saldo, rateio nem realiza baixa.
   // Usa o vínculo real da conta: nunca confunde ID de conta ou de rateio com lançamento.
   try {
@@ -1473,10 +1470,7 @@ financeiroRoutes.post('/contas-areceber/:id/comprovante-upload', async (c) => {
   if (!formato.assinatura(bytes)) return c.json({ error: 'conteudo_do_comprovante_invalido' }, 415)
   const key = `financeiro/contas-areceber/${id}/comprovante/${crypto.randomUUID()}.${formato.extensao}`
   await bucket.put(key, bytes, { httpMetadata: { contentType: arquivo.type, contentDisposition: 'inline' } })
-  const publicBase = String(c.env.R2_PUBLIC_URL ?? '').trim().replace(/\/+$/, '')
-  const url = publicBase
-    ? `${publicBase}/${key.split('/').map((segment) => encodeURIComponent(segment)).join('/')}`
-    : `/api/financeiro/contas-areceber/${encodeURIComponent(id)}/comprovante/arquivo?key=${encodeURIComponent(key)}`
+  const url = `/api/financeiro/contas-areceber/${encodeURIComponent(id)}/comprovante/arquivo?key=${encodeURIComponent(key)}`
   return c.json({ url }, 201)
 })
 

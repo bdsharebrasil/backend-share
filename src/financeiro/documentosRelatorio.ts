@@ -1,3 +1,5 @@
+import { normalizarDocumentosFinanceiros } from './documentosUrl'
+
 type Row = Record<string, unknown>
 
 /** Converte chaves R2 antigas em rotas autenticadas, sem alterar os dados salvos. */
@@ -21,7 +23,7 @@ export async function documentosRelatorio(db: D1Database, rows: Row[]): Promise<
       porCaminho.set(relatorio.pdf_path, url)
     }
   }
-  return rows.map(row => {
+  return normalizarDocumentosFinanceiros(rows.map(row => {
     const porOrigem = row.origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? porId.get(String(row.origem_id)) : undefined
     const porLancamento = row.lancamento_origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? porId.get(String(row.lancamento_origem_id)) : undefined
     const url = porOrigem ?? porLancamento ?? porCaminho.get(String(row.url_doc)) ?? porCaminho.get(String(row.documentoUrl))
@@ -30,7 +32,7 @@ export async function documentosRelatorio(db: D1Database, rows: Row[]): Promise<
       url_doc: porCaminho.get(String(row.url_doc)) ?? row.url_doc ?? url,
       documentoUrl: porCaminho.get(String(row.documentoUrl)) ?? row.documentoUrl ?? url,
     }
-  })
+  }))
 }
 
 /** Instalações antigas podem não ter a coluna opcional de anexos. */

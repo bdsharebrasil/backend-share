@@ -357,10 +357,7 @@ notasSaidaRoutes.post('/notas-saida/anexos', async (c) => {
     const id = crypto.randomUUID()
     const key = `${prefixo}/${documentoId}/${id}-${arquivo.name}`
     await bucket.put(key, conteudoPdf ?? await arquivo.arrayBuffer(), { httpMetadata: { contentType: arquivo.type || 'application/octet-stream' } })
-    const publicBase = String(c.env.R2_PUBLIC_URL ?? '').trim().replace(/\/+$/, '')
-    const url = origem !== 'lancamento' && publicBase
-      ? `${publicBase}/${key.split('/').map((segment) => encodeURIComponent(segment)).join('/')}`
-      : `/api/financeiro/notas-saida/anexos/${id}/arquivo?key=${encodeURIComponent(key)}`
+    const url = `/api/financeiro/notas-saida/anexos/${id}/arquivo?key=${encodeURIComponent(key)}`
     return c.json({ id, url }, 201)
   } catch (error) { return errorResponse(c, error) }
 })

@@ -245,7 +245,6 @@ async function programarReciboColaborador(
 }
 
 function storage(c: any): R2Bucket | undefined { return c.env.SHARE_FILES || c.env.FILES }
-function publicStorageUrl(c: any, key: string): string { const publicBase = String(c.env.R2_PUBLIC_URL ?? '').trim().replace(/\/+$/, ''); if (!publicBase) throw new Error('R2_PUBLIC_URL_nao_configurada'); return `${publicBase}/${key.split('/').map((segment: string) => encodeURIComponent(segment)).join('/')}` }
 async function requisitantePodeAcessarRecibo(c: any, reciboId: string): Promise<boolean> {
   const userId = c.get('userId') as string | null
   return userId
@@ -912,10 +911,9 @@ recibosRoutes.post('/recibos/anexos', async (c) => {
     if (!await requisitantePodeAcessarRecibo(c, reciboId)) return c.notFound()
     const id = crypto.randomUUID()
     const key = `recibos/${reciboId}/original/${id}-${arquivo.name}`
-    const publicUrl = publicStorageUrl(c, key)
     await bucket.put(key, await arquivo.arrayBuffer(), { httpMetadata: { contentType: arquivo.type || 'application/octet-stream' } })
     await c.env.SHARE_DB.prepare('INSERT INTO recibo_anexos (id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, recibo_id, finalidade) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, arquivo.name, key, arquivo.type || 'application/octet-stream', arquivo.size, c.get('userId') || null, reciboId, 'ORIGINAL').run()
-    return c.json({ id, url: publicUrl, nome_arquivo: arquivo.name, tipo_arquivo: arquivo.type, tamanho_arquivo: arquivo.size }, 201)
+    return c.json({ id, url: `/api/financeiro/recibos/${encodeURIComponent(reciboId)}/anexo-original`, nome_arquivo: arquivo.name, tipo_arquivo: arquivo.type, tamanho_arquivo: arquivo.size }, 201)
   } catch (error) { return errorResponse(c, error) }
 })
 
@@ -936,10 +934,9 @@ recibosRoutes.post('/recibos/demonstrativo', async (c) => {
     const id = crypto.randomUUID()
     const safeName = (arquivo.name || 'demonstrativo-rateado.pdf').replace(/[^a-zA-Z0-9._-]/g, '_')
     const key = `recibos/demonstrativos/${reciboId || 'avulso'}-${id}-${safeName}`
-    const publicUrl = publicStorageUrl(c, key)
     await bucket.put(key, await arquivo.arrayBuffer(), { httpMetadata: { contentType: 'application/pdf' } })
     await c.env.SHARE_DB.prepare('INSERT INTO recibo_anexos (id, nome_arquivo, caminho_arquivo, tipo_arquivo, tamanho_arquivo, enviado_por, recibo_id, finalidade) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').bind(id, arquivo.name || safeName, key, 'application/pdf', arquivo.size, c.get('userId') || null, reciboId, 'DEMONSTRATIVO').run()
-    return c.json({ id, recibo_id: reciboId, caminho_arquivo: key, url: publicUrl, nome_arquivo: arquivo.name || safeName, tipo_arquivo: 'application/pdf', tamanho_arquivo: arquivo.size }, 201)
+    return c.json({ id, recibo_id: reciboId, caminho_arquivo: key, url: `/api/financeiro/recibos/anexos/${encodeURIComponent(id)}/arquivo`, nome_arquivo: arquivo.name || safeName, tipo_arquivo: 'application/pdf', tamanho_arquivo: arquivo.size }, 201)
   } catch (error) { return errorResponse(c, error) }
 })
 
@@ -966,7 +963,7 @@ recibosRoutes.post('/recibos/:id/pdf', async (c) => {
     const anexoExistente = await c.env.SHARE_DB.prepare("SELECT id FROM recibo_anexos WHERE recibo_id = ? AND UPPER(COALESCE(finalidade, '')) = 'PDF' ORDER BY rowid DESC LIMIT 1").bind(reciboId).first<{ id: string }>()
     const anexoId = anexoExistente?.id || crypto.randomUUID()
     const key = `recibos/${reciboId}/gerado.pdf`
-    const pdfUrl = publicStorageUrl(c, key)
+    const pdfUrl = `/api/financeiro/recibos/${encodeURIComponent(reciboId)}/pdf/arquivo`
     await bucket.put(key, bytes, { httpMetadata: { contentType: 'application/pdf' } })
     if (anexoExistente) {
       await c.env.SHARE_DB.prepare('UPDATE recibo_anexos SET nome_arquivo = ?, caminho_arquivo = ?, tipo_arquivo = ?, tamanho_arquivo = ?, enviado_por = ?, finalidade = ? WHERE id = ?').bind(arquivo.name || `${reciboId}.pdf`, key, 'application/pdf', arquivo.size, c.get('userId') || null, 'PDF', anexoId).run()

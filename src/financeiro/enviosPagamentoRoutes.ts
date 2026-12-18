@@ -285,8 +285,8 @@ enviosPagamentoRoutes.post('/envios-pagamento/anexos', async (c) => {
   const safeName = arquivo.name.replace(/[^a-zA-Z0-9._-]/g, '_')
   const key = `nf-boletos-clients/${userId}/${Date.now()}-${crypto.randomUUID().slice(0, 8)}-${safeName}`
   await bucket.put(key, await arquivo.arrayBuffer(), { httpMetadata: { contentType: arquivo.type || 'application/octet-stream' } })
-  const publicUrl = c.env.R2_PUBLIC_URL ? `${c.env.R2_PUBLIC_URL.replace(/\/$/, '')}/${key}` : `${new URL(c.req.url).origin}/api/financeiro/envios-pagamento/anexos/arquivo?key=${encodeURIComponent(key)}`
-  return c.json({ key, url: publicUrl }, 201)
+  const url = `/api/financeiro/envios-pagamento/anexos/arquivo?key=${encodeURIComponent(key)}`
+  return c.json({ key, url }, 201)
 })
 enviosPagamentoRoutes.get('/envios-pagamento/anexos/arquivo', async (c) => {
   const key = c.req.query('key')
