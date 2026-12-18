@@ -135,7 +135,7 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
     } catch (error) {
       return c.json({ error: error instanceof Error ? error.message : 'dados_de_envio_invalidos', code: 'dados_de_envio_invalidos' }, 400)
     }
-    if (input.tipo === 'cliente' && body.confirmar_duplicidade !== true) {
+    if (input.tipo === 'cliente') {
       const rateios = await findMatchingClientRateios(c.env.SHARE_DB, input)
       if (rateios.length) return c.json({ error: 'duplicidade_rateio', rateios }, 409)
     }
@@ -144,6 +144,8 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
   } catch (error) {
     const code = error instanceof Error ? error.message : ''
     if (code === 'relatorio_voo_ja_finalizado') return c.json({ error: code, code, detail: 'O relatório deste voo já foi finalizado ou enviado. Não é possível incluir uma nova despesa automaticamente.' }, 409)
+    if (code === 'despesa_origem_ja_enviada') return c.json({ error: code, code, detail: 'Esta despesa de origem já foi enviada para este cotista. Não é possível enviá-la novamente.' }, 409)
+    if (code === 'origem_despesa_invalida') return c.json({ error: code, code }, 400)
     if (['adiantamento_share_voo_incompativel', 'adiantamento_share_voo_exige_cotista_do_voo_e_valor_integral', 'categoria_share_obrigatoria'].includes(code)) return c.json({ error: code, code }, 409)
     return errorResponse(c, error)
   }

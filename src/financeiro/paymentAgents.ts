@@ -61,6 +61,8 @@ export type PaymentRequest = {
   observacoes: string | null
   abastecimento: Row | null
   idempotency_key: string
+  origem_tipo: 'ABASTECIMENTO' | 'RECIBO' | 'RELATORIO_VIAGEM' | null
+  origem_id: string | null
 }
 
 export function validatePaymentRequest(body: Row): PaymentRequest {
@@ -69,7 +71,11 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   const linhas = Array.isArray(body.rateio_linhas) ? body.rateio_linhas : []
   const anexos = Array.isArray(body.anexos) ? body.anexos : []
   const solicitacaoRelatorioId = String(body.solicitacao_relatorio_id ?? '').trim() || null
+  const origemTipoInformada = String(body.origem_tipo ?? '').trim().toUpperCase()
+  const origemIdInformado = String(body.origem_id ?? '').trim()
+  const tiposOrigem = ['ABASTECIMENTO', 'RECIBO', 'RELATORIO_VIAGEM']
   if (solicitacaoRelatorioId && (tipo !== 'reembolso' || !body.numero_voo || !body.aeronave_id || body.colaborador_id)) throw new Error('adiantamento_share_voo_invalido')
+  if ((origemTipoInformada && !tiposOrigem.includes(origemTipoInformada)) || Boolean(origemTipoInformada) !== Boolean(origemIdInformado) || (origemTipoInformada && tipo === 'share')) throw new Error('origem_despesa_invalida')
   const categoriaClienteId = tipo !== 'share' && !solicitacaoRelatorioId ? String(body.categoria_cliente_id || body.categoria_id || '').trim() || null : null
   const abastecimento = body.abastecimento && typeof body.abastecimento === 'object' ? body.abastecimento as Row : null
   const totalInformado = body.valor_total_despesa_centavos == null || body.valor_total_despesa_centavos === ''
@@ -126,11 +132,22 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     observacoes: body.observacoes ? String(body.observacoes) : null,
     abastecimento,
     idempotency_key: String(body.idempotency_key ?? '').trim() || crypto.randomUUID(),
+    origem_tipo: origemTipoInformada ? origemTipoInformada as PaymentRequest['origem_tipo'] : null,
+    origem_id: origemIdInformado || null,
   }
 }
 
 export async function findPaymentRequestByKey(db: D1Database, key: string): Promise<Row | null> {
   return db.prepare(`SELECT v.destino_id AS id FROM financeiro_vinculos v WHERE v.origem_tipo = 'IDEMPOTENCY_KEY' AND v.origem_id = ? AND v.destino_tipo = 'ENVIO_DESPESA' LIMIT 1`).bind(key).first<Row>()
+}
+
+async function findOriginConflict(db: D1Database, input: PaymentRequest): Promise<Row | null> {
+  if (!input.origem_tipo || !input.origem_id) return null
+  const cotistaIds = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id).filter(Boolean))]
+  const cotistaFiltro = cotistaIds.length ? `AND cotista_id IN (${cotistaIds.map(() => '?').join(', ')})` : `AND cotista_id = ''`
+  return db.prepare(`SELECT envio_id FROM envio_despesas_origem
+    WHERE origem_tipo = ? AND origem_id = ? ${cotistaFiltro} LIMIT 1`)
+    .bind(input.origem_tipo, input.origem_id, ...cotistaIds).first<Row>()
 }
 
 export async function createPaymentRequest(db: D1Database, input: PaymentRequest, userId: string | null): Promise<Row> {
@@ -140,6 +157,7 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     if (!request) throw new Error('solicitacao_pagamento_nao_encontrada')
     return { ...request, idempotent: true }
   }
+  if (await findOriginConflict(db, input)) throw new Error('despesa_origem_ja_enviada')
   const cotistaId = input.rateio_linhas[0]?.cotista_id || null
   const cotistaIds = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id))]
   const titulares = input.tipo !== 'share' && cotistaIds.length
@@ -206,6 +224,14 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
       .bind(id, input.tipo, input.descricao, input.valor_centavos / 100, input.valor_total_despesa_centavos != null ? input.valor_total_despesa_centavos / 100 : null, input.data_despesa, input.data_vencimento, aeronaveId, input.observacoes, userId, ehHolding ? 'CAIXA HOLDING' : input.tipo === 'cliente' ? 'CAIXA CLIENTE' : input.tipo === 'reembolso' ? 'DESPESAS REEMBOLSÁVEIS' : 'DESPESAS EMPRESA', ehHolding ? 'HOLDING' : input.tipo === 'cliente' ? 'CLIENTE' : 'SHARE', 0, pagador, input.fornecedor_id, input.categoria_id, input.categoria_cliente_id, JSON.stringify(input.rateio_linhas), JSON.stringify(input.anexos), input.periodicidade, input.tipo_rateio, input.colaborador_id, input.abastecimento ? JSON.stringify(input.abastecimento) : null, solicitacaoCompraId, input.fornecedor, input.categoria_nome, input.subcategoria_1, input.subcategoria_2, input.subcategoria_3, input.subcategoria_4),
     db.prepare(`INSERT INTO financeiro_vinculos (id, origem_tipo, origem_id, destino_tipo, destino_id, tipo_vinculo) VALUES (?, 'IDEMPOTENCY_KEY', ?, 'ENVIO_DESPESA', ?, 'SOLICITACAO')`).bind(crypto.randomUUID(), input.idempotency_key, id),
   ]
+  if (input.origem_tipo && input.origem_id) {
+    const cotistasDaOrigem = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id).filter(Boolean))]
+    for (const cotistaDaOrigem of cotistasDaOrigem) {
+      statements.push(db.prepare(`INSERT INTO envio_despesas_origem (origem_tipo, origem_id, cotista_id, envio_id)
+        VALUES (?, ?, ?, ?)`)
+        .bind(input.origem_tipo, input.origem_id, cotistaDaOrigem, id))
+    }
+  }
   if (solicitacaoCompraId) {
     statements.unshift(db.prepare(`INSERT INTO solicitacoes_compra (id, numero_solicitacao, tipo, descricao, observacoes, user_id, data_solicitacao, data_necessaria, status, solicitante_nome) VALUES (?, ?, 'DESPESA', ?, ?, ?, ?, ?, 'RASCUNHO', ?)`)
       .bind(solicitacaoCompraId, `ENV-${id.slice(0, 8).toUpperCase()}`, input.descricao, input.observacoes, userId, input.data_despesa, input.data_vencimento, userId))
@@ -217,6 +243,7 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     statements.push(db.prepare('UPDATE envio_despesas SET numero_voo = ? WHERE id = ?').bind(input.numero_voo, id))
   }
   try { await db.batch(statements) } catch (error) {
+    if (input.origem_tipo && await findOriginConflict(db, input).catch(() => null)) throw new Error('despesa_origem_ja_enviada')
     if (input.solicitacao_relatorio_id && error instanceof Error && error.message.includes('relatorio_voo_ja_finalizado')) throw new Error('relatorio_voo_ja_finalizado')
     throw error
   }
