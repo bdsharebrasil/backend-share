@@ -41,6 +41,28 @@ function criarAplicacao(ambienteExtra = {}) {
   };
 }
 
+test('serve chave legada de nota fiscal pela rota autenticada', async () => {
+  const key = 'nota_fiscal_saida/2f095eb9-08ef-4530-b3a2-9b1fdf0127c5/a6ed7104-7583-48e5-96ec-972cdfb8c504-anexo';
+  const conteudo = new TextEncoder().encode('%PDF-1.7 legado');
+  const app = new Hono();
+  app.use('*', async (c, next) => { c.set('userId', 'admin'); await next(); });
+  app.route('/', notasSaidaRoutes);
+  const bucket = {
+    async get(chave) {
+      return chave === key ? { body: conteudo, httpMetadata: { contentType: 'application/pdf' } } : null;
+    },
+  };
+  const db = {
+    prepare() {
+      return { bind() { return this; }, async first() { return { autorizado: 1 }; } };
+    },
+  };
+  const response = await app.request(`/notas-saida/anexos/legacy/arquivo?key=${encodeURIComponent(key)}`, {}, { SHARE_DB: db, SHARE_FILES: bucket });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('Content-Type'), 'application/pdf');
+  assert.deepEqual(new Uint8Array(await response.arrayBuffer()), conteudo);
+});
+
 test('aceita e armazena PDF válido como anexo de lançamento, inclusive com nome original com espaços e extensão maiúscula', async () => {
   const { uploads, enviarArquivo } = criarAplicacao();
   const conteudo = new TextEncoder().encode('%PDF-1.7\nconteudo de teste');

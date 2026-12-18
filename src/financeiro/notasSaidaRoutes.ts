@@ -4,6 +4,7 @@ import { errorResponse } from "./errorResponse"
 import { requireCaixaShareAccess } from "./access"
 import { listar } from "./repositories/d1"
 import { usuarioPodeEditarLancamento } from './financeiroAuth'
+import { getShareBrasilObject } from '../lib/storage'
 
 type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES?: R2Bucket; R2_PUBLIC_URL?: string }
 type Variables = { userId: string | null }
@@ -362,6 +363,24 @@ notasSaidaRoutes.post('/notas-saida/anexos', async (c) => {
       : `/api/financeiro/notas-saida/anexos/${id}/arquivo?key=${encodeURIComponent(key)}`
     return c.json({ id, url }, 201)
   } catch (error) { return errorResponse(c, error) }
+})
+
+/** Compatibilidade para URLs públicas antigas que gravaram a chave R2 no formato /nota_fiscal_saida/{documento}/{arquivo}. */
+notasSaidaRoutes.get('/notas-saida/anexos/legacy/arquivo', async (c) => {
+  const denied = await requireCaixaShareAccess(c)
+  if (denied) return denied
+  const bucket = c.env.SHARE_FILES || c.env.FILES
+  if (!bucket) return c.json({ error: 'storage_nao_configurado' }, 503)
+  const key = String(c.req.query('key') ?? '').replace(/^\/+/, '')
+  if (!/^(?:share\/)?(?:nota_fiscal_saida|recibo_saida|lancamento)\/[A-Za-z0-9_-]+\/[A-Za-z0-9._-]+$/i.test(key)) return c.notFound()
+  const object = await getShareBrasilObject(bucket, key)
+  if (!object) return c.notFound()
+  return new Response(object.body, { headers: {
+    'Content-Type': object.httpMetadata?.contentType || 'application/octet-stream',
+    'Content-Disposition': 'inline',
+    'Cache-Control': 'private, max-age=3600',
+    'X-Content-Type-Options': 'nosniff',
+  } })
 })
 
 notasSaidaRoutes.get('/notas-saida/anexos/:id/arquivo', async (c) => {
