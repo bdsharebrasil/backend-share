@@ -23,6 +23,7 @@ import {
   contextoBaixaFechamento,
   pagamentosContextoBaixa,
   reclassificarPagamentoDiretoShare,
+  settleCotistaCard,
   settleCotista,
   validateFinanceSchema,
   loadSchema,
@@ -1119,6 +1120,57 @@ financeiroRoutes.post('/lancamentos/:id/baixa-conciliada', async (c) => {
     return c.json(await settleCotista(c.env.SHARE_DB, c.req.param('id'), await c.req.json<Record<string, unknown>>(), c.get('userId') || null))
   }
   catch (error) { return errorResponse(c, error) }
+})
+
+financeiroRoutes.post('/lancamentos/:id/baixa-card', async (c) => {
+  try {
+    const db = c.env.SHARE_DB
+    const id = c.req.param('id')
+    const body = await c.req.json<Record<string, unknown>>().catch(() => null)
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return c.json({ error: 'Dados da baixa inválidos' }, 400)
+    const rateio = await db.prepare('SELECT lancamento_id FROM rateio_despesas WHERE id = ?').bind(id).first<{ lancamento_id: string | null }>()
+    const lancamentoId = rateio?.lancamento_id ?? id
+    const principal = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Record<string, unknown>>()
+    if (String(principal?.tipo_caixa).toUpperCase() === 'SHARE') {
+      const denied = await requireCaixaShareAccess(c)
+      if (denied) return denied
+      return c.json(await (['ENTRADA', 'RECEITA'].includes(String(principal.fluxo).toUpperCase())
+        ? settleShareRevenue : settleShareExpense)(db, lancamentoId, body, c.get('userId') || null))
+    }
+    const fluxoReembolsoEspecial = Boolean(principal && (principal.reembolsavel === 1 || principal.reembolsavel === '1'
+      || principal.reembolsavel === true || ['RECIBO_REEMBOLSO', 'REEMBOLSO'].includes(String(principal.origem_tipo).toUpperCase())))
+    if (fluxoReembolsoEspecial && body.rateio_id) {
+      const denied = await requireCaixaShareAccess(c)
+      if (denied) return denied
+      return c.json(await reclassificarPagamentoDiretoShare(db, lancamentoId, body, c.get('userId') || ''))
+    }
+    if (!principal) {
+      const movimento = await db.prepare('SELECT id FROM movimentos_holding WHERE id = ?').bind(id).first<{ id: string }>()
+      const entidade = await entidadeLancamentoFinanceiro(db, id)
+      if (movimento || (entidade && ['rateio_hold', 'movimentos_holding'].includes(String(entidade.origem)))) {
+        const schema = await loadSchema(db)
+        const coluna = holdingMovementColumn(schema)
+        const rateioHolding = String(entidade?.origem) === 'rateio_hold'
+          ? id
+          : (await db.prepare(`SELECT id FROM rateio_hold WHERE ${coluna} = ? ORDER BY id LIMIT 1`).bind(id).first<{ id: string }>())?.id
+        if (!rateioHolding) return c.json({ error: 'rateio_nao_vinculado' }, 409)
+        return c.json(await settleCotista(db, rateioHolding, body, c.get('userId') || null, [], 'rateio_hold'))
+      }
+    }
+    if (principal && String(principal.tipo_caixa).toUpperCase() === 'CLIENTE'
+      && !['RECIBO_SAIDA', 'NF_SAIDA', 'RECIBO_REEMBOLSO', 'REEMBOLSO'].includes(String(principal.origem_tipo).toUpperCase())
+      && !(principal.reembolsavel === 1 || principal.reembolsavel === '1' || principal.reembolsavel === true)) {
+      return c.json(await settleCotistaCard(db, lancamentoId, body, c.get('userId') || null))
+    }
+    const contexto = await contextoBaixaCotista(db, lancamentoId)
+    if (contexto.natureza === 'RECEBIMENTO_SHARE') {
+      const denied = await requireCaixaShareAccess(c)
+      if (denied) return denied
+      return c.json(await settleCotista(db, lancamentoId, body, c.get('userId') || null))
+    }
+    if (fluxoReembolsoEspecial) return c.json({ error: 'Use os dados da reclassificação de reembolso Share', code: 'reclassificacao_reembolso_share_obrigatoria' }, 409)
+    return c.json(await settleCotistaCard(db, lancamentoId, body, c.get('userId') || null))
+  } catch (error) { return errorResponse(c, error) }
 })
 
 financeiroRoutes.post('/cotista/lancamentos/:id/baixa-share', async (c) => {

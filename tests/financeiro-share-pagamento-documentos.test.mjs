@@ -10,7 +10,7 @@ function fixture() {
     CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, valor_centavos INTEGER,
       reembolsavel INTEGER DEFAULT 1, reembolso_quitado INTEGER DEFAULT 0, pago_diretamente INTEGER DEFAULT 0,
       data_pagamento TEXT, conta_bancaria_id TEXT, comprovante_url TEXT, forma_pagamento TEXT, atualizado_em TEXT,
-      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, cotista_aeronave_id TEXT);
+      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, cotista_aeronave_id TEXT, registrado_por TEXT);
     CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, status TEXT, valor_centavos INTEGER,
       data_pagamento TEXT, banco_pagamento TEXT, comprovante_pagamento_url TEXT, atualizado_em TEXT);
     CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, valor_centavos INTEGER, status TEXT,
@@ -22,6 +22,8 @@ function fixture() {
     CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT,
       valor_anterior_centavos INTEGER, valor_novo_centavos INTEGER, usuario_id TEXT, motivo TEXT, idempotency_key TEXT);
     CREATE TABLE relatorio_despesa_viagem (id TEXT PRIMARY KEY, pdf_path TEXT);
+    CREATE TABLE user_profiles (id TEXT PRIMARY KEY, nome_exibicao TEXT, nome_completo TEXT);
+    INSERT INTO user_profiles VALUES ('gestor', 'Gestor Financeiro', 'Gestor');
     INSERT INTO contas_bancarias VALUES ('share', 'SICRED', '', 'SHARE', 1), ('hold', 'BRADESCO', '', 'HOLDING', 1);
     INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos) VALUES ('despesa', 'SHARE', 'SAIDA', 'EM_ABERTO', 50000);
     INSERT INTO contas_areceber (id, status) VALUES ('recebimento-cliente', 'EM_ABERTO');
@@ -52,6 +54,7 @@ for (const vinculada of [false, true]) test(`baixa Share ${vinculada ? 'com cont
   assert.equal(pago.conta_bancaria_id, 'share');
   assert.equal(pago.comprovante_url, '/api/comprovante.pdf');
   assert.equal(pago.forma_pagamento, 'PIX');
+  assert.equal(pago.registrado_por, 'Gestor Financeiro');
   assert.equal(pago.reembolso_quitado, 0);
   assert.equal(sql.prepare('SELECT status FROM contas_areceber').get().status, 'EM_ABERTO');
   assert.equal(sql.prepare('SELECT status FROM rateio_despesas').get().status, 'EM_ABERTO');
@@ -96,6 +99,7 @@ test('baixa de relatório corrige o vínculo legado da conta para a entrada Shar
     const conta = sql.prepare("SELECT * FROM contas_areceber WHERE id = 'conta-relatorio'").get();
     assert.equal(recebimento.status, 'RECEBIDO');
     assert.equal(recebimento.conta_bancaria_id, 'share');
+    assert.equal(recebimento.registrado_por, 'Gestor Financeiro');
     assert.equal(conta.status, 'RECEBIDO');
     assert.equal(conta.lancamentos_id, 'share-entrada');
     assert.equal(conta.banco_recebimento, 'share');

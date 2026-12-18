@@ -10,7 +10,7 @@ function ambiente() {
     CREATE TABLE movimentos_holding (
       id TEXT PRIMARY KEY, tipo_caixa TEXT, holding_id TEXT, fluxo TEXT, status TEXT,
       data_pagamento TEXT, conta_bancaria_id TEXT, valor_centavos INTEGER, pago_diretamente INTEGER DEFAULT 0,
-      forma_pagamento TEXT, comprovante_url TEXT, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
+      forma_pagamento TEXT, comprovante_url TEXT, registrado_por TEXT, atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE lancamentos (
       id TEXT PRIMARY KEY, escopo_financeiro TEXT, aeronave_id TEXT, descricao TEXT,
@@ -64,8 +64,8 @@ test('baixa feita no caixa Share valida e registra a conta Share', async (t) => 
     body: JSON.stringify({ data_pagamento: '2026-12-02', conta_bancaria_id: 'share', caixa_origem: 'SHARE' }),
   }, env);
   assert.equal(response.status, 200);
-  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente FROM movimentos_holding WHERE id='m'").get() };
-  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: 'share', pago_diretamente: 0 });
+  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente,registrado_por FROM movimentos_holding WHERE id='m'").get() };
+  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: 'share', pago_diretamente: 0, registrado_por: 'Usuário Teste' });
   assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE movimentos_id='m'").get().banco_pagamento, 'share');
   const reembolso = { ...sqlite.prepare("SELECT movimentos_id, valor_centavos, status, origem_tipo FROM contas_areceber WHERE movimentos_id='m'").get() };
   assert.deepEqual(reembolso, { movimentos_id: 'm', valor_centavos: 10000, status: 'EM_ABERTO', origem_tipo: 'REEMBOLSO_HOLDING' });
@@ -91,8 +91,8 @@ test('baixa feita no caixa Holding aceita pagamento direto sem conta e marca rat
     body: JSON.stringify({ data_pagamento: '2026-12-02', caixa_origem: 'HOLDING', pago_diretamente: true }),
   }, env);
   assert.equal(response.status, 200);
-  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente FROM movimentos_holding WHERE id='m'").get() };
-  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: null, pago_diretamente: 1 });
+  const movimento = { ...sqlite.prepare("SELECT status,conta_bancaria_id,pago_diretamente,registrado_por FROM movimentos_holding WHERE id='m'").get() };
+  assert.deepEqual(movimento, { status: 'PAGO', conta_bancaria_id: null, pago_diretamente: 1, registrado_por: 'Usuário Teste' });
   const rateio = { ...sqlite.prepare("SELECT status,pago_diretamente,valor_pago_real_centavos FROM rateio_hold WHERE id='r'").get() };
   assert.deepEqual(rateio, { status: 'PAGO', pago_diretamente: 1, valor_pago_real_centavos: 10000 });
   assert.equal(sqlite.prepare("SELECT banco_pagamento FROM contas_apagar WHERE movimentos_id='m'").get().banco_pagamento, null);

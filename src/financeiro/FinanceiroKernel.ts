@@ -2455,6 +2455,7 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
   const comprovante = nullableText(body.comprovante_url ?? body.comprovante_pagamento_url ?? body.comprovantePagamentoUrl)
     ?? nullableText(row.comprovante_url)
   const schema = await loadSchema(db)
+  const registradoPor = await nomeResponsavelFinanceiro(db, userId)
   const divergencia = dadosDivergenciaBaixa(body, amount)
   await db.batch([
     updateStatement(db, schema, 'lancamentos', {
@@ -2463,6 +2464,7 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
       comprovante_url: comprovante,
       forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento),
       ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}),
+      ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [lancamentoId]),
     auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_PAGAMENTO_SHARE', userId, amount, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, idempotencyKey(body)),
@@ -2473,6 +2475,7 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
 /** Liquida uma entrada própria da Share e a conta a receber vinculada, sem rateio de cotistas. */
 export async function settleShareRevenue(db: Database, lancamentoId: string, body: Row, userId: string | null): Promise<Row> {
   const schema = await loadSchema(db)
+  const registradoPor = await nomeResponsavelFinanceiro(db, userId)
   const row = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
   if (!row) throw new FinanceError('Lançamento não encontrado', 'lancamento_nao_encontrado', 404)
   if (upper(row.tipo_caixa) !== 'SHARE' || !['ENTRADA', 'RECEITA'].includes(upper(row.fluxo))) {
@@ -2524,6 +2527,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
     ...camposBaixaShare(schema, body, original),
     status: 'RECEBIDO', data_pagamento: paymentDate, conta_bancaria_id: bank,
     comprovante_url: comprovante, forma_pagamento: forma, atualizado_em: now,
+    ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
   }
   if (schema.get('lancamentos')?.has('pago_por')) detalhesLancamento.pago_por = pagoPor
   const valoresConta: Row = {
@@ -2542,6 +2546,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
 
 export async function settlePayable(db: Database, payableId: string, body: Row, userId: string | null): Promise<Row> {
   const schema = await loadSchema(db)
+  const registradoPor = await nomeResponsavelFinanceiro(db, userId)
   const row = await db.prepare('SELECT * FROM contas_apagar WHERE id = ?').bind(payableId).first<Row>()
   if (!row) throw new FinanceError('Conta a pagar não encontrada', 'nao_encontrado', 404)
   const requestKey = idempotencyKey(body)
@@ -2591,8 +2596,8 @@ export async function settlePayable(db: Database, payableId: string, body: Row, 
     : null
   const statements: D1PreparedStatement[] = [
     updateStatement(db, schema, 'contas_apagar', { status: 'PAGO', data_pagamento: paymentDate, banco_pagamento: bank, comprovante_pagamento_url: comprovante, atualizado_em: now }, 'id = ?', [payableId]),
-    ...(lancamentoId ? [updateStatement(db, schema, 'lancamentos', { ...(caixa === 'SHARE' ? camposBaixaShare(schema, body, amount) : {}), status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}), atualizado_em: now }, 'id = ?', [lancamentoId])] : []),
-    ...(movimentoHoldingId ? [updateStatement(db, schema, 'movimentos_holding', { status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), atualizado_em: now }, 'id = ?', [movimentoHoldingId]), db.prepare("UPDATE rateio_hold SET status = 'PAGO', data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> 'CANCELADO'").bind(paymentDate, movimentoHoldingId)] : []),
+    ...(lancamentoId ? [updateStatement(db, schema, 'lancamentos', { ...(caixa === 'SHARE' ? camposBaixaShare(schema, body, amount) : {}), status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}), ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}), atualizado_em: now }, 'id = ?', [lancamentoId])] : []),
+    ...(movimentoHoldingId ? [updateStatement(db, schema, 'movimentos_holding', { status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('movimentos_holding')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}), atualizado_em: now }, 'id = ?', [movimentoHoldingId]), db.prepare("UPDATE rateio_hold SET status = 'PAGO', data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> 'CANCELADO'").bind(paymentDate, movimentoHoldingId)] : []),
     auditStatement(db, schema, 'contas_apagar', payableId, 'BAIXA', userId, amount, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, requestKey),
     ...(purchase ? [
       db.prepare("UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('APROVADO', 'CONVERTIDO')").bind(purchase.id),
@@ -2626,6 +2631,7 @@ type RealPayment = { idempotency_key?: string | null; data_pagamento?: string | 
 
 export async function settleReceivable(db: Database, receivableId: string, body: Row, userId: string | null, aoConfirmar: D1PreparedStatement[] = []): Promise<Row> {
   const schema = await loadSchema(db)
+  const registradoPor = await nomeResponsavelFinanceiro(db, userId)
   const revision = await readSettlementRevision(db, `receber:${receivableId}`)
   const row = await db.prepare('SELECT * FROM contas_areceber WHERE id = ?').bind(receivableId).first<Row>()
   if (!row) throw new FinanceError('Conta a receber não encontrada', 'nao_encontrado', 404)
@@ -2816,6 +2822,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       ...(isShareRevenue && !movimentoHoldingId && novoStatusConta === 'RECEBIDO' ? camposBaixaShare(schema, body, temDivergencia ? newTotal : finalTotal) : {}),
       ...(isShareRevenue ? { pago_diretamente: holdingSaida ? (lastPayment.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1 } : {}),
       ...(documentoSaida ? { pago_por: lastPayment.pagador_cotista_id ?? lastPayment.pagador_holding_id ?? null } : {}),
+      ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [shareId]))
     const client = rateioLancamentoId && rateioLancamentoId !== shareId ? { id: rateioLancamentoId } : null
@@ -2829,6 +2836,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
         ...(clientColumns?.has('forma_pagamento') ? { forma_pagamento: nullableText(lastPayment.forma_pagamento ?? body.forma_pagamento ?? body.formaPagamento) } : {}),
         ...(clientColumns?.has('pago_por') ? { pago_por: lastPayment.pagador_cotista_id ?? lastPayment.pagador_holding_id ?? null } : {}),
         ...(clientColumns?.has('pago_diretamente') ? { pago_diretamente: documentoSaida ? 1 : 0 } : {}),
+        ...(clientColumns?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
         atualizado_em: new Date().toISOString(),
       }, 'id = ?', [client.id]))
     }
@@ -2844,6 +2852,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       forma_pagamento: allPaid ? nullableText(lastPayment.forma_pagamento ?? body.forma_pagamento ?? body.formaPagamento) : null,
       ...(movementColumns?.has('pago_por') ? { pago_por: allPaid ? lastPayment.pagador_cotista_id ?? lastPayment.pagador_holding_id ?? null : null } : {}),
       ...(movementColumns?.has('pago_diretamente') ? { pago_diretamente: allPaid ? (holdingSaida ? (lastPayment.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1) : 0 } : {}),
+      ...(movementColumns?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [movimentoHoldingId]))
   }
@@ -4433,14 +4442,24 @@ export async function contextoBaixaFechamento(db: Database, entityId: string, ta
   }
 }
 
+export async function nomeResponsavelFinanceiro(db: Database, userId: string | null): Promise<string | null> {
+  if (!userId) return null
+  try {
+    const profile = await db.prepare('SELECT * FROM user_profiles WHERE id = ?').bind(userId).first<Row>()
+    return nullableText(profile?.nome_exibicao ?? profile?.nome_completo)
+  } catch (error) {
+    if (error instanceof Error && error.message.includes('no such table: user_profiles')) return null
+    throw error
+  }
+}
+
 export async function responsavelBaixaDireta(db: Database, userId: string | null): Promise<string> {
   if (!userId || !await usuarioPodeDarBaixaDireta(db, userId)) {
     throw new FinanceError('Seu perfil não pode registrar pagamentos diretos', 'baixa_cotista_nao_autorizada', 403)
   }
-  const profile = await db.prepare(`SELECT COALESCE(NULLIF(TRIM(nome_exibicao), ''), NULLIF(TRIM(nome_completo), '')) AS nome
-    FROM user_profiles WHERE id = ?`).bind(userId).first<{ nome: string | null }>()
-  if (!profile?.nome) throw new FinanceError('O nome do responsável precisa estar cadastrado no perfil', 'responsavel_baixa_sem_nome', 409)
-  return profile.nome
+  const nome = await nomeResponsavelFinanceiro(db, userId)
+  if (!nome) throw new FinanceError('O nome do responsável precisa estar cadastrado no perfil', 'responsavel_baixa_sem_nome', 409)
+  return nome
 }
 
 export const prefixoCorrecaoPagamentoDireto = 'correcao-direto:'
@@ -4585,11 +4604,13 @@ export async function reclassificarPagamentoDiretoShare(
       valor_rateado_centavos: pago, percentual_uso: round3((pago / total) * 100),
       status: 'PAGO_DIRETAMENTE', atualizado_em: new Date().toISOString(),
     }, 'id = ?', [rateioId])] : []),
-    ...(lancamento.id ? [db.prepare(`UPDATE lancamentos SET valor_centavos = ?, status = ?, data_pagamento = ?, registrado_por = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
-        valorDireto || lancamento.valor_centavos, valorDireto ? parcelasAbertas ? 'EM_ABERTO' : 'PAGO' : 'CANCELADO',
-        valorDireto && !parcelasAbertas ? ultimaDataDireta : null, registroPor || '', origemId,
-        lancamentoId,
-      )] : []),
+    ...(lancamento.id ? [updateStatement(db, schema, 'lancamentos', Object.fromEntries(Object.entries({
+        valor_centavos: valorDireto || lancamento.valor_centavos,
+        status: valorDireto ? parcelasAbertas ? 'EM_ABERTO' : 'PAGO' : 'CANCELADO',
+        data_pagamento: valorDireto && !parcelasAbertas ? ultimaDataDireta : null,
+        ...(schema.get('lancamentos')?.has('registrado_por') ? { registrado_por: registradoPor || '' } : {}),
+        atualizado_em: new Date().toISOString(),
+      }).filter(([campo]) => schema.get('lancamentos')?.has(campo))), 'id = ?', [origemId])] : []),
     ...(atual.envio_id && !parcelasAbertas ? [db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO',
       atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')`).bind(atual.envio_id)] : []),
     auditStatement(db, schema, 'rateio_despesas', rateioId, 'RECLASSIFICACAO_REEMBOLSO_SHARE', userId,
@@ -4608,11 +4629,23 @@ export async function reclassificarPagamentoDiretoShare(
 export async function settleCotista(
   db: Database, entityId: string, body: Row, userId: string | null,
   aoConfirmar: D1PreparedStatement[] = [], fechamento?: TabelaBaixaFechamento,
+  cardContext?: {
+    natureza: 'PAGAMENTO_DIRETO'
+    lancamento: Row
+    rateios: Row[]
+    statements: D1PreparedStatement[]
+    revision: number
+    envio_id: null
+    envio_lancamento_id: null
+    movimento_id: null
+  },
 ): Promise<Row> {
   const carregarContexto = () => fechamento
     ? contextoBaixaFechamento(db, entityId, fechamento)
     : contextoBaixaCotista(db, entityId)
-  const initial = await carregarContexto()
+  const initial = cardContext
+    ? cardContext
+    : await carregarContexto()
   if (initial.natureza === 'RECEBIMENTO_SHARE') {
     const payments = Array.isArray(body.pagamentos) ? body.pagamentos as RealPayment[] : []
     const allowed = new Set((initial.rateios as Row[]).map(r => String(r.id)))
@@ -4632,8 +4665,8 @@ export async function settleCotista(
   const tabela = movimentoId ? 'rateio_hold' : 'rateio_despesas'
   const aeronaveId = nullableText(lancamento.aeronave_id)
   const key = movimentoId ? chaveBaixaDiretaHolding(movimentoId) : `direto:${lancamentoId ?? envioLancamentoId ?? entityId}`
-  const revision = await readSettlementRevision(db, key)
-  const context = await carregarContexto()
+  const revision = cardContext?.revision ?? await readSettlementRevision(db, key)
+  const context = cardContext ?? await carregarContexto()
   if (context.natureza !== 'PAGAMENTO_DIRETO' || nullableText(context.movimento_id) !== movimentoId
     || nullableText((context.lancamento as Row).id) !== lancamentoId
     || (nullableText(context.envio_lancamento_id) ?? nullableText(context.envio_id)) !== envioLancamentoId) {
@@ -4644,7 +4677,7 @@ export async function settleCotista(
   // A baixa individual também precisa validar o grupo completo, não somente
   // o saldo da parcela selecionada. Impede pagar duas vezes uma despesa cujo
   // rateio legado atribuiu 100% do valor a cada participante.
-  if (lancamentoId || movimentoId) {
+  if ((lancamentoId || movimentoId) && !cardContext) {
     const pai = movimentoId
       ? await db.prepare('SELECT valor_centavos FROM movimentos_holding WHERE id = ?').bind(movimentoId).first<Row>()
       : await db.prepare('SELECT valor_centavos FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
@@ -4656,64 +4689,101 @@ export async function settleCotista(
     }
   }
   const payments = Array.isArray(body.pagamentos) ? body.pagamentos as RealPayment[] : []
-  if (payments.length !== 1 || !payments[0] || typeof payments[0] !== 'object') {
-    throw new FinanceError('Informe um pagamento direto por confirmação', 'pagamento_direto_unico')
+  if (!payments.length || payments.some(p => !p || typeof p !== 'object')) {
+    throw new FinanceError('Informe pelo menos um pagamento direto', 'pagamentos_obrigatorios')
   }
-  const p = payments[0]
-  const requestKey = nullableText(p.idempotency_key)
-  if (!requestKey) throw new FinanceError('Identificador do pagamento obrigatório', 'idempotency_key_obrigatoria')
-  if (requestKey.length > 128) throw new FinanceError('Identificador do pagamento inválido', 'idempotency_key_invalida')
-  if (p.tipo_pagador !== 'COTISTA' || !p.pagador_cotista_id) throw new FinanceError('Pagamento direto exige identificar o cotista pagador', 'cotista_pagador_obrigatorio')
-  const payer = await db.prepare('SELECT id FROM cotista_aeronave WHERE id = ? AND aeronave_id = ?').bind(p.pagador_cotista_id, aeronaveId).first<Row>()
-  if (!payer) throw new FinanceError('Pagador não pertence à aeronave', 'pagador_invalido')
-  if (!validSettlementDate(String(p.data_pagamento || ''))) throw new FinanceError('Data de pagamento inválida', 'data_pagamento_invalida')
-  if (p.conta_bancaria_id) throw new FinanceError('Pagamento direto do cotista não utiliza uma conta bancária da Share', 'conta_share_em_pagamento_direto')
-  const amount = asPositiveCents(p.valor_centavos)
-  const allocations = Array.isArray(p.rateios) ? p.rateios : []
-  if (!allocations.length
-    || allocations.some(r => !r || typeof r.rateio_id !== 'string')
-    || new Set(allocations.map(r => r.rateio_id)).size !== allocations.length) {
-    throw new FinanceError('Distribuição de pagamento inválida', 'rateios_invalidos')
-  }
-  if (allocations.reduce((s, r) => s + asPositiveCents(r.valor_centavos), 0) !== amount) throw new FinanceError('Valor diferente da soma dos rateios', 'distribuicao_pagamento_invalida')
-  if (allocations.some(a => !rows.some(r => r.id === a.rateio_id))) {
-    throw new FinanceError('Rateio fora do lançamento', 'rateio_fora_da_conta')
-  }
-  const idempotencyPrefix = `DIRETO-COTISTA:${requestKey}:`
-  const existing = await db.prepare(`SELECT * FROM ${parcelasDoRateio(tabela)} WHERE status = 'CONFIRMADO' AND substr(idempotency_key, 1, ?) = ?`).bind(idempotencyPrefix.length, idempotencyPrefix).all<Row>()
-  if ((existing.results || []).length) {
+  const paymentKeys = new Set<string>()
+  const novosPagamentos: Array<{ pagamento: RealPayment; chave: string; rateios: Array<{ rateio_id: string; valor_centavos: number }> }> = []
+  for (const p of payments) {
+    const requestKey = nullableText(p.idempotency_key)
+    if (!requestKey) throw new FinanceError('Identificador do pagamento obrigatório', 'idempotency_key_obrigatoria')
+    if (requestKey.length > 128) throw new FinanceError('Identificador do pagamento inválido', 'idempotency_key_invalida')
+    if (paymentKeys.has(requestKey)) throw new FinanceError('Identificadores de pagamento duplicados', 'idempotency_key_duplicada')
+    paymentKeys.add(requestKey)
+    if (p.tipo_pagador !== 'COTISTA' || !p.pagador_cotista_id) throw new FinanceError('Pagamento direto exige identificar o cotista pagador', 'cotista_pagador_obrigatorio')
+    const payer = await db.prepare('SELECT id FROM cotista_aeronave WHERE id = ? AND aeronave_id = ?').bind(p.pagador_cotista_id, aeronaveId).first<Row>()
+    if (!payer) throw new FinanceError('Pagador não pertence à aeronave', 'pagador_invalido')
+    if (!validSettlementDate(String(p.data_pagamento || ''))) throw new FinanceError('Data de pagamento inválida', 'data_pagamento_invalida')
+    if (p.conta_bancaria_id) throw new FinanceError('Pagamento direto do cotista não utiliza uma conta bancária da Share', 'conta_share_em_pagamento_direto')
+    const amount = asPositiveCents(p.valor_centavos)
+    const allocations = Array.isArray(p.rateios) ? p.rateios : []
+    if (!allocations.length
+      || allocations.some(r => !r || typeof r.rateio_id !== 'string')
+      || new Set(allocations.map(r => r.rateio_id)).size !== allocations.length) {
+      throw new FinanceError('Distribuição de pagamento inválida', 'rateios_invalidos')
+    }
+    const rateios = allocations.map(a => ({ rateio_id: a.rateio_id, valor_centavos: asPositiveCents(a.valor_centavos) }))
+    if (rateios.reduce((sum, allocation) => sum + allocation.valor_centavos, 0) !== amount) throw new FinanceError('Valor diferente da soma dos rateios', 'distribuicao_pagamento_invalida')
+    if (rateios.some(a => !rows.some(r => r.id === a.rateio_id))) {
+      throw new FinanceError('Rateio fora do lançamento', 'rateio_fora_da_conta')
+    }
+    const idempotencyPrefix = `DIRETO-COTISTA:${requestKey}:`
+    const existing = await db.prepare(`SELECT * FROM ${parcelasDoRateio(tabela)} WHERE status = 'CONFIRMADO' AND substr(idempotency_key, 1, ?) = ?`).bind(idempotencyPrefix.length, idempotencyPrefix).all<Row>()
     const old = existing.results || []
-    if (old.some(o => o.pagador_cotista_id !== p.pagador_cotista_id || o.data_pagamento !== p.data_pagamento || o.tipo_pagador !== 'COTISTA') || old.length !== allocations.length || !allocations.every(a => old.some(o => o.idempotency_key === `DIRETO-COTISTA:${requestKey}:${a.rateio_id}` && o.valor_centavos === a.valor_centavos))) throw new FinanceError('Chave de pagamento reutilizada com outros dados', 'idempotencia_conflitante', 409)
-    if (aoConfirmar.length) await db.batch(aoConfirmar)
+    if (old.length) {
+      if (old.some(o => o.pagador_cotista_id !== p.pagador_cotista_id || o.data_pagamento !== p.data_pagamento || o.tipo_pagador !== 'COTISTA')
+        || old.length !== rateios.length
+        || !rateios.every(a => old.some(o => o.idempotency_key === `DIRETO-COTISTA:${requestKey}:${a.rateio_id}` && Number(o.valor_centavos) === a.valor_centavos))) {
+        throw new FinanceError('Chave de pagamento reutilizada com outros dados', 'idempotencia_conflitante', 409)
+      }
+      continue
+    }
+    novosPagamentos.push({ pagamento: p, chave: requestKey, rateios })
+  }
+  if (!novosPagamentos.length) {
+    if (cardContext?.statements.length || aoConfirmar.length) {
+      await commitSettlement(db, [
+        ...(cardContext?.statements ?? []),
+        settlementRevisionStatement(db, key, revision),
+        ...aoConfirmar,
+      ])
+    }
     return { ok: true, idempotent: true }
   }
-  const statements: D1PreparedStatement[] = [settlementRevisionStatement(db, key, revision)]
-  for (const a of allocations) {
-    const r = rows.find(r => r.id === a.rateio_id)!
-    if (['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO'].includes(upper(r.status))) throw new FinanceError('Rateio já liquidado ou cancelado', 'rateio_ja_liquidado', 409)
-    const next = Number(r.valor_pago_real_centavos || 0) + a.valor_centavos
-    if (next > Number(r.valor_rateado_centavos)) throw new FinanceError('Pagamento excede o saldo do rateio', 'rateio_excedido')
-    const anterior = parcelaAnterior(r, null, Boolean(movimentoId))
-    if (anterior) statements.push(registrarParcela(db, tabela, anterior))
-    statements.push(registrarParcela(db, tabela, {
-      id: id(), rateio_id: r.id, conta_receber_id: null, tipo_pagador: 'COTISTA', pagador_cotista_id: p.pagador_cotista_id,
-      valor_centavos: a.valor_centavos, data_pagamento: p.data_pagamento, conta_bancaria_id: null,
-      comprovante_url: nullableText(p.comprovante_url), forma_pagamento: nullableText(p.forma_pagamento), observacoes: nullableText(p.observacoes),
-      status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${r.id}`, criado_por: userId,
-    }))
-    statements.push(updateStatement(db, schema, tabela, {
-      valor_pago_real_centavos: next, status: next === Number(r.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
-      data_pagamento: p.data_pagamento,
-      ...(schema.get(tabela)?.has('url_doc') && p.comprovante_url && !r.url_doc ? { url_doc: p.comprovante_url } : {}),
-      pago_por: p.pagador_cotista_id, pago_diretamente: 1, registrado_por: registradoPor, atualizado_em: new Date().toISOString(),
-    }, 'id = ?', [r.id]))
+  const statements: D1PreparedStatement[] = [
+    ...(cardContext?.statements ?? []),
+    settlementRevisionStatement(db, key, revision),
+  ]
+  const valoresAtualizados = new Map(rows.map(r => [String(r.id), Number(r.valor_pago_real_centavos || 0)]))
+  const datasAtualizadas = new Map(rows.map(r => [String(r.id), nullableText(r.data_pagamento)]))
+  const rateiosComAnterior = new Set<string>()
+  for (const { pagamento: p, chave: requestKey, rateios: allocations } of novosPagamentos) {
+    for (const a of allocations) {
+      const r = rows.find(r => r.id === a.rateio_id)!
+      if (['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO'].includes(upper(r.status))) throw new FinanceError('Rateio já liquidado ou cancelado', 'rateio_ja_liquidado', 409)
+      const next = (valoresAtualizados.get(String(r.id)) || 0) + a.valor_centavos
+      if (next > Number(r.valor_rateado_centavos)) throw new FinanceError('Pagamento excede o saldo do rateio', 'rateio_excedido')
+      valoresAtualizados.set(String(r.id), next)
+      datasAtualizadas.set(String(r.id), String(p.data_pagamento))
+      if (!rateiosComAnterior.has(String(r.id))) {
+        const anterior = parcelaAnterior(r, null, Boolean(movimentoId))
+        if (anterior) statements.push(registrarParcela(db, tabela, anterior))
+        rateiosComAnterior.add(String(r.id))
+      }
+      statements.push(registrarParcela(db, tabela, {
+        id: id(), rateio_id: r.id, conta_receber_id: null, tipo_pagador: 'COTISTA', pagador_cotista_id: p.pagador_cotista_id,
+        valor_centavos: a.valor_centavos, data_pagamento: p.data_pagamento, conta_bancaria_id: null,
+        comprovante_url: nullableText(p.comprovante_url), forma_pagamento: nullableText(p.forma_pagamento), observacoes: nullableText(p.observacoes),
+        status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${r.id}`, criado_por: userId,
+      }))
+      statements.push(updateStatement(db, schema, tabela, {
+        valor_pago_real_centavos: next, status: next === Number(r.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
+        data_pagamento: p.data_pagamento,
+        ...(schema.get(tabela)?.has('url_doc') && p.comprovante_url && !r.url_doc ? { url_doc: p.comprovante_url } : {}),
+        pago_por: p.pagador_cotista_id, pago_diretamente: 1, registrado_por: registradoPor, atualizado_em: new Date().toISOString(),
+      }, 'id = ?', [r.id]))
+    }
   }
+  const dataPagamentoGrupo = [...datasAtualizadas.values()].filter((data): data is string => Boolean(data)).sort().pop() ?? null
+  const lancamentoTemRegistro = Boolean(schema.get('lancamentos')?.has('registrado_por'))
+  const movimentoTemRegistro = Boolean(schema.get('movimentos_holding')?.has('registrado_por'))
   // Parent is paid only when EVERY active allocation is settled (including allocations outside the selection).
   if (lancamentoId) statements.push(db.prepare(`UPDATE lancamentos SET status = CASE WHEN NOT EXISTS (
       SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'
         AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0)) THEN 'PAGO' ELSE 'EM_ABERTO' END,
     data_pagamento = CASE WHEN NOT EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0)) THEN ? ELSE NULL END,
-    pago_diretamente = 1, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(lancamentoId, lancamentoId, p.data_pagamento, lancamentoId))
+    pago_diretamente = 1${lancamentoTemRegistro ? ', registrado_por = ?' : ''}, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
+      lancamentoId, lancamentoId, dataPagamentoGrupo, ...(lancamentoTemRegistro ? [registradoPor] : []), lancamentoId))
   if (envioId && envioLancamentoId) statements.push(db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
     WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')
       AND EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')
@@ -4724,15 +4794,15 @@ export async function settleCotista(
     const quitado = `SELECT id FROM movimentos_holding WHERE id = ? AND status = 'PAGO' AND pago_diretamente = 1`
     statements.push(
       db.prepare(`UPDATE movimentos_holding SET status = 'PAGO', data_pagamento = ?, pago_diretamente = 1,
-        conta_bancaria_id = NULL, atualizado_em = CURRENT_TIMESTAMP
+        conta_bancaria_id = NULL${movimentoTemRegistro ? ', registrado_por = ?' : ''}, atualizado_em = CURRENT_TIMESTAMP
         WHERE id = ? AND NOT EXISTS (SELECT 1 FROM rateio_hold WHERE ${column} = ?
           AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
           AND COALESCE(valor_rateado_centavos, 0) > 0
           AND (COALESCE(pago_diretamente, 0) <> 1 OR valor_rateado_centavos > COALESCE(valor_pago_real_centavos, 0)))`)
-        .bind(p.data_pagamento, movimentoId, movimentoId),
+        .bind(dataPagamentoGrupo, ...(movimentoTemRegistro ? [registradoPor] : []), movimentoId, movimentoId),
       db.prepare(`UPDATE contas_apagar SET status = 'PAGO', data_pagamento = ?, banco_pagamento = NULL, atualizado_em = CURRENT_TIMESTAMP
         WHERE movimentos_id IN (${quitado}) AND UPPER(COALESCE(status, '')) NOT IN ('PAGO', 'CANCELADO')`)
-        .bind(p.data_pagamento, movimentoId),
+        .bind(dataPagamentoGrupo, movimentoId),
       db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
         WHERE (movimentos_holding_id = ? OR movimentacao_id = ?) AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')
           AND EXISTS (${quitado})`).bind(movimentoId, movimentoId, movimentoId),
@@ -4740,6 +4810,160 @@ export async function settleCotista(
   }
   await commitSettlement(db, [...statements, ...aoConfirmar])
   return { ok: true, idempotent: false, natureza: 'PAGAMENTO_DIRETO', lancamento_id: lancamentoId, envio_id: envioId }
+}
+
+export async function settleCotistaCard(db: Database, entityId: string, body: Row, userId: string | null): Promise<Row> {
+  const chaveRevisao = `direto:${entityId}`
+  const revision = await readSettlementRevision(db, chaveRevisao)
+  const lancamento = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(entityId).first<Row>()
+  if (!lancamento) throw new FinanceError('Lançamento não encontrado', 'lancamento_nao_encontrado', 404)
+  if (upper(lancamento.tipo_caixa) !== 'CLIENTE' || !['SAIDA', 'DESPESA'].includes(upper(lancamento.fluxo))
+    || ['RECIBO_SAIDA', 'NF_SAIDA', 'RECIBO_REEMBOLSO', 'REEMBOLSO'].includes(upper(lancamento.origem_tipo))
+    || asFlag(lancamento.reembolsavel)) {
+    throw new FinanceError('Esta operação deve usar o fluxo financeiro específico da origem', 'baixa_card_nao_suportada', 409)
+  }
+
+  const schema = await loadSchema(db)
+  const command = normalizeCommand({ ...lancamento, ...body, tipo_caixa: 'CLIENTE', fluxo: 'SAIDA' }, userId, { internal: true })
+  const metadata = await resolveLancamentoMetadata(db, command)
+  const amount = asPositiveCents(command.valor_centavos)
+  const existente = (await db.prepare(`SELECT * FROM rateio_despesas
+    WHERE lancamento_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO' ORDER BY id`).bind(entityId).all<Row>()).results || []
+  const linhasInformadas = Array.isArray(body.rateios) ? body.rateios as Row[] : null
+  if (!existente.length && body.criar_rateio !== true) {
+    throw new FinanceError('Confirme a criação do rateio e informe os cotistas', 'rateio_nao_vinculado', 409)
+  }
+  const linhas = linhasInformadas ?? existente
+  if (!linhas.length) throw new FinanceError('Informe os cotistas do rateio', 'rateio_obrigatorio')
+
+  const cotistas = linhas.map((linha) => nullableText(linha.cotista_id ?? linha.cotista_aeronave_id))
+  if (cotistas.some((cotistaId) => !cotistaId) || new Set(cotistas).size !== cotistas.length) {
+    throw new FinanceError('Cada linha do rateio deve identificar um cotista único', 'rateio_cotistas_invalidos')
+  }
+  const cotistaIds = cotistas as string[]
+  const placeholders = cotistaIds.map(() => '?').join(', ')
+  const cotistasValidos = (await db.prepare(`SELECT id, percentual_sociedade FROM cotista_aeronave
+    WHERE id IN (${placeholders}) AND aeronave_id = ? AND COALESCE(status, 'ativo') <> 'inativo'`)
+    .bind(...cotistaIds, lancamento.aeronave_id).all<Row>()).results || []
+  if (cotistasValidos.length !== cotistaIds.length) throw new FinanceError('Todos os cotistas do rateio devem pertencer à aeronave', 'rateio_cotistas_invalidos')
+
+  const percentualInformado = linhas.map((linha) => {
+    const valor = Number(linha.percentual ?? linha.percentual_uso ?? linha.percentual_sociedade ?? 0)
+    return Number.isFinite(valor) && valor > 0 ? valor : 0
+  })
+  const valores = linhas.map((linha) => asPositiveCents(linha.valor_centavos ?? linha.valor_rateado_centavos))
+  if (valores.reduce((sum, valor) => sum + valor, 0) !== amount) {
+    throw new FinanceError('A soma dos rateios deve ser igual ao total da despesa', 'rateio_total_divergente', 409)
+  }
+  const percentuais = percentualInformado.every(Boolean)
+    ? percentualInformado
+    : valores.map((valor) => valor * 100 / amount)
+  if (Math.abs(percentuais.reduce((sum, percentual) => sum + percentual, 0) - 100) > 0.01) {
+    throw new FinanceError('A soma dos percentuais do rateio deve ser 100%', 'rateio_percentual_invalido')
+  }
+
+  const existentesPorId = new Map(existente.map((linha) => [String(linha.id), linha]))
+  const existentesPorCotista = new Map(existente.map((linha) => [String(linha.cotista_id), linha]))
+  const usados = new Set<string>()
+  const aliasRateio = new Map<string, string>()
+  const rateios: Row[] = []
+  const statements: D1PreparedStatement[] = []
+  const dataEmissao = command.data
+  const dataVencimento = command.data_vencimento || null
+  const fornecedorId = nullableText(metadata.fornecedor_id)
+  const categoriaId = nullableText(command.categoria_cliente_id ?? command.categoria_id)
+  const categoriaNome = nullableText(metadata.categoria_nome)
+  const descricao = text(metadata.descricao)
+  const tipoRateio = normalizeRateioType(command.tipo_rateio)
+  const temPagamentoExistente = existente.some((linha) => Number(linha.valor_pago_real_centavos || 0) > 0
+    || ['PAGO', 'PAGO_DIRETAMENTE', 'RECEBIDO', 'REEMBOLSADO', 'LIQUIDADO'].includes(upper(linha.status)))
+
+  for (let index = 0; index < linhas.length; index += 1) {
+    const linha = linhas[index]
+    const cotistaId = cotistaIds[index]
+    const chaveCliente = nullableText(linha.id ?? linha.rateio_id ?? linha.chave) ?? cotistaId
+    const anterior = (chaveCliente && existentesPorId.get(chaveCliente)) || existentesPorCotista.get(cotistaId)
+    const rateioId = anterior ? String(anterior.id) : id()
+    if (usados.has(rateioId)) throw new FinanceError('Linha de rateio duplicada', 'rateios_invalidos')
+    usados.add(rateioId)
+    if (chaveCliente) aliasRateio.set(chaveCliente, rateioId)
+    aliasRateio.set(cotistaId, rateioId)
+    const percentualSociedade = Number(linha.percentual_sociedade ?? cotistasValidos.find((cotista) => cotista.id === cotistaId)?.percentual_sociedade ?? percentuais[index])
+    const valorAnterior = Number(anterior?.valor_rateado_centavos ?? 0)
+    const mudouRateio = !anterior || String(anterior.cotista_id) !== cotistaId || valorAnterior !== valores[index]
+      || Math.abs(Number(anterior?.percentual_uso ?? 0) - percentuais[index]) > 0.000001
+    if (temPagamentoExistente && mudouRateio) {
+      throw new FinanceError('Não é possível alterar rateios com pagamentos confirmados', 'rateio_pago_edicao_restrita', 409)
+    }
+    const valoresRateio: Row = {
+      lancamento_id: entityId, cotista_id: cotistaId, aeronave_id: lancamento.aeronave_id,
+      data_emissao: dataEmissao, data_vencimento: dataVencimento, periodicidade: nullableText(metadata.periodicidade),
+      categoria_id: categoriaId, categoria_nome: categoriaNome,
+      fornecedor_id: fornecedorId, tipo_rateio: tipoRateio,
+      percentual_sociedade: Number.isFinite(percentualSociedade) ? percentualSociedade : percentuais[index],
+      percentual_uso: percentuais[index], valor_total_centavos: amount,
+      valor_rateado_centavos: valores[index], descricao_despesa: descricao,
+      observacoes: nullableText(metadata.observacoes), atualizado_em: new Date().toISOString(),
+    }
+    const colunasRateio = schema.get('rateio_despesas')
+    if (anterior) {
+      const atualizaveis = Object.fromEntries(Object.entries(valoresRateio).filter(([campo]) => colunasRateio?.has(campo)))
+      if (Object.keys(atualizaveis).length) statements.push(updateStatement(db, schema, 'rateio_despesas', atualizaveis, 'id = ?', [rateioId]))
+      rateios.push({ ...anterior, ...valoresRateio, id: rateioId })
+    } else {
+      const valoresInsert = Object.fromEntries(Object.entries({
+        ...valoresRateio, id: rateioId, valor_pago_real_centavos: 0, pago_diretamente: 0, status: 'EM_ABERTO', criado_por: userId,
+      }).filter(([campo]) => colunasRateio?.has(campo)))
+      statements.push(insertStatement(db, schema, 'rateio_despesas', valoresInsert,
+        ['id', 'lancamento_id', 'cotista_id', 'aeronave_id', 'valor_rateado_centavos', 'status']))
+      rateios.push({ ...valoresRateio, id: rateioId, valor_pago_real_centavos: 0, pago_diretamente: 0, status: 'EM_ABERTO' })
+    }
+  }
+  for (const linha of existente) {
+    if (usados.has(String(linha.id))) continue
+    if (temPagamentoExistente || Number(linha.valor_pago_real_centavos || 0) > 0) {
+      throw new FinanceError('Não é possível remover rateios com pagamentos confirmados', 'rateio_pago_edicao_restrita', 409)
+    }
+    statements.push(updateStatement(db, schema, 'rateio_despesas', {
+      status: 'CANCELADO', atualizado_em: new Date().toISOString(),
+    }, 'id = ?', [linha.id]))
+  }
+
+  const camposLancamento: Row = {
+    descricao, valor_centavos: amount, data_emissao: dataEmissao, data_vencimento: dataVencimento,
+    periodicidade: nullableText(metadata.periodicidade), categoria_cliente_id: categoriaId,
+    categoria_nome: categoriaNome, fornecedores_favoritos_id: fornecedorId,
+    fornecedor_nome: nullableText(metadata.fornecedor_nome), tipo_rateio: tipoRateio,
+    observacoes: nullableText(metadata.observacoes), atualizado_em: new Date().toISOString(),
+  }
+  const camposLancamentoValidos = Object.fromEntries(Object.entries(camposLancamento)
+    .filter(([campo]) => schema.get('lancamentos')?.has(campo)))
+  if (Object.keys(camposLancamentoValidos).length) {
+    statements.push(updateStatement(db, schema, 'lancamentos', camposLancamentoValidos, 'id = ?', [entityId]))
+  }
+
+  const pagamentos = Array.isArray(body.pagamentos) ? body.pagamentos as Row[] : []
+  const pagamentosNormalizados = pagamentos.map((pagamento) => {
+    const alocacoesInformadas = Array.isArray(pagamento.rateios) ? pagamento.rateios as Row[] : []
+    const alocacoes = alocacoesInformadas.length ? alocacoesInformadas : (() => {
+      const doPagador = rateios.filter((rateio) => String(rateio.cotista_id) === String(pagamento.pagador_cotista_id))
+      if (doPagador.length !== 1) throw new FinanceError('Informe o rateio de destino do pagamento', 'rateios_invalidos')
+      return [{ rateio_id: doPagador[0].id, valor_centavos: pagamento.valor_centavos }]
+    })()
+    return {
+      ...pagamento,
+      rateios: alocacoes.map((alocacao: Row) => {
+        const referencia = text(alocacao.rateio_id ?? alocacao.id ?? alocacao.cotista_id)
+        const rateioId = aliasRateio.get(referencia) ?? (rateios.some((rateio) => rateio.id === referencia) ? referencia : null)
+        if (!rateioId) throw new FinanceError('Pagamento referencia rateio inexistente', 'rateio_fora_da_conta')
+        return { ...alocacao, rateio_id: rateioId }
+      }),
+    }
+  })
+  return settleCotista(db, entityId, { ...body, pagamentos: pagamentosNormalizados }, userId, [], undefined, {
+    natureza: 'PAGAMENTO_DIRETO', lancamento, rateios, statements, revision,
+    envio_id: null, envio_lancamento_id: null, movimento_id: null,
+  })
 }
 
 function receiptReplayMatches(p: RealPayment, saved: Row[]): boolean {

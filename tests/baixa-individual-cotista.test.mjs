@@ -12,6 +12,7 @@ function banco(comLancamento = true) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, data_pagamento TEXT, pago_diretamente INTEGER, atualizado_em TEXT, aeronave_id TEXT, origem_id TEXT, origem_tipo TEXT, reembolsavel INTEGER, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
+    ALTER TABLE lancamentos ADD COLUMN registrado_por TEXT;
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT);
     CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, cotista_id TEXT, aeronave_id TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT, pago_por TEXT, pago_diretamente INTEGER, atualizado_em TEXT);
     ALTER TABLE rateio_despesas ADD COLUMN baixas_json TEXT NOT NULL DEFAULT '[]';
@@ -39,6 +40,45 @@ function banco(comLancamento = true) {
   return { sqlite, prepare, async batch(stmts) { sqlite.exec('BEGIN'); try { const result=[];for(const s of stmts)result.push(await s.run());sqlite.exec('COMMIT');return result; }catch(e){sqlite.exec('ROLLBACK');throw e;} } };
 }
 const baixa = (cotista, valor=500000, extra={}) => ({pagamentos:[{idempotency_key:`pagamento-${cotista}-${valor}`,tipo_pagador:'COTISTA',pagador_cotista_id:cotista,valor_centavos:valor,data_pagamento:cotista==='a'?'2026-11-01':'2026-11-08',forma_pagamento:'PIX',comprovante_url:`https://documentos.test/${cotista}.pdf`,rateios:[{rateio_id:`r${cotista}`,valor_centavos:valor}],...extra}]});
+
+function bancoBaixaCard(comRateio = true) {
+  const db = banco(true);
+  db.sqlite.exec(`
+    ALTER TABLE lancamentos ADD COLUMN descricao TEXT DEFAULT 'Despesa original';
+    ALTER TABLE lancamentos ADD COLUMN data_emissao TEXT DEFAULT '2026-11-01';
+    ALTER TABLE lancamentos ADD COLUMN data_vencimento TEXT;
+    ALTER TABLE lancamentos ADD COLUMN periodicidade TEXT;
+    ALTER TABLE lancamentos ADD COLUMN categoria_cliente_id TEXT;
+    ALTER TABLE lancamentos ADD COLUMN categoria_nome TEXT;
+    ALTER TABLE lancamentos ADD COLUMN fornecedores_favoritos_id TEXT;
+    ALTER TABLE lancamentos ADD COLUMN fornecedor_nome TEXT;
+    ALTER TABLE lancamentos ADD COLUMN tipo_rateio TEXT;
+    ALTER TABLE lancamentos ADD COLUMN observacoes TEXT;
+    ALTER TABLE cotista_aeronave ADD COLUMN status TEXT DEFAULT 'ativo';
+    ALTER TABLE cotista_aeronave ADD COLUMN percentual_sociedade REAL DEFAULT 50;
+    ALTER TABLE rateio_despesas ADD COLUMN valor_total_centavos INTEGER DEFAULT 1000000;
+    ALTER TABLE rateio_despesas ADD COLUMN descricao_despesa TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN data_emissao TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN data_vencimento TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN periodicidade TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN categoria_id TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN categoria_nome TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN fornecedor_id TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN tipo_rateio TEXT;
+    ALTER TABLE rateio_despesas ADD COLUMN percentual_sociedade REAL;
+    ALTER TABLE rateio_despesas ADD COLUMN percentual_uso REAL;
+    ALTER TABLE rateio_despesas ADD COLUMN observacoes TEXT;
+    CREATE TABLE categoria_movimentacao_cliente (id TEXT PRIMARY KEY, nome TEXT);
+    INSERT INTO categoria_movimentacao_cliente VALUES ('cat-nova', 'Manutenção');
+    CREATE TABLE fornecedores_favoritos (id TEXT PRIMARY KEY, nome_completo TEXT, apelido TEXT);
+    INSERT INTO fornecedores_favoritos VALUES ('forn-novo', 'Fornecedor Novo', 'Fornecedor Novo');
+    CREATE TABLE fornecedores_combustivel (id TEXT, nome_fornecedor TEXT);
+    CREATE TABLE agenda_contatos_fornecedores (id TEXT, razao_social TEXT, empresa TEXT, nome_contato_responsavel TEXT);
+    UPDATE lancamentos SET descricao = 'Despesa original', data_emissao = '2026-11-01' WHERE id = 'l';
+  `);
+  if (!comRateio) db.sqlite.exec("DELETE FROM rateio_despesas WHERE lancamento_id = 'l'");
+  return db;
+}
 
 function bancoReembolso(comLancamento = true) {
   const db = banco(comLancamento);
@@ -202,6 +242,7 @@ test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pa
   assert.equal((await contextoBaixaCotista(db,'l')).rateios.length,2);
   await settleCotista(db,'l',baixa('a'),'usuario');
   assert.equal(db.sqlite.prepare("SELECT registrado_por FROM rateio_despesas WHERE id='ra'").get().registrado_por, 'Nome da Analista');
+  assert.equal(db.sqlite.prepare("SELECT registrado_por FROM lancamentos WHERE id='l'").get().registrado_por, 'Nome da Analista');
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status,'EM_ABERTO');
   assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id='rb'").get().status,'EM_ABERTO');
   assert.equal(db.sqlite.prepare("SELECT valor_pago_real_centavos FROM rateio_despesas WHERE id='rb'").get().valor_pago_real_centavos,null);
@@ -214,6 +255,82 @@ test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pa
   assert.equal((await pagamentosContextoBaixa(db, await contextoBaixaCotista(db,'l'))).length,2);
   assert.equal((await settleCotista(db,'l',baixa('b'),'usuario')).idempotent,true);
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n,2);
+});
+
+test('baixa-card cria rateio somente após decisão explícita e salva múltiplos pagamentos e metadados', async () => {
+  const db = bancoBaixaCard(false);
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
+  const payload = {
+    criar_rateio: true,
+    descricao: 'Revisão de motor',
+    valor_centavos: 1000000,
+    data_emissao: '2026-12-01',
+    data_vencimento: '2026-12-20',
+    periodicidade: 'ÚNICO',
+    categoria_id: 'cat-nova',
+    fornecedor_id: 'forn-novo',
+    rateios: [
+      { id: 'card-a', cotista_id: 'a', percentual: 40, valor_centavos: 400000 },
+      { id: 'card-b', cotista_id: 'b', percentual: 60, valor_centavos: 600000 },
+    ],
+    pagamentos: [
+      { idempotency_key: 'card-pagamento-a', tipo_pagador: 'COTISTA', pagador_cotista_id: 'a', valor_centavos: 400000,
+        data_pagamento: '2026-12-02', forma_pagamento: 'PIX', comprovante_url: '/comprovante-a.pdf',
+        rateios: [{ rateio_id: 'card-a', valor_centavos: 400000 }] },
+      { idempotency_key: 'card-pagamento-b', tipo_pagador: 'COTISTA', pagador_cotista_id: 'b', valor_centavos: 600000,
+        data_pagamento: '2026-12-03', forma_pagamento: 'TRANSFERENCIA', comprovante_url: '/comprovante-b.pdf' },
+    ],
+  };
+  const request = (body) => app.request('/api/financeiro/lancamentos/l/baixa-card', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }, { SHARE_DB: db });
+
+  const semDecisao = await request({ ...payload, criar_rateio: false });
+  assert.equal(semDecisao.status, 409);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
+
+  const resposta = await request(payload);
+  assert.equal(resposta.status, 200, await resposta.text());
+  assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Revisão de motor');
+  assert.equal(db.sqlite.prepare("SELECT data_vencimento FROM lancamentos WHERE id = 'l'").get().data_vencimento, '2026-12-20');
+  assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id = 'l'").get().status, 'PAGO');
+  const rateios = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE lancamento_id = 'l' ORDER BY cotista_id").all();
+  assert.deepEqual(rateios.map((r) => [r.cotista_id, r.valor_rateado_centavos, r.categoria_id, r.fornecedor_id]), [
+    ['a', 400000, 'cat-nova', 'forn-novo'], ['b', 600000, 'cat-nova', 'forn-novo'],
+  ]);
+  const pagamentos = await pagamentosContextoBaixa(db, await contextoBaixaCotista(db, 'l'));
+  assert.deepEqual(pagamentos.map((p) => [p.pagador_cotista_id, p.data_pagamento, p.comprovante_url]), [
+    ['a', '2026-12-02', '/comprovante-a.pdf'], ['b', '2026-12-03', '/comprovante-b.pdf'],
+  ]);
+  assert.equal((await (await request(payload)).json()).idempotent, true);
+  assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n, 2);
+});
+
+test('baixa-card desfaz metadados, rateios e pagamentos se qualquer statement falhar', async () => {
+  const db = bancoBaixaCard(false);
+  db.sqlite.exec("CREATE TRIGGER falhar_baixa_card BEFORE UPDATE OF baixas_json ON rateio_despesas BEGIN SELECT RAISE(ABORT, 'falha de baixa card'); END;");
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
+  const payload = {
+    criar_rateio: true, descricao: 'Não deve persistir', valor_centavos: 1000000,
+    data_emissao: '2026-12-01', data_vencimento: '2026-12-20',
+    rateios: [
+      { id: 'rollback-a', cotista_id: 'a', percentual: 50, valor_centavos: 500000 },
+      { id: 'rollback-b', cotista_id: 'b', percentual: 50, valor_centavos: 500000 },
+    ],
+    pagamentos: [
+      { idempotency_key: 'rollback-a', tipo_pagador: 'COTISTA', pagador_cotista_id: 'a', valor_centavos: 500000,
+        data_pagamento: '2026-12-02', rateios: [{ rateio_id: 'rollback-a', valor_centavos: 500000 }] },
+      { idempotency_key: 'rollback-b', tipo_pagador: 'COTISTA', pagador_cotista_id: 'b', valor_centavos: 500000,
+        data_pagamento: '2026-12-03', rateios: [{ rateio_id: 'rollback-b', valor_centavos: 500000 }] },
+    ],
+  };
+  const resposta = await app.request('/api/financeiro/lancamentos/l/baixa-card', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload),
+  }, { SHARE_DB: db });
+  assert.equal(resposta.status, 500);
+  assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Despesa original');
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
+  assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM financeiro_baixa_revisoes').get().n, 0);
 });
 
 test('pagamento parcial preserva saldo, rejeita excesso e respeita seleção de rateio', async () => {
@@ -296,7 +413,7 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
     ALTER TABLE envio_despesas ADD COLUMN movimentacao_id TEXT;
     CREATE TABLE hold_socios (id TEXT, nome TEXT);
     CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, aeronave_id TEXT, descricao TEXT, tipo_caixa TEXT,
-      fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, atualizado_em TEXT, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
+      fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, registrado_por TEXT, atualizado_em TEXT, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
     CREATE TABLE rateio_hold (id TEXT PRIMARY KEY, movimento_id TEXT, aeronave_id TEXT, socio_id TEXT,
       valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT,
       pago_por TEXT, pago_diretamente INTEGER, registrado_por TEXT, atualizado_em TEXT, baixas_json TEXT NOT NULL DEFAULT '[]');
@@ -329,8 +446,8 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
   assert.equal(contexto.pagamentos[0].comprovante_url, 'https://documentos.test/a.pdf');
   assert.equal(contexto.rateios[0].registrado_por, undefined);
   assert.equal((await confirmar('b')).status, 200);
-  const mov = db.sqlite.prepare("SELECT status, pago_diretamente, conta_bancaria_id FROM movimentos_holding WHERE id = 'mh'").get();
-  assert.deepEqual({ ...mov }, { status: 'PAGO', pago_diretamente: 1, conta_bancaria_id: null });
+  const mov = db.sqlite.prepare("SELECT status, pago_diretamente, conta_bancaria_id, registrado_por FROM movimentos_holding WHERE id = 'mh'").get();
+  assert.deepEqual({ ...mov }, { status: 'PAGO', pago_diretamente: 1, conta_bancaria_id: null, registrado_por: 'Nome da Analista' });
   assert.equal(db.sqlite.prepare("SELECT status FROM contas_apagar WHERE movimentos_id = 'mh'").get().status, 'PAGO');
   assert.equal((await (await confirmar('b')).json()).idempotent, true);
 });

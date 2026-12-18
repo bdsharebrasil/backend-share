@@ -1,4 +1,4 @@
-import { FinanceError, insertStatement, loadSchema, chaveBaixaDiretaHolding, commitSettlement, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from './FinanceiroKernel'
+import { FinanceError, insertStatement, loadSchema, chaveBaixaDiretaHolding, commitSettlement, nomeResponsavelFinanceiro, readSettlementRevision, responsavelBaixaDireta, settlementRevisionStatement } from './FinanceiroKernel'
 import { mensagemFinanceiraStatements } from './financeiroNotifications'
 import { usuarioPodeGerenciarFinanceiro } from './financeiroAuth'
 
@@ -25,7 +25,10 @@ export async function baixarMovimentoHolding(db: Database, movimentoId: string, 
   if (caixaOrigem === 'SHARE' && marcouPagamentoDireto) fail('Pagamento direto só está disponível no caixa Holding', 'pagamento_direto_so_disponivel_no_caixa_holding')
   if (!isoDate(dataPagamento) || (!bancoId && !pagamentoDireto)) fail('Data e conta bancária são obrigatórias', 'data_e_conta_bancaria_obrigatorias')
   const schema = await loadSchema(db)
-  const registradoPor = pagamentoDireto ? await responsavelBaixaDireta(db, userId) : null
+  const registradoPor = pagamentoDireto
+    ? await responsavelBaixaDireta(db, userId)
+    : await nomeResponsavelFinanceiro(db, userId)
+  const registraMovimento = Boolean(schema.get('movimentos_holding')?.has('registrado_por'))
   const chaveRevisao = chaveBaixaDiretaHolding(movimentoId)
   const usaRevisao = Boolean(schema.get('financeiro_baixa_revisoes')?.has('chave'))
   const revisao = usaRevisao ? await readSettlementRevision(db, chaveRevisao) : 0
@@ -53,8 +56,9 @@ export async function baixarMovimentoHolding(db: Database, movimentoId: string, 
   const reembolsoShare = !entrada && caixaOrigem === 'SHARE' ? { lancamentoId: crypto.randomUUID(), contaReceberId: crypto.randomUUID() } : null
   const statements: D1PreparedStatement[] = [
     ...(usaRevisao ? [settlementRevisionStatement(db, chaveRevisao, revisao)] : []),
-    db.prepare('UPDATE movimentos_holding SET status = ?, data_pagamento = ?, conta_bancaria_id = ?, pago_diretamente = ?, forma_pagamento = ?, comprovante_url = COALESCE(?, comprovante_url), atualizado_em = CURRENT_TIMESTAMP WHERE id = ?')
-      .bind(statusFinal, dataPagamento, pagamentoDireto ? null : bancoId, pagamentoDireto ? 1 : 0, body.forma_pagamento ?? null, body.comprovante_url ?? null, movimentoId),
+    db.prepare(`UPDATE movimentos_holding SET status = ?, data_pagamento = ?, conta_bancaria_id = ?, pago_diretamente = ?, forma_pagamento = ?, comprovante_url = COALESCE(?, comprovante_url)${registraMovimento ? ', registrado_por = COALESCE(?, registrado_por)' : ''}, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`)
+      .bind(statusFinal, dataPagamento, pagamentoDireto ? null : bancoId, pagamentoDireto ? 1 : 0, body.forma_pagamento ?? null,
+        body.comprovante_url ?? null, ...(registraMovimento ? [registradoPor] : []), movimentoId),
     db.prepare("UPDATE rateio_hold SET status = ?, data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, pago_diretamente = ?, registrado_por = COALESCE(?, registrado_por), atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> 'CANCELADO'")
       .bind(entrada || caixaOrigem !== 'SHARE' ? statusFinal : 'PAGO', dataPagamento, pagamentoDireto ? 1 : 0, registradoPor, movimentoId),
     ...(!entrada ? [db.prepare("UPDATE contas_apagar SET status = 'PAGO', data_pagamento = ?, banco_pagamento = ?, comprovante_pagamento_url = COALESCE(?, comprovante_pagamento_url), atualizado_em = CURRENT_TIMESTAMP WHERE movimentos_id = ? AND UPPER(status) NOT IN ('PAGO', 'CANCELADO')")
