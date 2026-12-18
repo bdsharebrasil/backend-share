@@ -11,7 +11,7 @@ import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from '../src
 function banco(comLancamento = true) {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
-    CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, data_pagamento TEXT, pago_diretamente INTEGER, atualizado_em TEXT, aeronave_id TEXT, origem_id TEXT, origem_tipo TEXT, reembolsavel INTEGER, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
+    CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, grupo_categoria TEXT DEFAULT 'CAIXA CLIENTE', fluxo TEXT, status TEXT, data_pagamento TEXT, pago_diretamente INTEGER, atualizado_em TEXT, aeronave_id TEXT, origem_id TEXT, origem_tipo TEXT, reembolsavel INTEGER, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
     ALTER TABLE lancamentos ADD COLUMN registrado_por TEXT;
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT);
     CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, cotista_id TEXT, aeronave_id TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT, data_pagamento TEXT, pago_por TEXT, pago_diretamente INTEGER, atualizado_em TEXT);
@@ -20,7 +20,7 @@ function banco(comLancamento = true) {
     CREATE TABLE financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);
     CREATE TABLE contas_areceber (id TEXT, lancamentos_id TEXT, recibos_saida_id TEXT, nf_saida_id TEXT, status TEXT);
     CREATE TABLE reembolsos (conta_receber_id TEXT, lancamento_cliente_id TEXT);
-    CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, tipo TEXT, tipo_caixa TEXT, descricao TEXT, aeronave_id TEXT, status TEXT, atualizado_em TEXT);
+    CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, tipo TEXT, tipo_caixa TEXT, grupo_categoria TEXT DEFAULT 'CAIXA CLIENTE', descricao TEXT, aeronave_id TEXT, status TEXT, atualizado_em TEXT);
     CREATE TABLE user_profiles (id TEXT PRIMARY KEY, status TEXT, tipo_user TEXT, departamento TEXT, nome_exibicao TEXT, nome_completo TEXT);
     CREATE TABLE usuarios_funcoes (user_id TEXT, funcao TEXT);
     INSERT INTO user_profiles VALUES ('usuario', 'ATIVO', 'user', NULL, NULL, 'Nome da Analista'),
@@ -130,7 +130,7 @@ function bancoReembolso(comLancamento = true) {
     ALTER TABLE rateio_despesas ADD COLUMN percentual_uso REAL DEFAULT 50;
   `);
   const colunas = {
-    lancamentos: ['cotista_aeronave_id', 'categoria_share_id', 'categoria_cliente_id', 'categoria_nome', 'grupo_categoria',
+    lancamentos: ['cotista_aeronave_id', 'categoria_share_id', 'categoria_cliente_id', 'categoria_nome',
       'periodicidade', 'fornecedores_favoritos_id', 'fornecedor_nome', 'subcategoria_1', 'subcategoria_2', 'subcategoria_3',
       'subcategoria_4', 'data_vencimento', 'colaborador_id', 'criado_por', 'pago_por', 'tipo_rateio', 'observacoes',
       'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_doc', 'numero_demonstrativo',
@@ -257,11 +257,10 @@ test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pa
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n,2);
 });
 
-test('baixa-card cria rateio somente após decisão explícita e salva múltiplos pagamentos e metadados', async () => {
-  const db = bancoBaixaCard(false);
+test('baixa-card liquida rateios existentes e não depende de flag para criá-los', async () => {
+  const db = bancoBaixaCard(true);
   const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
   const payload = {
-    criar_rateio: true,
     descricao: 'Revisão de motor',
     valor_centavos: 1000000,
     data_emissao: '2026-12-01',
@@ -285,10 +284,6 @@ test('baixa-card cria rateio somente após decisão explícita e salva múltiplo
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   }, { SHARE_DB: db });
 
-  const semDecisao = await request({ ...payload, criar_rateio: false });
-  assert.equal(semDecisao.status, 409);
-  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
-
   const resposta = await request(payload);
   assert.equal(resposta.status, 200, await resposta.text());
   assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Revisão de motor');
@@ -306,12 +301,12 @@ test('baixa-card cria rateio somente após decisão explícita e salva múltiplo
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n, 2);
 });
 
-test('baixa-card desfaz metadados, rateios e pagamentos se qualquer statement falhar', async () => {
-  const db = bancoBaixaCard(false);
+test('baixa-card desfaz metadados e pagamentos se qualquer statement falhar', async () => {
+  const db = bancoBaixaCard(true);
   db.sqlite.exec("CREATE TRIGGER falhar_baixa_card BEFORE UPDATE OF baixas_json ON rateio_despesas BEGIN SELECT RAISE(ABORT, 'falha de baixa card'); END;");
   const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
   const payload = {
-    criar_rateio: true, descricao: 'Não deve persistir', valor_centavos: 1000000,
+    descricao: 'Não deve persistir', valor_centavos: 1000000,
     data_emissao: '2026-12-01', data_vencimento: '2026-12-20',
     rateios: [
       { id: 'rollback-a', cotista_id: 'a', percentual: 50, valor_centavos: 500000 },
@@ -329,7 +324,7 @@ test('baixa-card desfaz metadados, rateios e pagamentos se qualquer statement fa
   }, { SHARE_DB: db });
   assert.equal(resposta.status, 500);
   assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Despesa original');
-  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 2);
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM financeiro_baixa_revisoes').get().n, 0);
 });
 

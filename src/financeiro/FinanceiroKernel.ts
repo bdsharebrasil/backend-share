@@ -4344,10 +4344,10 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
   const referenciaId = nullableText(allocation?.lancamento_id) ?? entityId
   const lancamento = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(referenciaId).first<Row>()
   if (!lancamento) {
-    const envio = await db.prepare(`SELECT id, tipo, tipo_caixa, status, descricao, aeronave_id, lancamento_id
-      FROM envio_despesas WHERE id = ? OR lancamento_id = ?
+    const envio = await db.prepare(`SELECT * FROM envio_despesas WHERE id = ? OR lancamento_id = ?
       ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1`).bind(referenciaId, referenciaId, referenciaId).first<Row>()
-    if (envio && (upper(envio.tipo) === 'CLIENTE' || upper(envio.tipo_caixa) === 'CLIENTE')) {
+    if (envio && (upper(envio.tipo) === 'CLIENTE' || upper(envio.tipo_caixa) === 'CLIENTE')
+      && upper(envio.grupo_categoria) === 'CAIXA CLIENTE') {
       if (upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
       const envioLancamentoId = nullableText(envio.lancamento_id) ?? String(envio.id)
       const rows = allocation
@@ -4364,6 +4364,7 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
         cotista_id: allocation?.cotista_id ?? rows[0].cotista_id,
       }
     }
+    if (envio) throw new FinanceError('Baixa direta exige envio CLIENTE no grupo CAIXA CLIENTE', 'baixa_nao_suportada', 409)
     throw new FinanceError('Lançamento vinculado não encontrado', 'lancamento_nao_encontrado', 404)
   }
   if (['CANCELADO', 'ESTORNO'].includes(upper(lancamento.status)) || upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
@@ -4381,7 +4382,8 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
     if (!rateios.length) throw new FinanceError('Obrigação sem rateio vinculado. Regularize antes da baixa.', 'rateio_nao_vinculado', 409)
     return { natureza: 'RECEBIMENTO_SHARE', conta_id: conta.id, conta_status: conta.status, rateio_tabela: conta.movimentos_id ? 'rateio_hold' : 'rateio_despesas', lancamento, rateios, cotista_id: conta.cotista_id }
   }
-  if (upper(lancamento.tipo_caixa) !== 'CLIENTE' || !['SAIDA', 'DESPESA'].includes(upper(lancamento.fluxo))) throw new FinanceError('Utilize a baixa específica desta operação financeira', 'baixa_nao_suportada', 409)
+  if (upper(lancamento.tipo_caixa) !== 'CLIENTE' || !['SAIDA', 'DESPESA'].includes(upper(lancamento.fluxo))
+    || upper(lancamento.grupo_categoria) !== 'CAIXA CLIENTE') throw new FinanceError('Utilize a baixa específica desta operação financeira', 'baixa_nao_suportada', 409)
   if (['RECIBO_SAIDA', 'NF_SAIDA', 'RECIBO_REEMBOLSO', 'REEMBOLSO'].includes(upper(lancamento.origem_tipo)) || asFlag(lancamento.reembolsavel)) throw new FinanceError('Cobrança da Share sem conta a receber válida. Regularize os vínculos.', 'conta_nao_vinculada', 409)
   const rows = allocation ? [allocation] : (await db.prepare("SELECT * FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' ORDER BY id").bind(lancamento.id).all<Row>()).results || []
   if (!rows.length) throw new FinanceError('Despesa sem rateio. Defina a responsabilidade antes da baixa.', 'rateio_nao_vinculado', 409)
@@ -4817,7 +4819,8 @@ export async function settleCotistaCard(db: Database, entityId: string, body: Ro
   const revision = await readSettlementRevision(db, chaveRevisao)
   const lancamento = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(entityId).first<Row>()
   if (!lancamento) throw new FinanceError('Lançamento não encontrado', 'lancamento_nao_encontrado', 404)
-  if (upper(lancamento.tipo_caixa) !== 'CLIENTE' || !['SAIDA', 'DESPESA'].includes(upper(lancamento.fluxo))
+  if (upper(lancamento.tipo_caixa) !== 'CLIENTE' || upper(lancamento.grupo_categoria) !== 'CAIXA CLIENTE'
+    || !['SAIDA', 'DESPESA'].includes(upper(lancamento.fluxo))
     || ['RECIBO_SAIDA', 'NF_SAIDA', 'RECIBO_REEMBOLSO', 'REEMBOLSO'].includes(upper(lancamento.origem_tipo))
     || asFlag(lancamento.reembolsavel)) {
     throw new FinanceError('Esta operação deve usar o fluxo financeiro específico da origem', 'baixa_card_nao_suportada', 409)
@@ -4830,9 +4833,7 @@ export async function settleCotistaCard(db: Database, entityId: string, body: Ro
   const existente = (await db.prepare(`SELECT * FROM rateio_despesas
     WHERE lancamento_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO' ORDER BY id`).bind(entityId).all<Row>()).results || []
   const linhasInformadas = Array.isArray(body.rateios) ? body.rateios as Row[] : null
-  if (!existente.length && body.criar_rateio !== true) {
-    throw new FinanceError('Confirme a criação do rateio e informe os cotistas', 'rateio_nao_vinculado', 409)
-  }
+  if (!existente.length) throw new FinanceError('Somente despesas já vinculadas a rateio_despesas podem receber baixa pelo cotista', 'rateio_nao_vinculado', 409)
   const linhas = linhasInformadas ?? existente
   if (!linhas.length) throw new FinanceError('Informe os cotistas do rateio', 'rateio_obrigatorio')
 

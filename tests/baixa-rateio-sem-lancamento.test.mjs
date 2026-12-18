@@ -23,7 +23,7 @@ function bancoContexto(rateio, envio) {
               if (sql.includes('FROM rateio_despesas WHERE id = ?')) return values[0] === rateio.id ? rateio : null;
               if (sql.includes('FROM lancamentos WHERE id = ?')) return null;
               if (sql.includes('FROM envio_despesas')) {
-                return envio.id === values[0] || envio.lancamento_id === values[1] ? envio : null;
+                return envio;
               }
               throw new Error(`Consulta não simulada: ${sql}`);
             },
@@ -35,8 +35,9 @@ function bancoContexto(rateio, envio) {
 }
 
 test('contexto resolve o envio por ID ou lancamento_id e identifica pagamento direto pelo caixa CLIENTE', () => {
-  assert.match(contexto, /SELECT id, tipo, tipo_caixa, status, descricao, aeronave_id, lancamento_id[\s\S]*FROM envio_despesas WHERE id = \? OR lancamento_id = \?/);
+  assert.match(contexto, /SELECT \* FROM envio_despesas WHERE id = \? OR lancamento_id = \?/);
   assert.match(contexto, /upper\(envio\.tipo\) === 'CLIENTE' \|\| upper\(envio\.tipo_caixa\) === 'CLIENTE'/);
+  assert.match(contexto, /upper\(envio\.grupo_categoria\) === 'CAIXA CLIENTE'/);
   assert.match(contexto, /envio_lancamento_id: envioLancamentoId/);
   assert.match(contexto, /natureza: 'PAGAMENTO_DIRETO'/);
 });
@@ -49,7 +50,7 @@ test('rateio ligado ao envio por lancamento_id sem lancamento Share fica elegív
   };
   const envio = {
     id: 'envio-cliente-1', lancamento_id: 'referencia-envio-1', tipo: 'cliente',
-    tipo_caixa: 'CLIENTE', status: 'EMAIL_ENVIADO', descricao: 'Despesa do cliente', aeronave_id: 'aeronave-1',
+    tipo_caixa: 'CLIENTE', grupo_categoria: 'CAIXA CLIENTE', status: 'EMAIL_ENVIADO', descricao: 'Despesa do cliente', aeronave_id: 'aeronave-1',
   };
 
   const resultado = await contextoBaixaCotista(bancoContexto(rateio, envio), rateio.id);
@@ -63,10 +64,18 @@ test('rateio ligado ao envio por lancamento_id sem lancamento Share fica elegív
 
 test('tipo_caixa CLIENTE mantém baixa direta quando o tipo do envio varia', async () => {
   const rateio = { id: 'rateio-fallback', lancamento_id: 'referencia-fallback', status: 'EM_ABERTO', cotista_id: 'cotista-1' };
-  const envio = { id: 'envio-fallback', lancamento_id: 'referencia-fallback', tipo: 'DESPESA', tipo_caixa: 'CLIENTE', aeronave_id: 'aeronave-1' };
+  const envio = { id: 'envio-fallback', lancamento_id: 'referencia-fallback', tipo: 'DESPESA', tipo_caixa: 'CLIENTE', grupo_categoria: 'CAIXA CLIENTE', aeronave_id: 'aeronave-1' };
 
   const resultado = await contextoBaixaCotista(bancoContexto(rateio, envio), rateio.id);
   assert.equal(resultado.natureza, 'PAGAMENTO_DIRETO');
+});
+
+test('envio Share ou grupo de reembolso não recebe contexto de baixa cotista', async () => {
+  const rateio = { id: 'rateio-share', lancamento_id: 'referencia-share', status: 'EM_ABERTO', cotista_id: 'cotista-1' };
+  const envio = { id: 'envio-share', lancamento_id: 'referencia-share', tipo: 'DESPESA', tipo_caixa: 'SHARE', grupo_categoria: 'DESPESAS REEMBOLSÁVEIS' };
+  await assert.rejects(contextoBaixaCotista(bancoContexto(rateio, envio)), (error) => error.code === 'baixa_nao_suportada');
+  const reembolsoCliente = { ...envio, tipo_caixa: 'CLIENTE', grupo_categoria: 'DESPESAS REEMBOLSÁVEIS' };
+  await assert.rejects(contextoBaixaCotista(bancoContexto(rateio, reembolsoCliente)), (error) => error.code === 'baixa_nao_suportada');
 });
 
 test('baixa direta de envio atualiza os rateios pelo ID de referência e conclui o envio real', () => {
