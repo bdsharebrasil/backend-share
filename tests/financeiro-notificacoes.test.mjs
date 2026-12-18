@@ -6,6 +6,7 @@ import { Hono } from 'hono'
 import { notificacoesRoutes } from '../src/financeiro/notificacoes/routes.ts'
 
 const migration = await readFile(new URL('../migrations/20261217_contas_apagar_lembrete_notificacao.sql', import.meta.url), 'utf8')
+const migrationLembreteVencimento = await readFile(new URL('../migrations/20261218_contas_apagar_lembrete_dias_antes.sql', import.meta.url), 'utf8')
 
 function ambiente(tipoUser = 'admin') {
   const sqlite = new DatabaseSync(':memory:')
@@ -34,6 +35,7 @@ function ambiente(tipoUser = 'admin') {
     INSERT INTO cliente(id, razao_social) VALUES ('cliente-1', 'Cliente do cotista');
   `)
   sqlite.exec(migration)
+  sqlite.exec(migrationLembreteVencimento)
 
   const prepare = (sql, values = []) => ({
     bind(...args) { return prepare(sql, args) },
@@ -62,12 +64,13 @@ function inserirDespesa(sqlite, {
   movimentosId = null,
   cotistaId = 'cotista-1',
   dataVencimento = '2026-12-20',
+  diasAntes = null,
 } = {}) {
   sqlite.prepare('INSERT INTO lancamentos(id, descricao, tipo_caixa) VALUES (?, ?, ?)').run(`l-${id}`, 'Reembolso colaborador', tipoCaixa)
   sqlite.prepare(`
-    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, cotista_id, colaborador_id, lembrete_30min)
-    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', ?, NULL, ?)
-  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, cotistaId, lembrete)
+    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, cotista_id, colaborador_id, lembrete_30min, lembrete_dias_antes)
+    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', ?, NULL, ?, ?)
+  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, cotistaId, lembrete, diasAntes)
 }
 
 test('notificações listam apenas despesas Share pendentes e incluem o beneficiário', async (t) => {
@@ -110,6 +113,52 @@ test('adiar notificação mantém a conta em aberto e ela volta a aparecer no ho
   const baixaAntiga = await app.request('/api/financeiro/notificacoes/despesa-1/baixa', { method: 'POST' }, env)
   assert.equal(baixaAntiga.status, 404)
   assert.equal(sqlite.prepare("SELECT status FROM contas_apagar WHERE id = 'despesa-1'").get().status, 'EM_ABERTO')
+})
+
+test('configurar lembrete de vencimento limita os dias e exibe a despesa na data de antecedência escolhida', async (t) => {
+  const { app, env, sqlite } = ambiente()
+  t.after(() => sqlite.close())
+  const vencimentoFuturo = sqlite.prepare("SELECT date('now', '-3 hours', '+5 days') AS data").get().data
+  inserirDespesa(sqlite, { dataVencimento: vencimentoFuturo, lembrete: '2099-01-01T00:00:00.000Z' })
+
+  const response = await app.request('/api/financeiro/notificacoes/despesa-1/lembrete-vencimento', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ dias_antes: 3 }),
+  }, env)
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { success: true, conta_pagar_id: 'despesa-1', dias_antes: 3 })
+  assert.equal(sqlite.prepare("SELECT lembrete_dias_antes FROM contas_apagar WHERE id = 'despesa-1'").get().lembrete_dias_antes, 3)
+  assert.equal(sqlite.prepare("SELECT lembrete_30min FROM contas_apagar WHERE id = 'despesa-1'").get().lembrete_30min, null)
+
+  const antesDaData = await app.request('/api/financeiro/notificacoes', {}, env)
+  assert.deepEqual((await antesDaData.json()).despesas, [])
+
+  const dataDeAviso = sqlite.prepare("SELECT date('now', '-3 hours', '+3 days') AS data").get().data
+  sqlite.prepare("UPDATE contas_apagar SET data_vencimento = ? WHERE id = 'despesa-1'").run(dataDeAviso)
+  const naDataEscolhida = await app.request('/api/financeiro/notificacoes', {}, env)
+  assert.equal((await naDataEscolhida.json()).despesas.length, 1)
+
+  const valorInvalido = await app.request('/api/financeiro/notificacoes/despesa-1/lembrete-vencimento', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ dias_antes: 4 }),
+  }, env)
+  assert.equal(valorInvalido.status, 400)
+  assert.equal(sqlite.prepare("SELECT lembrete_dias_antes FROM contas_apagar WHERE id = 'despesa-1'").get().lembrete_dias_antes, 3)
+})
+
+test('lembrete por vencimento não aceita conta sem vencimento', async (t) => {
+  const { app, env, sqlite } = ambiente()
+  t.after(() => sqlite.close())
+  inserirDespesa(sqlite, { dataVencimento: null })
+
+  const response = await app.request('/api/financeiro/notificacoes/despesa-1/lembrete-vencimento', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ dias_antes: 2 }),
+  }, env)
+  assert.equal(response.status, 404)
 })
 
 test('agendar pagamento altera apenas o vencimento e valida a data', async (t) => {

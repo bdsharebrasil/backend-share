@@ -29,7 +29,7 @@ function dataValida(data: string): boolean {
 
 notificacoesRoutes.get('/', requireNotificationAccess, async (c) => {
   const despesas = await c.env.SHARE_DB.prepare(`
-    SELECT cp.id, cp.valor_centavos, cp.data_vencimento, cp.descricao,
+    SELECT cp.id, cp.valor_centavos, cp.data_vencimento, cp.lembrete_dias_antes, cp.descricao,
            cp.categoria_nome, l.descricao AS lancamento_descricao,
            a.matricula_registro AS aeronave,
            COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS socio_nome,
@@ -56,6 +56,10 @@ notificacoesRoutes.get('/', requireNotificationAccess, async (c) => {
       AND cp.movimentos_id IS NULL
       AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
       AND (cp.lembrete_30min IS NULL OR datetime(cp.lembrete_30min) <= datetime('now'))
+      AND (
+        cp.lembrete_dias_antes IS NULL
+        OR date(cp.data_vencimento, '-' || cp.lembrete_dias_antes || ' days') <= date('now', '-3 hours')
+      )
     ORDER BY date(cp.data_vencimento) ASC, cp.id ASC
   `).all<Record<string, unknown>>()
 
@@ -83,6 +87,37 @@ notificacoesRoutes.post('/:id/lembrar', requireNotificationAccess, async (c) => 
   }
 
   return c.json({ success: true, conta_pagar_id: id, lembrete_em: lembreteEm })
+})
+
+notificacoesRoutes.patch('/:id/lembrete-vencimento', requireNotificationAccess, async (c) => {
+  const id = c.req.param('id')
+  const body: Record<string, unknown> = await c.req.json<Record<string, unknown>>().catch(() => ({}))
+  const diasAntes = body.dias_antes
+
+  if (typeof diasAntes !== 'number' || !Number.isInteger(diasAntes) || ![1, 2, 3].includes(diasAntes)) {
+    return c.json({ error: 'dias_antes_invalido', message: 'Escolha 1, 2 ou 3 dias antes do vencimento.' }, 400)
+  }
+
+  const result = await c.env.SHARE_DB.prepare(`
+    UPDATE contas_apagar
+       SET lembrete_dias_antes = ?, lembrete_30min = NULL, atualizado_em = CURRENT_TIMESTAMP
+     WHERE id = ?
+       AND UPPER(COALESCE(status, '')) = 'EM_ABERTO'
+       AND movimentos_id IS NULL
+       AND data_vencimento IS NOT NULL
+       AND date(data_vencimento) IS NOT NULL
+       AND EXISTS (
+         SELECT 1 FROM lancamentos l
+          WHERE l.id = contas_apagar.lancamentos_id
+            AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
+       )
+  `).bind(diasAntes, id).run()
+
+  if (result.meta.changes === 0) {
+    return c.json({ error: 'despesa_share_nao_encontrada_ou_sem_vencimento' }, 404)
+  }
+
+  return c.json({ success: true, conta_pagar_id: id, dias_antes: diasAntes })
 })
 
 notificacoesRoutes.patch('/:id/agendar-pagamento', requireNotificationAccess, async (c) => {
