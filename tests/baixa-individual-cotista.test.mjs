@@ -257,10 +257,11 @@ test('duas baixas diretas têm datas e comprovantes individuais; nulo mantém pa
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n,2);
 });
 
-test('baixa-card liquida rateios existentes e não depende de flag para criá-los', async () => {
-  const db = bancoBaixaCard(true);
+test('baixa-card cria rateio somente após decisão explícita e salva múltiplos pagamentos e metadados', async () => {
+  const db = bancoBaixaCard(false);
   const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
   const payload = {
+    criar_rateio: true,
     descricao: 'Revisão de motor',
     valor_centavos: 1000000,
     data_emissao: '2026-12-01',
@@ -284,6 +285,10 @@ test('baixa-card liquida rateios existentes e não depende de flag para criá-lo
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
   }, { SHARE_DB: db });
 
+  const semDecisao = await request({ ...payload, criar_rateio: false });
+  assert.equal(semDecisao.status, 409);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
+
   const resposta = await request(payload);
   assert.equal(resposta.status, 200, await resposta.text());
   assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Revisão de motor');
@@ -301,12 +306,27 @@ test('baixa-card liquida rateios existentes e não depende de flag para criá-lo
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n, 2);
 });
 
-test('baixa-card desfaz metadados e pagamentos se qualquer statement falhar', async () => {
-  const db = bancoBaixaCard(true);
+test('baixa-card não cria rateio para lançamento que já foi baixado', async () => {
+  const db = bancoBaixaCard(false);
+  db.sqlite.exec("UPDATE lancamentos SET status = 'PAGO' WHERE id = 'l'");
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
+  const resposta = await app.request('/api/financeiro/lancamentos/l/baixa-card', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ criar_rateio: true, valor_centavos: 1000000, rateios: [
+      { id: 'paid-a', cotista_id: 'a', percentual: 50, valor_centavos: 500000 },
+      { id: 'paid-b', cotista_id: 'b', percentual: 50, valor_centavos: 500000 },
+    ] }),
+  }, { SHARE_DB: db });
+  assert.equal(resposta.status, 409);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
+});
+
+test('baixa-card desfaz metadados, rateios e pagamentos se qualquer statement falhar', async () => {
+  const db = bancoBaixaCard(false);
   db.sqlite.exec("CREATE TRIGGER falhar_baixa_card BEFORE UPDATE OF baixas_json ON rateio_despesas BEGIN SELECT RAISE(ABORT, 'falha de baixa card'); END;");
   const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
   const payload = {
-    descricao: 'Não deve persistir', valor_centavos: 1000000,
+    criar_rateio: true, descricao: 'Não deve persistir', valor_centavos: 1000000,
     data_emissao: '2026-12-01', data_vencimento: '2026-12-20',
     rateios: [
       { id: 'rollback-a', cotista_id: 'a', percentual: 50, valor_centavos: 500000 },
@@ -324,7 +344,7 @@ test('baixa-card desfaz metadados e pagamentos se qualquer statement falhar', as
   }, { SHARE_DB: db });
   assert.equal(resposta.status, 500);
   assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Despesa original');
-  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 2);
+  assert.equal(db.sqlite.prepare("SELECT COUNT(*) AS n FROM rateio_despesas WHERE lancamento_id = 'l'").get().n, 0);
   assert.equal(db.sqlite.prepare('SELECT COUNT(*) AS n FROM financeiro_baixa_revisoes').get().n, 0);
 });
 

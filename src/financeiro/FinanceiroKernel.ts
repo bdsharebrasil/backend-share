@@ -4833,7 +4833,15 @@ export async function settleCotistaCard(db: Database, entityId: string, body: Ro
   const existente = (await db.prepare(`SELECT * FROM rateio_despesas
     WHERE lancamento_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO' ORDER BY id`).bind(entityId).all<Row>()).results || []
   const linhasInformadas = Array.isArray(body.rateios) ? body.rateios as Row[] : null
-  if (!existente.length) throw new FinanceError('Somente despesas já vinculadas a rateio_despesas podem receber baixa pelo cotista', 'rateio_nao_vinculado', 409)
+  if (!existente.length) {
+    // A baixa pode criar o rateio, mas somente após decisão explícita e em lançamento aberto.
+    if (body.criar_rateio !== true) {
+      throw new FinanceError('Confirme a criação do rateio e informe os cotistas', 'rateio_nao_vinculado', 409)
+    }
+    if (!['EM_ABERTO', 'EM_ATRASO'].includes(upper(lancamento.status))) {
+      throw new FinanceError('Despesa já baixada não pode ganhar novo rateio; edite apenas o que já existe', 'rateio_pago_edicao_restrita', 409)
+    }
+  }
   const linhas = linhasInformadas ?? existente
   if (!linhas.length) throw new FinanceError('Informe os cotistas do rateio', 'rateio_obrigatorio')
 
