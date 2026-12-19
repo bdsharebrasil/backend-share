@@ -3,6 +3,7 @@ import { Hono, Context } from "hono"
 import { cachedFetch, checkRateLimit, clientIp } from "../lib/cache"
 import { fetchAisweb } from "../lib/aiswebClient"
 import { haversineKm, numericValue, parseCoord } from "../lib/geo"
+import { rotearAerovias, type SegmentoWfs } from "../lib/aerovias"
 
 import { estimarRumoMagnetico, sugerirCruzeiro, type RotaPublicada } from "../lib/planejamentoCruzeiro"
 
@@ -64,6 +65,29 @@ function normalizeRouteItems(data: any, adep: string, ades: string): Array<RotaP
       ades: xmlText(item?.ades ?? item?.['@_ades'] ?? nested?.['@_ades']).toUpperCase() || ades,
     }
   }).filter(item => item.route && item.route !== '[object Object]' && item.adep === adep && item.ades === ades)
+}
+
+async function fetchGeoAiswebAirways(c: Context<{ Bindings: Bindings; Variables: Variables }>, lat1: number, lon1: number, lat2: number, lon2: number): Promise<SegmentoWfs[]> {
+  const minLat = Math.floor(Math.min(lat1, lat2) - 2.5), maxLat = Math.ceil(Math.max(lat1, lat2) + 2.5)
+  const minLon = Math.floor(Math.min(lon1, lon2) - 2.5), maxLon = Math.ceil(Math.max(lon1, lon2) + 2.5)
+  const bbox = `${minLat},${minLon},${maxLat},${maxLon},urn:ogc:def:crs:EPSG::4326`
+  const key = `geoaisweb-airways-${bbox}`
+  return cachedFetch(c, key, 300, async () => {
+    const layers = ['ICA:vw_aerovia_baixa_v2', 'ICA:vw_aerovia_alta_v2']
+    const collections = await Promise.all(layers.map(async typeName => {
+      const url = new URL('https://geoaisweb.decea.mil.br/geoserver/ICA/ows')
+      url.search = new URLSearchParams({ service: 'WFS', version: '2.0.0', request: 'GetFeature', typeNames: typeName,
+        outputFormat: 'application/json', srsName: 'EPSG:4326', count: '1000', bbox }).toString()
+      const response = await fetch(url, { headers: { accept: 'application/json' }, signal: AbortSignal.timeout(12000) })
+      if (!response.ok) throw new Error(`GeoAISWEB WFS indisponível (${response.status})`)
+      const data: any = await response.json()
+      if (!Array.isArray(data?.features)) throw new Error('Resposta WFS não contém features')
+      const total = Number(data.totalFeatures ?? data.numberMatched)
+      if (Number.isFinite(total) && total > data.features.length) throw new Error('Trecho de aerovias excede o limite consultável do WFS')
+      return data.features as SegmentoWfs[]
+    }))
+    return collections.flat()
+  })
 }
 
 /**
@@ -522,8 +546,8 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
     const taxiFuel = burn * (10 / 60)
     const totalFuel = tripFuel + reserveFuel + taxiFuel
 
-    let routeStr = `${adep} DCT ${ades}`
-    let routeSource: 'AISWEB/DECEA' | 'fallback' = 'fallback'
+    let routeStr = regra && regra !== 'V' ? '' : `${adep} DCT ${ades}`
+    let routeSource: 'AISWEB/DECEA' | 'GeoAISWEB/DECEA' | 'fallback' = 'fallback'
     let rotasPublicadas: RotaPublicada[] = []
     let consultaRotasDisponivel = false
     try {
@@ -548,7 +572,7 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
     const maximoEstimadoFt = subida && subida > 0 && descida && descida > 0 && elevacaoOrigem != null && elevacaoDestino != null
       ? (Math.max(0, flightHours * 60 - 5) + elevacaoOrigem / subida + elevacaoDestino / descida) / (1 / subida + 1 / descida)
       : null
-    const sugestao = regra ? sugerirCruzeiro(rotasPublicadas, {
+    const perfil = {
       minimoFt: numericValue(aircraftData?.performance_nivel_cruzeiro_min_ft),
       maximoFt: numericValue(aircraftData?.performance_nivel_cruzeiro_max_ft),
       tetoFt: numericValue(aircraftData?.performance_teto_servico_ft),
@@ -557,10 +581,30 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
         && String(aircraftData?.equipamentos_icao ?? '').split('/')[0].toUpperCase().includes('W'),
       pbn: Boolean(String(aircraftData?.pbn_icao ?? '').trim())
         && String(aircraftData?.equipamentos_icao ?? '').split('/')[0].toUpperCase().includes('R'),
-    }, regra, rumo, adep, ades) : null
+    }
+    let sugestao: any = regra ? sugerirCruzeiro(rotasPublicadas, perfil, regra, rumo, adep, ades) : null
+    let detalhesAerovia: any = null
+    if (regra === 'I' && !sugestao?.rota) {
+      try {
+        const features = await fetchGeoAiswebAirways(c, lat1, lon1, lat2, lon2)
+        detalhesAerovia = rotearAerovias(features, { ident: adep, lat: lat1, lon: lon1 }, { ident: ades, lat: lat2, lon: lon2 }, perfil, dataVoo)
+        if (detalhesAerovia) {
+          sugestao = { rota: detalhesAerovia.route, nivel: detalhesAerovia.level, observacoes: detalhesAerovia.warning,
+            aviso: detalhesAerovia.warning, rota_direta: false }
+          routeStr = detalhesAerovia.route
+          routeSource = 'GeoAISWEB/DECEA'
+        }
+      } catch (error: any) {
+        log.warn(`[flightplan] GeoAISWEB WFS indisponível: ${error.message}`)
+      }
+      if (!detalhesAerovia) {
+        sugestao = { ...(sugestao ?? {}), rota: '', nivel: '', observacoes: '', rota_direta: false,
+          aviso: 'Nenhum caminho de aerovias e nível compatíveis foi confirmado nos dados consultados. Não foi sugerido DCT nem nível; confira AIP/cartas, capacidade RNAV/PBN, limites e NOTAM antes do lançamento manual.' }
+      }
+    }
     if (sugestao?.rota) {
       routeStr = sugestao.rota
-      routeSource = 'AISWEB/DECEA'
+      if (routeSource !== 'GeoAISWEB/DECEA') routeSource = 'AISWEB/DECEA'
     }
 
     // A rota, distância e combustível continuam úteis mesmo se serviços
@@ -596,9 +640,12 @@ aiswebRoutes.get('/api/flightplan', async (c) => {
         route_source: routeSource,
         ...(sugestao ? { sugestao_icao: {
           ...sugestao,
-          rota_direta: !sugestao.rota && (regra === 'V' || (regra === 'I' && consultaRotasDisponivel && !rotasPublicadas.length)),
-          aviso: !consultaRotasDisponivel && regra === 'I'
-            ? 'O AISWEB está indisponível para esta consulta. Consulte o Playbook de Rotas e revise nível, mínimos e restrições.' : sugestao.aviso,
+          ...(regra === 'I' ? { rota_direta: false } : {}),
+          aviso: !consultaRotasDisponivel && regra === 'I' && !detalhesAerovia
+            ? 'AISWEB/DECEA indisponível ou sem rota compatível; GeoAISWEB não retornou caminho verificável. Não foi sugerido DCT nem nível. Consulte AIP/cartas e confirme os mínimos.' : sugestao.aviso,
+          ...(detalhesAerovia ? { ciclo_aeronautico: detalhesAerovia.cycle, fixos: detalhesAerovia.fixes,
+            aerovias: detalhesAerovia.airway_names, distancia_nm: detalhesAerovia.distance_nm,
+            route_points: detalhesAerovia.route_points } : {}),
         } } : {}),
         distance_nm: Math.round(distanceNm),
         estimated_time: `${hours}h${String(minutes).padStart(2, '0')}m`,

@@ -34,10 +34,11 @@ const cruzeiro = funcoes(
   (await ler('src/lib/planejamentoCruzeiro.ts')).replace(/^import .*$/m, ''),
   ['sugerirCruzeiro', 'estimarRumoMagnetico'], { magvar },
 );
+const { rotearAerovias } = funcoes(await ler('src/lib/aerovias.ts'), ['rotearAerovias']);
 const depsAis = {
   codigoAerodromoValido, ...geo, ...normalizadores, ...cruzeiro,
   requireAiswebRateLimit: async () => true, cachedFetch: async (_c, _key, _ttl, fn) => fn(),
-  fetchAisweb: async () => [], fetchNearby: async () => [], log: { warn() {} },
+  fetchAisweb: async () => [], fetchGeoAiswebAirways: async () => [], rotearAerovias, fetchNearby: async () => [], log: { warn() {} },
   fetchRotaerByIcao: async (_c, icao) => ({ name: icao, coordinates: icao === 'SN9T' ? { lat: -12.4841527778, lng: -57.1980555556 } : { lat: -15.65, lng: -56.12 } }),
 };
 const contexto = ({ params = {}, query = {}, body = {}, db = {}, ...outros } = {}) => ({
@@ -133,19 +134,44 @@ test('item 15 filtra pelas faixas publicadas e pela performance antes de preench
   assert.match(misto.body.flightplan.sugestao_icao.aviso, /ponto de mudança/);
 });
 
-test('disponibiliza rascunho DCT somente onde a consulta não encontrou rota IFR publicada', async () => {
+test('não preenche DCT ou nível IFR sem uma rota publicada ou caminho WFS compatível', async () => {
   const query = { adep: 'SN9T', ades: 'SBCY', regra_voo: 'I' };
   const consultar = deps => handler(ais, 'get', '/api/flightplan', deps)(contexto({ query }));
   const resposta = await consultar(depsAis);
   assert.equal(resposta.body.flightplan.sugestao_icao.rota, '');
-  assert.equal(resposta.body.flightplan.sugestao_icao.rota_direta, true);
+  assert.equal(resposta.body.flightplan.sugestao_icao.nivel, '');
+  assert.equal(resposta.body.flightplan.sugestao_icao.rota_direta, false);
+  assert.match(resposta.body.flightplan.sugestao_icao.aviso, /Não foi sugerido DCT nem nível/);
   const publicada = await consultar({ ...depsAis, fetchAisweb: async (_c, area) => area === 'routesp' ? {
     routesp: { route: { '#text': 'FICAL W10 METIM', '@_adep': 'SN9T', '@_ades': 'SBCY', '@_level': 'H', '@_type': 'PREF' } },
   } : [] });
   assert.equal(publicada.body.flightplan.sugestao_icao.rota_direta, false);
   const indisponivel = await consultar({ ...depsAis, fetchAisweb: async () => { throw new Error('indisponível'); } });
   assert.equal(indisponivel.body.flightplan.sugestao_icao.rota_direta, false);
-  assert.match(indisponivel.body.flightplan.sugestao_icao.aviso, /AISWEB está indisponível/);
+  assert.match(indisponivel.body.flightplan.sugestao_icao.aviso, /Não foi sugerido DCT nem nível/);
+});
+
+test('grafo WFS produz rota e nível somente em aresta vigente, orientada e compatível com o perfil', () => {
+  const data = new Date('2026-12-18T12:00:00Z');
+  const perfil = { minimoFt: 8000, maximoFt: 16000, tetoFt: 25000, rvsm: false, pbn: false };
+  const feature = (direction = 'FORWARD', codeType = 'CONV', emendaFutura = '2026-12-24Z') => ({
+    geometry: { type: 'LineString', coordinates: [[-56.112, -15.656], [-49.211, -16.641]] },
+    properties: { emenda: '2026-11-26Z', emenda_futura: emendaFutura, code_type: codeType,
+      from_fix_ident: 'CIA', from_fix_pk: 10, to_fix_ident: 'GNV', to_fix_pk: 20,
+      text_designator: 'A430', direction, lower_limit: 145, uom_lower_limit: 'FL',
+      upper_limit: 245, uom_upper_limit: 'FL', initial_magnetic_track: 80, reverse_magnetic_track: 260,
+      segment_length: 240 },
+  });
+  const from = { ident: 'SBCY', lat: -15.656, lon: -56.112 };
+  const to = { ident: 'SBGO', lat: -16.641, lon: -49.211 };
+  const route = rotearAerovias([feature()], from, to, perfil, data);
+  assert.equal(route.level, 'F150');
+  assert.match(route.route, /CIA A430 GNV/);
+  assert.equal(route.source, 'GeoAISWEB/DECEA');
+  assert.equal(rotearAerovias([feature('BACKWARD')], from, to, perfil, data), null);
+  assert.equal(rotearAerovias([feature('FORWARD', 'RNAV')], from, to, perfil, data), null);
+  assert.equal(rotearAerovias([feature('FORWARD', 'CONV', '2026-12-18Z')], from, to, perfil, data), null);
+  assert.equal(rotearAerovias([feature()], from, to, { ...perfil, maximoFt: 12000 }, data), null);
 });
 
 test('níveis sugeridos respeitam o rumo magnético, a aprovação RVSM e o teto cadastrado', () => {

@@ -1817,7 +1817,7 @@ app.get('/api/interno/agendamento', async c => {
             WHEN perna_vinculada.horario_pouso IS NOT NULL THEN 'em_solo'
             WHEN perna_vinculada.horario_dep IS NOT NULL THEN 'decolado'
             WHEN perna_vinculada.horario_ac IS NOT NULL THEN 'acionado'
-            ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
+            ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.regras_voo, s.tipo_voo, s.nivel_voo, s.rota_icao, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status = 'encerrada') AS jornadas_encerradas,
         s.status AS status_persistido,
         perna_original.origem AS trecho_agendado_origem, perna_original.destino AS trecho_agendado_destino,
