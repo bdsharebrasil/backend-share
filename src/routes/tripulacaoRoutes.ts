@@ -1,5 +1,5 @@
 import { Context, Hono } from 'hono'
-import { requireShareInternal } from '../lib/auth'
+import { checkInternalAuth, requireShareInternal } from '../lib/auth'
 import { uuid } from '../lib/strings'
 import { buscarResumoOperacaoBanco, resumirJornada } from '../lib/resumoJornadaOperacao'
 
@@ -35,6 +35,75 @@ function bucketParaChaveColaborador(c: Context<{ Bindings: Bindings; Variables: 
 function ehCma(tipo: string | null | undefined) {
   return String(tipo || '').trim().toUpperCase() === 'CMA'
 }
+
+/** Persist a CHT PDF and QR data supplied only by a trusted, reviewed backend workflow. */
+export async function atualizarChtTripulacao(params: {
+  db: D1Database
+  bucket: R2Bucket
+  tripulacaoId: string
+  pdfBytes: Uint8Array
+  qrPayload: string
+  cmaClasse?: string | null
+  cmaValidade?: string | null
+  chtEmitidaEm?: string | null
+}) {
+  const limpo = params.qrPayload.trim()
+  if (!limpo) throw new Error('QR Code da CHT não encontrado no PDF.')
+  if (!params.pdfBytes.length || new TextDecoder().decode(params.pdfBytes.slice(0, 5)) !== '%PDF-') {
+    throw new Error('Arquivo enviado não é um PDF válido.')
+  }
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(limpo))
+  const qrHash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
+  const pdfKey = `cht/${encodeURIComponent(params.tripulacaoId)}/${Date.now()}-${crypto.randomUUID()}.pdf`
+  await params.bucket.put(pdfKey, params.pdfBytes, { httpMetadata: { contentType: 'application/pdf' } })
+  const atualizadoEm = new Date().toISOString()
+  try {
+    const result = await params.db.prepare(`UPDATE tripulacao
+      SET cht_qr_payload = ?1, cht_qr_hash = ?2, cht_pdf_key = ?3,
+          cht_emitida_em = COALESCE(?4, cht_emitida_em),
+          cma_classe = COALESCE(?5, cma_classe), cma_validade = COALESCE(?6, cma_validade),
+          cht_atualizada_em = ?7, cht_versao = COALESCE(cht_versao, 0) + 1
+      WHERE id = ?8`).bind(limpo, qrHash, pdfKey, params.chtEmitidaEm ?? null,
+      params.cmaClasse ?? null, params.cmaValidade ?? null, atualizadoEm, params.tripulacaoId).run()
+    if (!result.meta.changes) throw new Error('tripulante_nao_encontrado')
+  } catch (error) {
+    await params.bucket.delete(pdfKey).catch(() => undefined)
+    throw error
+  }
+  return { pdfKey, qrHash, atualizadoEm }
+}
+
+tripulacaoRoutes.post('/api/tripulacao/:id/cht', async c => {
+  // Apenas o serviço interno, que extrai e revisa o payload, pode persistir o QR.
+  if (!(await checkInternalAuth(c))) return c.json({ error: 'nao_autorizado' }, 401)
+  const bucket = c.env.SHARE_FILES || c.env.FILES
+  if (!bucket) return c.json({ error: 'storage_indisponivel' }, 503)
+  const contentLength = Number(c.req.header('content-length') || 0)
+  if (contentLength > 16 * 1024 * 1024) return c.json({ error: 'arquivo_excede_15mb' }, 413)
+  const form = await c.req.formData().catch(() => null)
+  if (!form) return c.json({ error: 'multipart_invalido' }, 400)
+  const arquivo = form.get('arquivo')
+  if (!(arquivo instanceof File) || !arquivo.size) return c.json({ error: 'pdf_obrigatorio' }, 400)
+  if (arquivo.size > 15 * 1024 * 1024) return c.json({ error: 'arquivo_excede_15mb' }, 413)
+  const pdfBytes = new Uint8Array(await arquivo.arrayBuffer())
+  if (new TextDecoder().decode(pdfBytes.slice(0, 5)) !== '%PDF-') return c.json({ error: 'pdf_invalido' }, 400)
+  const qrPayload = String(form.get('qr_payload') || '').trim()
+  if (!qrPayload || qrPayload.length > 8192) return c.json({ error: 'qr_payload_obrigatorio_ou_invalido' }, 400)
+  const optional = (name: string) => {
+    const value = form.get(name)
+    return typeof value === 'string' && value.trim() ? value.trim() : null
+  }
+  try {
+    const result = await atualizarChtTripulacao({ db: c.env.SHARE_DB, bucket,
+      tripulacaoId: c.req.param('id'), pdfBytes, qrPayload,
+      cmaClasse: optional('cma_classe'), cmaValidade: optional('cma_validade'),
+      chtEmitidaEm: optional('cht_emitida_em') })
+    return c.json(result, 200)
+  } catch (error) {
+    if (error instanceof Error && error.message === 'tripulante_nao_encontrado') return c.notFound()
+    throw error
+  }
+})
 
 // Relatório histórico, sem alteração das rotas de gravação ou bloqueios legais.
 tripulacaoRoutes.get('/api/interno/agendamento/:id/resumo-jornada', async c => {
