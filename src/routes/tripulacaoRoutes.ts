@@ -59,7 +59,7 @@ export async function atualizarChtTripulacao(params: {
   }
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(limpo))
   const qrHash = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
-  const pdfKey = `cht/${encodeURIComponent(params.tripulacaoId)}/${Date.now()}-${crypto.randomUUID()}.pdf`
+  const pdfKey = `documentos_colaboradores/tripulacao/${encodeURIComponent(params.tripulacaoId)}/${Date.now()}-${crypto.randomUUID()}.pdf`
   await params.bucket.put(pdfKey, params.pdfBytes, { httpMetadata: { contentType: 'application/pdf' } })
   const atualizadoEm = new Date().toISOString()
   try {
@@ -119,7 +119,8 @@ tripulacaoRoutes.get('/api/colaborador/cht/pdf', async c => {
     ORDER BY CASE WHEN t.user_id = ?1 THEN 0 ELSE 1 END LIMIT 1`)
     .bind(colaborador.id, colaborador.canac || '').first<{ cht_pdf_key: string | null }>()
   const key = row?.cht_pdf_key?.trim()
-  if (!key || !key.startsWith('cht/') || key.split('/').some(segment => !segment || segment === '.' || segment === '..')) return c.notFound()
+  if (!key || !key.startsWith('documentos_colaboradores/tripulacao/')
+    || key.split('/').some(segment => !segment || segment === '.' || segment === '..')) return c.notFound()
   const bucket = c.env.SHARE_FILES || c.env.FILES
   if (!bucket) return c.json({ error: 'storage_indisponivel' }, 503)
   const object = await bucket.get(key)
