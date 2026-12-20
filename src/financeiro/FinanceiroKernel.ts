@@ -1,5 +1,6 @@
 type Row = Record<string, unknown>
 type Database = D1Database
+const OPTIONAL_SCHEMA_COLUMNS = new Set(['numero_nf', 'numero_recibo', 'numero_boleto', 'numero_doc', 'numero_demonstrativo'])
 
 import { parcelasDoRateio, registrarParcela } from './baixasRateio'
 import { dateValue, isIsoDate, nullableText, text, uuid } from '../lib/strings'
@@ -444,7 +445,7 @@ const FRONTEND_CONTRACT_FIELDS = new Set([
   'fornecedores_favoritos_id', 'recibos_saida_id', 'origem_tipo', 'origem_id', 'periodicidade', 'tipo_caixa',
   'cliente_id', 'recebedor_id', 'recebedor_nome', 'recebedor_cpf', 'recebedor_endereco', 'recebedor_cidade', 'recebedor_uf',
   'pagador_tipo', 'pagador_id', 'categoria_movimentacao_id', 'categoria_nome_manual', 'natureza_despesa', 'anexo_id', 'numero_documento_anexo',
-  'forma_pagamento', 'conta_bancaria_id', 'data_pagamento', 'comprovante_url', 'observacoes', 'numero_recibo', 'url_recibo', 'pago_diretamente', 'pagoDiretamente',
+  'forma_pagamento', 'conta_bancaria_id', 'data_pagamento', 'comprovante_url', 'observacoes', 'numero_recibo', 'numero_boleto', 'numero_demonstrativo', 'url_recibo', 'pago_diretamente', 'pagoDiretamente',
   'pago_por', 'rateio_linhas', 'rateios', 'tipo_rateio', 'reembolsavel', 'colaborador_id',
   'lancamento_id', 'lancamento_origem_id', 'motivo', 'valor', 'operacao', 'payload', 'criar_lancamento_cliente',
   'modo_lancamento', 'tipo_movimento_hold', 'grupo_categoria', 'numero_nf', 'url_nf', 'subcategoria_1',
@@ -492,7 +493,7 @@ function addKnownColumns(
     }
   }
 
-  const incompatible = Object.keys(values).filter((column) => !available.has(column))
+  const incompatible = Object.keys(values).filter((column) => !available.has(column) && !OPTIONAL_SCHEMA_COLUMNS.has(column))
   if (incompatible.length) {
     throw new FinanceError(
       `Colunas incompatíveis em ${table}: ${incompatible.join(', ')}`,
@@ -1367,6 +1368,9 @@ export async function createExpense(
           status: direct ? 'PAGO' : 'EM_ABERTO',
           numero_doc: nullableText(command.numero_doc),
           numero_recibo: nullableText(command.numero_recibo),
+          numero_nf: nullableText(command.numero_nf),
+          numero_boleto: nullableText(command.numero_boleto),
+          numero_demonstrativo: nullableText(command.numero_demonstrativo),
           url_recibo: nullableText(command.url_recibo),
           criado_por: userId,
           observacoes: nullableText(command.observacoes),
@@ -1448,6 +1452,9 @@ export async function createExpense(
         data_vencimento: command.data_vencimento,
         numero_doc: nullableText(command.numero_doc),
         numero_recibo: nullableText(command.numero_recibo),
+        numero_nf: nullableText(command.numero_nf),
+        numero_boleto: nullableText(command.numero_boleto),
+        numero_demonstrativo: nullableText(command.numero_demonstrativo),
         url_recibo: nullableText(command.url_recibo),
         pago_diretamente: 0,
         reembolsavel: reembolsavel ? 1 : 0,

@@ -2,6 +2,27 @@ import { CATEGORIA_SHARE_DESPESA_RELATORIO } from '../relatorioFinanceiro'
 
 type Row = Record<string, unknown>
 
+export const DOC_COLS = ['numero_nf', 'numero_recibo', 'numero_boleto', 'numero_doc', 'numero_demonstrativo'] as const
+type DocCol = typeof DOC_COLS[number]
+
+export class DuplicatePaymentError extends Error {
+  constructor(public readonly duplicata: Row) {
+    super('despesa_duplicada')
+    this.name = 'DuplicatePaymentError'
+  }
+}
+
+const normalizarDocumento = (valor: unknown) => String(valor ?? '').toLocaleUpperCase('pt-BR').replace(/[.\-/\s]/g, '')
+const documentoDoAnexo = (tipo: unknown): DocCol | null => {
+  const chave = String(tipo ?? '').toLocaleLowerCase('pt-BR').normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+  if (['nf', 'nota', 'nota_fiscal'].includes(chave)) return 'numero_nf'
+  if (chave === 'recibo') return 'numero_recibo'
+  if (chave === 'boleto') return 'numero_boleto'
+  if (chave === 'demonstrativo') return 'numero_demonstrativo'
+  if (['doc', 'documento', 'comanda', 'comprovante', 'outro'].includes(chave)) return 'numero_doc'
+  return null
+}
+
 export async function findMatchingClientRateios(db: D1Database, input: PaymentRequest): Promise<Row[]> {
   if (input.tipo !== 'cliente') return []
   const anexos = input.anexos
@@ -33,6 +54,11 @@ export type PaymentRequest = {
   tipo: 'share' | 'cliente' | 'reembolso'
   descricao: string
   valor_centavos: number
+  numero_nf: string | null
+  numero_recibo: string | null
+  numero_boleto: string | null
+  numero_doc: string | null
+  numero_demonstrativo: string | null
   // Valor total da despesa. Se maior que valor_centavos, o recibo cobre apenas
   // a parte de um cotista (cada um reembolsa a sua parte, sem ajuste).
   valor_total_despesa_centavos: number | null
@@ -82,6 +108,13 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     ? null
     : Number(body.valor_total_despesa_centavos)
   const tipoRateio = String(body.tipo_rateio ?? '').trim().toUpperCase().replace(/[\s-]+/g, '_')
+  const docFields = Object.fromEntries(DOC_COLS.map((col) => {
+    const anexo = anexos.find((item) => documentoDoAnexo(item.tipo) === col && String(item.numero ?? '').trim())
+    const raw = col === 'numero_doc'
+      ? (body.numero_doc ?? body.numero_documento_anexo ?? anexo?.numero)
+      : (body[col] ?? anexo?.numero)
+    return [col, String(raw ?? '').trim() || null]
+  })) as Record<DocCol, string | null>
   if (!['share', 'cliente', 'reembolso'].includes(tipo)) throw new Error('tipo de solicitação inválido')
   if (!String(body.descricao ?? '').trim() || !Number.isInteger(valor) || valor <= 0) throw new Error('descrição e valor_centavos são obrigatórios')
   if (!String(body.data_despesa ?? '').match(/^\d{4}-\d{2}-\d{2}/)) throw new Error('data_despesa inválida')
@@ -120,6 +153,7 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
   return {
     solicitacao_relatorio_id: solicitacaoRelatorioId,
     tipo: tipo as PaymentRequest['tipo'], descricao: String(body.descricao).trim(), valor_centavos: valor,
+    ...docFields,
     valor_total_despesa_centavos: totalInformado,
     cotista_pagador_id: body.cotista_pagador_id ? String(body.cotista_pagador_id) : null,
     data_despesa: String(body.data_despesa), data_vencimento: body.data_vencimento ? String(body.data_vencimento) : null,
@@ -139,6 +173,141 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
 
 export async function findPaymentRequestByKey(db: D1Database, key: string): Promise<Row | null> {
   return db.prepare(`SELECT v.destino_id AS id FROM financeiro_vinculos v WHERE v.origem_tipo = 'IDEMPOTENCY_KEY' AND v.origem_id = ? AND v.destino_tipo = 'ENVIO_DESPESA' LIMIT 1`).bind(key).first<Row>()
+}
+
+function documentosDaLinha(row: Row): Partial<Record<DocCol, string>> {
+  const documents: Partial<Record<DocCol, string>> = {}
+  for (const col of DOC_COLS) if (String(row[col] ?? '').trim()) documents[col] = String(row[col]).trim()
+  const raw = row.anexos_json ?? row.rateio_linhas_json
+  if (raw) {
+    try {
+      const parsed = JSON.parse(String(raw))
+      const anexos = Array.isArray(parsed) ? parsed : []
+      for (const anexo of anexos) {
+        const col = documentoDoAnexo(anexo.tipo)
+        if (col && !documents[col] && String(anexo.numero ?? '').trim()) documents[col] = String(anexo.numero).trim()
+      }
+    } catch { /* ignorar JSON legado malformado */ }
+  }
+  return documents
+}
+
+function encontrarCampoCoincidente(input: PaymentRequest, row: Row): DocCol | null {
+  const existentes = documentosDaLinha(row)
+  for (const col of DOC_COLS) {
+    const documento = input[col]
+    if (documento && DOC_COLS.some((existingCol) => normalizarDocumento(documento) === normalizarDocumento(existentes[existingCol]))) return col
+  }
+  return null
+}
+
+function cotistasDoEnvio(row: Row): string[] {
+  const ids = new Set<string>()
+  if (row.cotista_aeronave_id) ids.add(String(row.cotista_aeronave_id))
+  try {
+    const rateios = JSON.parse(String(row.rateio_linhas_json ?? '[]'))
+    if (Array.isArray(rateios)) for (const linha of rateios) if (linha?.cotista_id) ids.add(String(linha.cotista_id))
+  } catch { /* ignorar JSON legado malformado */ }
+  return [...ids]
+}
+
+export async function findDuplicatePayment(db: D1Database, input: PaymentRequest): Promise<Row | null> {
+  const documentValues = DOC_COLS.map((col) => input[col]).filter((value): value is string => Boolean(value))
+  const incomingCotistas = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id).filter(Boolean))]
+  const isShare = input.tipo === 'share'
+  const hasDocuments = documentValues.length > 0
+  const amountSql = `CAST(ROUND(COALESCE(valor, 0) * 100) AS INTEGER) = ?`
+  const envioColumnRows = await db.prepare("SELECT name FROM pragma_table_info('envio_despesas')").all<{ name: string }>()
+  const hasCotistaColumn = (envioColumnRows.results ?? []).some((column) => column.name === 'cotista_aeronave_id')
+  const cotistaSql = !isShare && incomingCotistas.length
+    ? `AND (${hasCotistaColumn ? `cotista_aeronave_id IN (${incomingCotistas.map(() => '?').join(', ')}) OR ` : ''}EXISTS (
+         SELECT 1 FROM json_each(COALESCE(envio_despesas.rateio_linhas_json, '[]')) AS linha
+         WHERE json_extract(linha.value, '$.cotista_id') IN (${incomingCotistas.map(() => '?').join(', ')})
+       ))`
+    : ''
+  const cotistaParams = !isShare && incomingCotistas.length
+    ? [...(hasCotistaColumn ? incomingCotistas : []), ...incomingCotistas]
+    : []
+  const requests = await db.prepare(`SELECT * FROM envio_despesas
+    WHERE ${amountSql} AND UPPER(COALESCE(status, '')) <> 'CANCELADO' ${cotistaSql}
+    ORDER BY criado_em DESC`).bind(input.valor_centavos, ...cotistaParams).all<Row>()
+
+  const candidates: Array<{ row: Row; origem: 'envio_despesas' | 'lancamentos'; cotistas: string[] }> = []
+  for (const row of requests.results ?? []) {
+    const cotistas = cotistasDoEnvio(row)
+    const targetAircraft = input.aeronave_id || null
+    const matchesEntity = isShare
+      ? String(row.fornecedor_id ?? '') === String(input.fornecedor_id ?? '') && String(row.aeronave_id ?? '') === String(targetAircraft ?? '')
+      : cotistas.some((cotista) => incomingCotistas.includes(cotista))
+    if (!matchesEntity) continue
+    if (hasDocuments ? !encontrarCampoCoincidente(input, row) : String(row.data_despesa ?? '').slice(0, 10) !== input.data_despesa.slice(0, 10)) continue
+    candidates.push({ row, origem: 'envio_despesas', cotistas })
+  }
+
+  if (hasDocuments) {
+    const lancamentoColumnRows = await db.prepare("SELECT name FROM pragma_table_info('lancamentos')").all<{ name: string }>()
+    const lancamentoColumns = new Set((lancamentoColumnRows.results ?? []).map((column) => column.name))
+    const canSearchLancamentos = ['id', 'fluxo', 'status', 'valor_centavos'].every((column) => lancamentoColumns.has(column))
+    const rateioColumnRows = await db.prepare("SELECT name FROM pragma_table_info('rateio_despesas')").all<{ name: string }>()
+    const rateioColumns = new Set((rateioColumnRows.results ?? []).map((column) => column.name))
+    const canSearchRateios = ['lancamento_id', 'cotista_id', 'status'].every((column) => rateioColumns.has(column))
+    if (canSearchLancamentos) {
+    const lancamentos = await db.prepare(`SELECT l.* FROM lancamentos l
+      WHERE l.fluxo = 'SAIDA' AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
+        AND l.valor_centavos = ?`)
+      .bind(input.valor_centavos).all<Row>()
+    let rateiosPorLancamento = new Map<string, string[]>()
+    if (incomingCotistas.length && canSearchRateios) {
+      const rateios = await db.prepare(`SELECT rd.lancamento_id, rd.cotista_id FROM rateio_despesas rd
+        JOIN lancamentos l ON l.id = rd.lancamento_id
+        WHERE rd.cotista_id IN (${incomingCotistas.map(() => '?').join(', ')})
+          AND rd.status <> 'CANCELADO' AND l.fluxo = 'SAIDA' AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
+          AND l.valor_centavos = ?`).bind(...incomingCotistas, input.valor_centavos).all<Row>()
+      rateiosPorLancamento = new Map()
+      for (const item of rateios.results ?? []) {
+        const key = String(item.lancamento_id)
+        rateiosPorLancamento.set(key, [...(rateiosPorLancamento.get(key) ?? []), String(item.cotista_id)])
+      }
+    }
+    for (const row of lancamentos.results ?? []) {
+      const cotistas = [...new Set([...(row.cotista_aeronave_id ? [String(row.cotista_aeronave_id)] : []), ...(rateiosPorLancamento.get(String(row.id)) ?? [])])]
+      const matchesEntity = isShare
+        ? String(row.fornecedores_favoritos_id ?? row.fornecedor_id ?? '') === String(input.fornecedor_id ?? '') && String(row.aeronave_id ?? '') === String(input.aeronave_id ?? '')
+        : cotistas.some((cotista) => incomingCotistas.includes(cotista))
+      if (matchesEntity && encontrarCampoCoincidente(input, row)) candidates.push({ row, origem: 'lancamentos', cotistas })
+    }
+    }
+  }
+
+  const candidate = candidates[0]
+  if (!candidate) return null
+  const clientNames: string[] = []
+  for (const cotistaId of candidate.cotistas) {
+    const owner = await db.prepare(`SELECT ca.id, c.razao_social, hs.nome AS socio_nome, ca.codigo_cliente
+      FROM cotista_aeronave ca LEFT JOIN cliente c ON c.id = ca.cliente_id
+      LEFT JOIN hold_socios hs ON hs.id = ca.socio_id WHERE ca.id = ? LIMIT 1`)
+      .bind(cotistaId).first<Row>()
+    const name = String(owner?.razao_social ?? owner?.socio_nome ?? owner?.codigo_cliente ?? '').trim()
+    if (name && !clientNames.includes(name)) clientNames.push(name)
+  }
+  const coincidentField = encontrarCampoCoincidente(input, candidate.row)
+  const criterio = coincidentField ? 'valor_documento_cotista' : 'valor_data_cotista'
+  const aircraftId = String(candidate.row.aeronave_id ?? input.aeronave_id ?? '')
+  let matriculaRegistro: string | null = null
+  if (aircraftId) {
+    const aircraft = await db.prepare('SELECT matricula_registro FROM aeronave WHERE id = ? LIMIT 1').bind(aircraftId).first<Row>()
+    matriculaRegistro = aircraft?.matricula_registro ? String(aircraft.matricula_registro) : null
+  }
+  return {
+    ...candidate.row,
+    origem: candidate.origem,
+    clientes: clientNames,
+    campo_coincidente: coincidentField,
+    numero_coincidente: coincidentField ? input[coincidentField] : null,
+    criterio,
+    cotista_ids: candidate.cotistas,
+    matricula_registro: matriculaRegistro,
+  }
 }
 
 async function findOriginConflict(db: D1Database, input: PaymentRequest): Promise<Row | null> {
@@ -215,6 +384,8 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     input.anexos = input.anexos.map(({cotista_id: _cotista, ...anexo}) => anexo)
     input.subcategoria_1 = input.subcategoria_2 = input.subcategoria_3 = input.subcategoria_4 = null
   }
+  const duplicata = await findDuplicatePayment(db, input)
+  if (duplicata) throw new DuplicatePaymentError(duplicata)
   const id = crypto.randomUUID()
   const solicitacaoCompraId = input.tipo === 'share' && userId ? crypto.randomUUID() : null
   // O fluxo de cliente não define pagador antes da baixa; os demais preservam o responsável informado.
@@ -224,6 +395,14 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
       .bind(id, input.tipo, input.descricao, input.valor_centavos / 100, input.valor_total_despesa_centavos != null ? input.valor_total_despesa_centavos / 100 : null, input.data_despesa, input.data_vencimento, aeronaveId, input.observacoes, userId, ehHolding ? 'CAIXA HOLDING' : input.tipo === 'cliente' ? 'CAIXA CLIENTE' : input.tipo === 'reembolso' ? 'DESPESAS REEMBOLSÁVEIS' : 'DESPESAS EMPRESA', ehHolding ? 'HOLDING' : input.tipo === 'cliente' ? 'CLIENTE' : 'SHARE', 0, pagador, input.fornecedor_id, input.categoria_id, input.categoria_cliente_id, JSON.stringify(input.rateio_linhas), JSON.stringify(input.anexos), input.periodicidade, input.tipo_rateio, input.colaborador_id, input.abastecimento ? JSON.stringify(input.abastecimento) : null, solicitacaoCompraId, input.fornecedor, input.categoria_nome, input.subcategoria_1, input.subcategoria_2, input.subcategoria_3, input.subcategoria_4),
     db.prepare(`INSERT INTO financeiro_vinculos (id, origem_tipo, origem_id, destino_tipo, destino_id, tipo_vinculo) VALUES (?, 'IDEMPOTENCY_KEY', ?, 'ENVIO_DESPESA', ?, 'SOLICITACAO')`).bind(crypto.randomUUID(), input.idempotency_key, id),
   ]
+  const envioColumns = await db.prepare("SELECT name FROM pragma_table_info('envio_despesas')").all<{ name: string }>()
+  const availableEnvioColumns = new Set((envioColumns.results ?? []).map((column) => column.name))
+  const extraEnvioValues: Record<string, unknown> = { ...Object.fromEntries(DOC_COLS.map((col) => [col, input[col]])), cotista_aeronave_id: cotistaId }
+  const extraEnvio = Object.entries(extraEnvioValues).filter(([column]) => availableEnvioColumns.has(column))
+  if (extraEnvio.length) {
+    statements.push(db.prepare(`UPDATE envio_despesas SET ${extraEnvio.map(([column]) => `${column} = ?`).join(', ')} WHERE id = ?`)
+      .bind(...extraEnvio.map(([, value]) => value), id))
+  }
   if (input.origem_tipo && input.origem_id) {
     const cotistasDaOrigem = [...new Set(input.rateio_linhas.map((linha) => linha.cotista_id).filter(Boolean))]
     for (const cotistaDaOrigem of cotistasDaOrigem) {
@@ -317,6 +496,7 @@ export async function convertPaymentRequest(
     tipo: noRelatorio ? 'share' : request.tipo,
     descricao: request.descricao,
     valor_centavos: valorCentavos,
+    ...Object.fromEntries(DOC_COLS.map((col) => [col, request[col] ?? documentosDaLinha({ ...request, anexos_json: JSON.stringify(anexos) })[col] ?? null])),
     valor_total_despesa_centavos: totalDespesaCentavos,
     data: request.data_despesa,
     data_vencimento: request.vencimento,

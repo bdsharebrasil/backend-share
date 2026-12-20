@@ -3,7 +3,7 @@ import { parcelasDoRateio } from './baixasRateio'
 import { dadosRascunhoEmail, destinatariosSelecionadosEmail, reconciliarEmailRascunho } from "./envioPagamentoEmail"
 import { Hono } from "hono"
 import { createClientExpenseRateios, createDirectExternalExpense, createExpense, createReimbursement } from "./FinanceiroKernel"
-import { convertPaymentRequest, createPaymentRequest, findMatchingClientRateios, validatePaymentRequest } from "./paymentAgents"
+import { convertPaymentRequest, createPaymentRequest, DuplicatePaymentError, findMatchingClientRateios, validatePaymentRequest } from "./paymentAgents"
 import { mensagemFinanceiraStatements } from "./financeiroNotifications"
 import { errorResponse } from "./errorResponse"
 import { usuarioPodeGerenciarFinanceiro } from "./financeiroAuth"
@@ -142,6 +142,16 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
     const result = await createPaymentRequest(c.env.SHARE_DB, input, c.get('userId') || null)
     return c.json(result, result.idempotent ? 200 : 201)
   } catch (error) {
+    if (error instanceof DuplicatePaymentError) {
+      return c.json({
+        error: 'Já existe uma despesa com o mesmo valor, número de documento e cotista.',
+        code: 'despesa_duplicada',
+        campo_coincidente: error.duplicata.campo_coincidente,
+        numero_coincidente: error.duplicata.numero_coincidente,
+        origem: error.duplicata.origem,
+        duplicata: error.duplicata,
+      }, 409)
+    }
     const code = error instanceof Error ? error.message : ''
     if (code === 'relatorio_voo_ja_finalizado') return c.json({ error: code, code, detail: 'O relatório deste voo já foi finalizado ou enviado. Não é possível incluir uma nova despesa automaticamente.' }, 409)
     if (code === 'despesa_origem_ja_enviada') return c.json({ error: code, code, detail: 'Esta despesa de origem já foi enviada para este cotista. Não é possível enviá-la novamente.' }, 409)
