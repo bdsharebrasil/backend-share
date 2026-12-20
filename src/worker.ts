@@ -1168,7 +1168,9 @@ function diasDoPeriodo(dataInicio: string, dataFim: string): number {
 type ColaboradorPerfilMetricas = { horas_totais: number; voos_escalados: number; ctm_abertos: number }
 
 async function buscarTripulanteColaborador(db: D1Database, colaborador: Colaborador) {
-  return db.prepare(`SELECT id, user_id, canac, nome_completo, status, tipo_licenca FROM tripulacao
+  return db.prepare(`SELECT id, user_id, canac, nome_completo, status, tipo_licenca,
+      cht_qr_payload, cht_qr_hash, cma_classe, cma_validade, cht_emitida_em, cht_atualizada_em, cht_versao
+    FROM tripulacao
     WHERE user_id = ?1 OR (user_id IS NULL AND NULLIF(trim(?2), '') IS NOT NULL AND lower(trim(canac)) = lower(trim(?2)))
     ORDER BY CASE WHEN user_id = ?1 THEN 0 ELSE 1 END LIMIT 1`).bind(colaborador.id, colaborador.canac).first<any>()
 }

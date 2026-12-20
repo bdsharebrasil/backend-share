@@ -1,5 +1,5 @@
 import { Context, Hono } from 'hono'
-import { checkInternalAuth, requireShareInternal } from '../lib/auth'
+import { authenticatedColaborador, checkInternalAuth, requireShareInternal } from '../lib/auth'
 import { uuid } from '../lib/strings'
 import { buscarResumoOperacaoBanco, resumirJornada } from '../lib/resumoJornadaOperacao'
 
@@ -14,7 +14,12 @@ type Bindings = {
 }
 
 export async function buscarTripulante(c: Context<{ Bindings: Bindings; Variables: Variables }>, id: string) {
-  const tripulante = await c.env.SHARE_DB.prepare(`SELECT t.id, t.nome_completo, t.canac, t.status, t.tipo_licenca FROM tripulacao t LEFT JOIN user_profiles up ON up.id = t.user_id WHERE t.id = ?1 AND lower(COALESCE(t.status, 'ativo')) = 'ativo' AND lower(COALESCE(up.status, 'ativo')) NOT IN ('inativo', 'inactive')`).bind(id).first<{ id: string; nome_completo: string; canac: string | null; status: string | null; tipo_licenca: string | null }>()
+  const tripulante = await c.env.SHARE_DB.prepare(`SELECT t.id, t.nome_completo, t.canac, t.status, t.tipo_licenca,
+      t.cht_qr_payload, t.cht_qr_hash, t.cht_emitida_em, t.cma_classe, t.cma_validade,
+      t.cht_atualizada_em, t.cht_versao
+    FROM tripulacao t LEFT JOIN user_profiles up ON up.id = t.user_id
+    WHERE t.id = ?1 AND lower(COALESCE(t.status, 'ativo')) = 'ativo'
+      AND lower(COALESCE(up.status, 'ativo')) NOT IN ('inativo', 'inactive')`).bind(id).first<{ id: string; nome_completo: string; canac: string | null; status: string | null; tipo_licenca: string | null; cht_qr_payload: string | null; cht_qr_hash: string | null; cht_emitida_em: string | null; cma_classe: string | null; cma_validade: string | null; cht_atualizada_em: string | null; cht_versao: number | null }>()
   if (tripulante) return { ...tripulante, origem: 'tripulacao' as const }
   const freelancer = await c.env.SHARE_DB.prepare('SELECT id, nome_completo, canac, status, NULL AS tipo_licenca FROM tripulacao_freelancer WHERE id = ?1').bind(id).first<{ id: string; nome_completo: string; canac: string | null; status: string | null; tipo_licenca: string | null }>()
   return freelancer ? { ...freelancer, origem: 'freelancer' as const } : null
@@ -103,6 +108,28 @@ tripulacaoRoutes.post('/api/tripulacao/:id/cht', async c => {
     if (error instanceof Error && error.message === 'tripulante_nao_encontrado') return c.notFound()
     throw error
   }
+})
+
+tripulacaoRoutes.get('/api/colaborador/cht/pdf', async c => {
+  const colaborador = await authenticatedColaborador(c)
+  if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
+  const row = await c.env.SHARE_DB.prepare(`SELECT t.cht_pdf_key FROM tripulacao t
+    WHERE t.user_id = ?1 OR (t.user_id IS NULL AND NULLIF(trim(?2), '') IS NOT NULL
+      AND lower(trim(t.canac)) = lower(trim(?2)))
+    ORDER BY CASE WHEN t.user_id = ?1 THEN 0 ELSE 1 END LIMIT 1`)
+    .bind(colaborador.id, colaborador.canac || '').first<{ cht_pdf_key: string | null }>()
+  const key = row?.cht_pdf_key?.trim()
+  if (!key || !key.startsWith('cht/') || key.split('/').some(segment => !segment || segment === '.' || segment === '..')) return c.notFound()
+  const bucket = c.env.SHARE_FILES || c.env.FILES
+  if (!bucket) return c.json({ error: 'storage_indisponivel' }, 503)
+  const object = await bucket.get(key)
+  if (!object) return c.notFound()
+  return new Response(object.body, { headers: {
+    'Content-Type': 'application/pdf',
+    'Content-Disposition': 'inline; filename="cht.pdf"',
+    'Cache-Control': 'private, no-store',
+    'X-Content-Type-Options': 'nosniff',
+  } })
 })
 
 // Relatório histórico, sem alteração das rotas de gravação ou bloqueios legais.
