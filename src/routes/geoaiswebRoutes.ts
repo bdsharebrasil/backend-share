@@ -22,6 +22,10 @@ const TILE_CACHE_SECONDS = 300
 const routes = new Hono<{ Bindings: Bindings }>()
 let catalogPending: Promise<Catalog> | undefined
 
+function edgeCache(): Cache {
+  return (caches as unknown as { default: Cache }).default
+}
+
 export function parseCatalog(xml: string): Catalog {
   if (!/<(?:\w+:)?(?:WMS_Capabilities|WMT_MS_Capabilities)\b/i.test(xml)) {
     throw new Error('O serviço oficial não retornou um documento WMS GetCapabilities válido')
@@ -59,7 +63,7 @@ export function parseCatalog(xml: string): Catalog {
 async function getCatalog(env: Bindings): Promise<Catalog> {
   if (catalogPending) return catalogPending
   catalogPending = (async () => {
-    const cache = caches.default
+    const cache = edgeCache()
     const cacheKey = new Request(CAPABILITIES_CACHE)
     const edgeCached = await cache.match(cacheKey)
     if (edgeCached) {
@@ -77,7 +81,7 @@ async function getCatalog(env: Bindings): Promise<Catalog> {
     const staleCatalog = stored && ageSeconds(stored) <= CATALOG_MAX_STALE_SECONDS ? stored : undefined
     if (stored && ageSeconds(stored) <= CATALOG_CACHE_SECONDS) {
       const response = new Response(JSON.stringify(stored), { headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CATALOG_CACHE_SECONDS}` } })
-      await cache.put(cacheKey, response).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+      await cache.put(cacheKey, response).catch((error: unknown) => console.warn('[geoaisweb:cache]', String(error)))
       console.info('[geoaisweb:catalog] cache hit', JSON.stringify({ layer: 'kv', ageSeconds: Math.floor(ageSeconds(stored)) }))
       return stored
     }
@@ -113,9 +117,9 @@ async function getCatalog(env: Bindings): Promise<Catalog> {
         if (!catalog.supports3857) throw new Error('O catálogo oficial não publica camadas ENRC em EPSG:3857')
         const payload = JSON.stringify(catalog)
         const cacheResponse = new Response(payload, { headers: { 'Content-Type': 'application/json', 'Cache-Control': `public, max-age=${CATALOG_CACHE_SECONDS}` } })
-        await cache.put(cacheKey, cacheResponse).catch(error => console.warn('[geoaisweb:cache]', String(error)))
-        await cache.delete(backoffKey).catch(error => console.warn('[geoaisweb:cache]', String(error)))
-        if (env.CACHE_KV) await env.CACHE_KV.put(CATALOG_KV_KEY, payload, { expirationTtl: CATALOG_MAX_STALE_SECONDS }).catch(error => console.warn('[geoaisweb:cache:kv]', String(error)))
+        await cache.put(cacheKey, cacheResponse).catch((error: unknown) => console.warn('[geoaisweb:cache]', String(error)))
+        await cache.delete(backoffKey).catch((error: unknown) => console.warn('[geoaisweb:cache]', String(error)))
+        if (env.CACHE_KV) await env.CACHE_KV.put(CATALOG_KV_KEY, payload, { expirationTtl: CATALOG_MAX_STALE_SECONDS }).catch((error: unknown) => console.warn('[geoaisweb:cache:kv]', String(error)))
         console.info('[geoaisweb:catalog] upstream success', JSON.stringify({ endpoint, status: response.status, headers: responseHeaders, contentLength: body.length, elapsedMs: Date.now() - startedAt }))
         return catalog
       } catch (error) {
@@ -128,7 +132,7 @@ async function getCatalog(env: Bindings): Promise<Catalog> {
       }
     }
     const backoff = new Response('retry later', { headers: { 'Cache-Control': `public, max-age=${CATALOG_FAILURE_BACKOFF_SECONDS}` } })
-    await cache.put(backoffKey, backoff).catch(error => console.warn('[geoaisweb:cache]', String(error)))
+    await cache.put(backoffKey, backoff).catch((error: unknown) => console.warn('[geoaisweb:cache]', String(error)))
     if (staleCatalog) {
       console.warn('[geoaisweb:catalog] serving stale catalog after upstream failure', JSON.stringify({ ageSeconds: Math.floor(ageSeconds(staleCatalog)), error: lastError instanceof Error ? lastError.message : String(lastError) }))
       return staleCatalog
@@ -179,7 +183,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
   try {
     const cacheKey = new Request(`${CACHE_ORIGIN}/api/cartas/v3/enrc/${family}/${z}/${x}/${y}`)
     // Um tile já renderizado não depende de uma nova consulta ao catálogo ou ao DECEA.
-    const cached = await caches.default.match(cacheKey)
+    const cached = await edgeCache().match(cacheKey)
     if (cached) return new Response(cached.body, { status: cached.status, headers: cached.headers })
     if (!(await checkRateLimit(c as any, `geoaisweb:${clientIp(c as any)}`, 120))) {
       c.header('Retry-After', '60')
@@ -222,7 +226,7 @@ async function tile(c: Context<{ Bindings: Bindings }>, family: Family) {
       'Content-Type': 'image/png', 'Cache-Control': `public, max-age=${TILE_CACHE_SECONDS}`,
       'X-Map-Source': 'GeoAISWEB/DECEA', 'X-Chart-Family': family,
     } })
-    c.executionCtx.waitUntil(caches.default.put(cacheKey, response.clone()).catch(error => console.warn('[geoaisweb:cache]', String(error))))
+    c.executionCtx.waitUntil(edgeCache().put(cacheKey, response.clone()).catch((error: unknown) => console.warn('[geoaisweb:cache]', String(error))))
     return response
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Falha desconhecida ao consultar GeoAISWEB'

@@ -80,7 +80,7 @@ function normalizarColecao(valor: unknown): unknown {
 
 /** Normaliza campos documentais e anexos_json de uma linha antes de serializar a API. */
 export function normalizarDocumentosDaLinha<T extends Row>(row: T): T {
-  const resultado = { ...row }
+  const resultado: Row = { ...row }
   for (const campo of [
     'url_doc', 'url_nf', 'url_recibo', 'url_boleto', 'url_demonstrativo',
     'boleto_url', 'nf_url', 'comprovante_url', 'comprovante_pagamento_url',

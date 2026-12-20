@@ -5,6 +5,7 @@
     "lib": ["ES2021"],
     "jsx": "react",
     "moduleResolution": "bundler",
+    "types": ["@cloudflare/workers-types"],
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
     "esModuleInterop": true,

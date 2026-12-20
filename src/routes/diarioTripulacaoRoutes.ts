@@ -225,6 +225,7 @@ for (const caminho of ['/api/colaborador/minhas-horas', '/api/colaborador/minhas
       return c.json(dados)
     }
     const bytes = await pdfHoras(dados, usuario.nome_completo || usuario.nome_exibicao || 'Tripulante')
-    return new Response(bytes, { headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="minhas-horas.pdf"', 'Cache-Control': 'private, no-store' } })
+    const pdfBuffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer
+    return new Response(pdfBuffer, { headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="minhas-horas.pdf"', 'Cache-Control': 'private, no-store' } })
   })
 }

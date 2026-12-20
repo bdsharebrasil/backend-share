@@ -171,13 +171,17 @@ function portalFromBase64Url(value: string): Uint8Array {
   return Uint8Array.from(binary, char => char.charCodeAt(0))
 }
 
+function portalArrayBuffer(bytes: Uint8Array): ArrayBuffer {
+  return Uint8Array.from(bytes).buffer
+}
+
 async function portalHmacKey(secret: string): Promise<CryptoKey> {
   return crypto.subtle.importKey('raw', portalEncoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify'])
 }
 
 async function portalHashPassword(password: string, salt: Uint8Array, iterations = PORTAL_PBKDF2_ITERATIONS): Promise<Uint8Array> {
   const key = await crypto.subtle.importKey('raw', portalEncoder.encode(password), 'PBKDF2', false, ['deriveBits'])
-  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations, hash: 'SHA-256' }, key, 256)
+  const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt: portalArrayBuffer(salt), iterations, hash: 'SHA-256' }, key, 256)
   return new Uint8Array(bits)
 }
 
@@ -233,7 +237,7 @@ export async function portalSession(c: Context<{ Bindings: Bindings; Variables: 
   const [encoded, signature] = authorization.slice(7).trim().split('.')
   if (!encoded || !signature) return null
   try {
-    const valid = await crypto.subtle.verify('HMAC', await portalHmacKey(portalSessionSecret(c)), portalFromBase64Url(signature), portalEncoder.encode(encoded))
+    const valid = await crypto.subtle.verify('HMAC', await portalHmacKey(portalSessionSecret(c)), portalArrayBuffer(portalFromBase64Url(signature)), portalEncoder.encode(encoded))
     const session = JSON.parse(portalDecoder.decode(portalFromBase64Url(encoded))) as PortalSession
     if (!valid || !session.id || !session.login || session.exp <= Math.floor(Date.now() / 1000)) return null
     const revoked = await c.env.SHARE_DB.prepare('SELECT token_hash FROM portal_sessoes_revogadas WHERE token_hash = ?1 AND expires_at > ?2 LIMIT 1')
@@ -963,4 +967,3 @@ portalRoutes.post('/api/portal/solicitacoes', async c => {
   }
   return c.json({ success: true, solicitacao_id: id, notification_sent: notificationSent, message: 'Solicitação enviada com sucesso. Aguarde a confirmação da coordenação.' }, 201)
 })
-

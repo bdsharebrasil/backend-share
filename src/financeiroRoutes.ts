@@ -1131,7 +1131,7 @@ financeiroRoutes.post('/lancamentos/:id/baixa-card', async (c) => {
     const rateio = await db.prepare('SELECT lancamento_id FROM rateio_despesas WHERE id = ?').bind(id).first<{ lancamento_id: string | null }>()
     const lancamentoId = rateio?.lancamento_id ?? id
     const principal = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Record<string, unknown>>()
-    if (String(principal?.tipo_caixa).toUpperCase() === 'SHARE') {
+    if (principal && String(principal.tipo_caixa).toUpperCase() === 'SHARE') {
       const denied = await requireCaixaShareAccess(c)
       if (denied) return denied
       return c.json(await (['ENTRADA', 'RECEITA'].includes(String(principal.fluxo).toUpperCase())

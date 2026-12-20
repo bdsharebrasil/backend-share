@@ -4656,7 +4656,7 @@ export async function settleCotista(
     }
     // A selection containing one allocation must not silently settle another allocation.
     if (allowed.size === 1) for (const p of payments) if (!p.rateios?.length) p.rateios = [{ rateio_id: [...allowed][0], valor_centavos: p.valor_centavos }]
-    return settleReceivable(db, String(initial.conta_id), { ...body, pagamentos: payments }, userId, aoConfirmar)
+    return settleReceivable(db, String((initial as Row).conta_id), { ...body, pagamentos: payments }, userId, aoConfirmar)
   }
   const registradoPor = await responsavelBaixaDireta(db, userId)
   const lancamento = initial.lancamento as Row
