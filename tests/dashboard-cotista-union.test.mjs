@@ -110,6 +110,14 @@ test("dashboard Cotista recupera fornecedor, número e PDF do lançamento vincul
   assert.equal((clienteBranch.match(/LEFT JOIN lancamentos l ON l\.id = r\.lancamento_id/g) || []).length, 1);
 });
 
+test("dashboard não referencia fornecedor inexistente em rateio_despesas", () => {
+  const queryStart = source.indexOf("const rows = await listarTodos(db, `");
+  const queryEnd = source.indexOf("`, ...paramsCliente", queryStart);
+  const clienteBranch = source.slice(queryStart, queryEnd).split(/\bUNION ALL\b/i)[0];
+  assert.doesNotMatch(clienteBranch, /\br\.fornecedor\b/);
+  assert.match(clienteBranch, /NULLIF\(TRIM\(l\.fornecedor_nome\), ''\) AS fornecedor_nome/);
+});
+
 
 test("balanço usa o pagamento real e mantém IDs na matriz de compensação", () => {
   const resultado = calcularCompensacaoBalanco([

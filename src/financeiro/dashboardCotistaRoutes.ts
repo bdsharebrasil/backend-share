@@ -142,7 +142,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')},
              ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['anexos_json'], 'anexos_json_lancamento')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
              COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id) AS fornecedor_id,
-             COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(r.fornecedor), '')) AS fornecedor_nome,
+             NULLIF(TRIM(l.fornecedor_nome), '') AS fornecedor_nome,
              r.categoria_nome, COALESCE(NULLIF(${grupoLancamentoExpr}, ''), '') AS grupo_categoria, r.tipo_rateio, r.periodicidade,
              r.data_vencimento, r.data_pagamento, 'SAIDA' AS fluxo, r.valor_rateado_centavos AS valor_centavos,
              r.valor_rateado_centavos AS valor_rateado_centavos, r.valor_pago_real_centavos, r.percentual_sociedade, r.percentual_uso, r.pago_por,
