@@ -65,15 +65,14 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const filtrosMovimento: string[] = ["mh.tipo_caixa = 'HOLD'", "UPPER(COALESCE(mh.fluxo, '')) IN ('SAIDA', 'ENTRADA', 'APORTE', 'REEMBOLSO', 'ESTORNO')", "UPPER(COALESCE(mh.status, '')) <> 'CANCELADO'"]
     const paramsMovimento: unknown[] = []
     const grupoLancamentoExpr = schema.get('lancamentos')?.has('grupo_categoria') ? 'l.grupo_categoria' : "''"
-    const grupoEnvioExpr = schema.get('envio_despesas')?.has('grupo_categoria') ? 'e.grupo_categoria' : "''"
     const grupoHoldingExpr = schema.get('movimentos_holding')?.has('grupo_categoria') ? 'mh.grupo_categoria' : "''"
     const gruposCaixaShareOnly = "'DESPESAS REEMBOLSÁVEIS', 'DESPESAS REEMBOLSAVEIS', 'REEMBOLSOS ENTRADAS', 'DESPESAS EMPRESA', 'DESPESAS PARTICULARES'"
     if (schema.get('lancamentos')?.has('escopo_financeiro')) filtrosLancamentos.push("COALESCE(l.escopo_financeiro, 'FINANCEIRO') = 'FINANCEIRO'")
     if (schema.get('movimentos_holding')?.has('escopo_financeiro')) filtrosMovimento.push("COALESCE(mh.escopo_financeiro, 'FINANCEIRO') = 'FINANCEIRO'")
     filtrosLancamentos.push("UPPER(COALESCE(l.tipo_caixa, '')) <> 'SHARE'")
-    filtrosCliente.push("UPPER(COALESCE(l.tipo_caixa, e.tipo_caixa, 'CLIENTE')) <> 'SHARE'")
+    filtrosCliente.push("UPPER(COALESCE(l.tipo_caixa, 'CLIENTE')) <> 'SHARE'")
     filtrosLancamentos.push(`UPPER(COALESCE(${grupoLancamentoExpr}, '')) NOT IN (${gruposCaixaShareOnly})`)
-    filtrosCliente.push(`UPPER(COALESCE(${grupoLancamentoExpr}, ${grupoEnvioExpr}, '')) NOT IN (${gruposCaixaShareOnly})`)
+    filtrosCliente.push(`UPPER(COALESCE(${grupoLancamentoExpr}, '')) NOT IN (${gruposCaixaShareOnly})`)
     if (fim) { filtrosCliente.push('date(r.data_emissao) <= date(?)'); paramsCliente.push(fim); filtrosHolding.push('date(r.data_emissao) <= date(?)'); paramsHolding.push(fim); filtrosLancamentos.push('date(l.data_emissao) <= date(?)'); paramsLancamentos.push(fim) }
     if (aeronaveId) { filtrosCliente.push('r.aeronave_id = ?'); paramsCliente.push(aeronaveId); filtrosHolding.push('r.aeronave_id = ?'); paramsHolding.push(aeronaveId); filtrosLancamentos.push('l.aeronave_id = ?'); paramsLancamentos.push(aeronaveId) }
     // rateio_despesas.cotista_id referencia cotista_aeronave.id, não cliente.id.
@@ -113,14 +112,14 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
       ? `(${rateioEmAberto} AND (
           (UPPER(l.tipo_caixa) = 'CLIENTE' AND UPPER(l.fluxo) IN ('SAIDA', 'DESPESA')
             AND UPPER(COALESCE(l.status, '')) NOT IN ('CANCELADO', 'ESTORNO') AND COALESCE(l.reembolsavel, 0) = 0
-            AND UPPER(COALESCE(${grupoLancamentoExpr}, ${grupoEnvioExpr}, '')) = 'CAIXA CLIENTE'
+            AND UPPER(COALESCE(${grupoLancamentoExpr}, '')) = 'CAIXA CLIENTE'
             AND UPPER(COALESCE(l.origem_tipo, '')) NOT IN ('RECIBO_SAIDA', 'NF_SAIDA', 'RECIBO_REEMBOLSO', 'REEMBOLSO')
             AND NOT EXISTS (SELECT 1 FROM contas_areceber cr LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
               WHERE COALESCE(cr.status, '') <> 'CANCELADO' AND (cr.lancamentos_id IN (l.id, l.origem_id)
                 OR re.lancamento_cliente_id = l.id OR cr.recibos_saida_id = l.origem_id OR cr.nf_saida_id = l.origem_id)))
-          OR (l.id IS NULL AND EXISTS (SELECT 1 FROM envio_despesas e WHERE (e.id = r.lancamento_id OR e.lancamento_id = r.lancamento_id)
-            AND (UPPER(e.tipo) = 'CLIENTE' OR UPPER(e.tipo_caixa) = 'CLIENTE')
-            AND UPPER(COALESCE(${grupoEnvioExpr}, '')) = 'CAIXA CLIENTE'))))`
+          OR (l.id IS NULL AND NOT EXISTS (SELECT 1 FROM contas_areceber cr LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
+            WHERE COALESCE(cr.status, '') <> 'CANCELADO'
+              AND (cr.lancamentos_id = r.lancamento_id OR cr.origem_id = r.lancamento_id OR re.lancamento_cliente_id = r.lancamento_id))))`
       : '0'
     const baixaDiretaHolding = podeDarBaixa && schema.get('rateio_hold')?.has('registrado_por')
       ? `(${rateioEmAberto} AND mh.aeronave_id = r.aeronave_id AND ${condicaoPagamentoDiretoHolding('mh')})`
@@ -142,19 +141,18 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              COALESCE(NULLIF(r.url_demonstrativo,''),l.url_demonstrativo) AS url_demonstrativo, COALESCE(NULLIF(r.url_nf,''),l.url_nf) AS url_nf, COALESCE(NULLIF(r.url_recibo,''),l.url_recibo) AS url_recibo, COALESCE(NULLIF(r.url_boleto,''),l.url_boleto) AS url_boleto,
              ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['anexos_json'], 'anexos_json')},
              ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['anexos_json'], 'anexos_json_lancamento')}, r.subcategoria_1, r.subcategoria_2, r.subcategoria_3, r.subcategoria_4,
-             COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id, e.fornecedor_id) AS fornecedor_id,
-             COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(e.fornecedor), '')) AS fornecedor_nome,
-             r.categoria_nome, COALESCE(NULLIF(${grupoLancamentoExpr}, ''), NULLIF(${grupoEnvioExpr}, ''), '') AS grupo_categoria, r.tipo_rateio, r.periodicidade,
+             COALESCE(r.fornecedor_id, l.fornecedores_favoritos_id) AS fornecedor_id,
+             COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(r.fornecedor), '')) AS fornecedor_nome,
+             r.categoria_nome, COALESCE(NULLIF(${grupoLancamentoExpr}, ''), '') AS grupo_categoria, r.tipo_rateio, r.periodicidade,
              r.data_vencimento, r.data_pagamento, 'SAIDA' AS fluxo, r.valor_rateado_centavos AS valor_centavos,
              r.valor_rateado_centavos AS valor_rateado_centavos, r.valor_pago_real_centavos, r.percentual_sociedade, r.percentual_uso, r.pago_por,
              r.pago_diretamente, COALESCE(l.reembolsavel, 0) AS reembolsavel, COALESCE(l.reembolso_quitado, 0) AS reembolso_quitado, r.status, r.observacoes,
-             COALESCE(r.email_enviado_em, l.email_enviado_em, e.email_enviado_em) AS email_enviado_em, 'rateio_despesas' AS origem_rateio, NULL AS local,
+             COALESCE(r.email_enviado_em, l.email_enviado_em) AS email_enviado_em, 'rateio_despesas' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, r.cotista_id) AS participante_nome,
-             r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta, r.valor_total_centavos AS valor_total_centavos, COALESCE(l.tipo_caixa, e.tipo_caixa, 'CLIENTE') AS tipo_caixa,
+             r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta, r.valor_total_centavos AS valor_total_centavos, COALESCE(l.tipo_caixa, 'CLIENTE') AS tipo_caixa,
              json_array(r.url_doc, r.documento_url, r.url_nf, r.url_recibo, r.url_boleto, r.url_demonstrativo) AS urls_documentos_proprios
         FROM rateio_despesas r
         LEFT JOIN lancamentos l ON l.id = r.lancamento_id
-        LEFT JOIN envio_despesas e ON e.rowid = (SELECT CASE WHEN COUNT(*)=1 THEN MIN(e2.rowid) ELSE NULL END FROM envio_despesas e2 WHERE e2.aeronave_id=r.aeronave_id AND (e2.id=r.lancamento_id OR e2.lancamento_id=r.lancamento_id))
         LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id
         LEFT JOIN cliente cl ON cl.id = ca.cliente_id
         LEFT JOIN hold_socios hs ON hs.id = ca.socio_id
@@ -277,8 +275,12 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const fornecedorIds = [...new Set(rowsParaExibicao.map(row => String(row.fornecedor_id ?? '').trim()).filter(Boolean))]
     const fornecedoresPorId = new Map<string, string>()
     if (fornecedorIds.length) {
-      const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (SELECT value FROM json_each(?))`, JSON.stringify(fornecedorIds))
-      fornecedores.forEach(row => { if (row.id && row.nome_completo) fornecedoresPorId.set(String(row.id), String(row.nome_completo)) })
+      const fornecedores = await listar(db, `SELECT id, nome FROM (
+        SELECT id, COALESCE(NULLIF(TRIM(apelido), ''), nome_completo) AS nome, 1 AS prioridade FROM fornecedores_favoritos
+        UNION ALL SELECT id, nome_fornecedor AS nome, 2 AS prioridade FROM fornecedores_combustivel
+        UNION ALL SELECT id, COALESCE(NULLIF(TRIM(razao_social), ''), NULLIF(TRIM(empresa), ''), nome_contato_responsavel) AS nome, 3 AS prioridade FROM agenda_contatos_fornecedores
+      ) WHERE id IN (SELECT value FROM json_each(?)) AND NULLIF(TRIM(nome), '') IS NOT NULL ORDER BY prioridade`, JSON.stringify(fornecedorIds))
+      fornecedores.forEach(row => { if (row.id && row.nome && !fornecedoresPorId.has(String(row.id))) fornecedoresPorId.set(String(row.id), String(row.nome)) })
     }
     const [movimentosHolding, sociosHolding, rateiosHolding] = aeronaveId
       ? await Promise.all([

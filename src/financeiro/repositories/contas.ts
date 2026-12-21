@@ -13,8 +13,12 @@ export async function enriquecerFornecedores(
   for (let i = 0; i < fornecedorIds.length; i += 80) {
     const parte = fornecedorIds.slice(i, i + 80)
     const placeholders = parte.map(() => '?').join(', ')
-    const fornecedores = await listar(db, `SELECT id, nome_completo FROM fornecedores_favoritos WHERE id IN (${placeholders})`, ...parte)
-    fornecedores.forEach(row => { if (row.id && row.nome_completo) porFornecedor.set(String(row.id), String(row.nome_completo)) })
+    const fornecedores = await listar(db, `SELECT id, nome FROM (
+      SELECT id, COALESCE(NULLIF(TRIM(apelido), ''), nome_completo) AS nome, 1 AS prioridade FROM fornecedores_favoritos
+      UNION ALL SELECT id, nome_fornecedor AS nome, 2 AS prioridade FROM fornecedores_combustivel
+      UNION ALL SELECT id, COALESCE(NULLIF(TRIM(razao_social), ''), NULLIF(TRIM(empresa), ''), nome_contato_responsavel) AS nome, 3 AS prioridade FROM agenda_contatos_fornecedores
+    ) WHERE id IN (${placeholders}) AND NULLIF(TRIM(nome), '') IS NOT NULL ORDER BY prioridade`, ...parte)
+    fornecedores.forEach(row => { if (row.id && row.nome && !porFornecedor.has(String(row.id))) porFornecedor.set(String(row.id), String(row.nome)) })
   }
 
   for (let i = 0; i < lancamentoIds.length; i += 80) {

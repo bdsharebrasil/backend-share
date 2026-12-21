@@ -4351,28 +4351,36 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
   const referenciaId = nullableText(allocation?.lancamento_id) ?? entityId
   const lancamento = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(referenciaId).first<Row>()
   if (!lancamento) {
-    const envio = await db.prepare(`SELECT * FROM envio_despesas WHERE id = ? OR lancamento_id = ?
-      ORDER BY CASE WHEN id = ? THEN 0 ELSE 1 END LIMIT 1`).bind(referenciaId, referenciaId, referenciaId).first<Row>()
-    if (envio && (upper(envio.tipo) === 'CLIENTE' || upper(envio.tipo_caixa) === 'CLIENTE')
-      && upper(envio.grupo_categoria) === 'CAIXA CLIENTE') {
-      if (upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
-      const envioLancamentoId = nullableText(envio.lancamento_id) ?? String(envio.id)
-      const rows = allocation
-        ? [allocation]
-        : (await db.prepare("SELECT * FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' ORDER BY id").bind(envioLancamentoId).all<Row>()).results || []
-      if (!rows.length) throw new FinanceError('Despesa sem rateio. Defina a responsabilidade antes da baixa.', 'rateio_nao_vinculado', 409)
-      return {
-        natureza: 'PAGAMENTO_DIRETO',
-        conta_id: null,
-        envio_id: envio.id,
-        envio_lancamento_id: envioLancamentoId,
-        lancamento: { id: null, descricao: envio.descricao ?? rows[0].descricao_despesa, aeronave_id: envio.aeronave_id ?? rows[0].aeronave_id },
-        rateios: rows,
-        cotista_id: allocation?.cotista_id ?? rows[0].cotista_id,
-      }
+    // Um pagamento direto pode existir somente no rateio. Não complete esse
+    // contexto com envio_despesas: ele é uma tabela de encaminhamento, não a
+    // fonte financeira da despesa. A cobrança à Share é indicada por contas_areceber.
+    if (upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
+    const rows = allocation
+      ? [allocation]
+      : (await db.prepare("SELECT * FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' ORDER BY id").bind(referenciaId).all<Row>()).results || []
+    if (!rows.length) throw new FinanceError('Lançamento vinculado não encontrado', 'lancamento_nao_encontrado', 404)
+    const contas = await db.prepare(`SELECT DISTINCT cr.* FROM contas_areceber cr
+      LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
+      WHERE (cr.lancamentos_id = ? OR cr.origem_id = ? OR re.lancamento_cliente_id = ?)
+        AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'`).bind(referenciaId, referenciaId, referenciaId).all<Row>()
+    if ((contas.results || []).length > 1) throw new FinanceError('Mais de uma conta vinculada ao lançamento', 'vinculo_ambiguo', 409)
+    const conta = contas.results?.[0]
+    if (conta) {
+      const resolved = await resolveReceivableAllocation(db, conta)
+      const rateios = allocation ? resolved.rateios.filter(row => row.id === allocation.id) : resolved.rateios
+      if (!rateios.length) throw new FinanceError('Obrigação sem rateio vinculado. Regularize antes da baixa.', 'rateio_nao_vinculado', 409)
+      return { natureza: 'RECEBIMENTO_SHARE', conta_id: conta.id, conta_status: conta.status,
+        rateio_tabela: 'rateio_despesas', lancamento: { ...rows[0], id: referenciaId }, rateios,
+        cotista_id: conta.cotista_id ?? allocation?.cotista_id ?? rows[0].cotista_id }
     }
-    if (envio) throw new FinanceError('Baixa direta exige envio CLIENTE no grupo CAIXA CLIENTE', 'baixa_nao_suportada', 409)
-    throw new FinanceError('Lançamento vinculado não encontrado', 'lancamento_nao_encontrado', 404)
+    return {
+      natureza: 'PAGAMENTO_DIRETO',
+      conta_id: null,
+      lancamento: { ...rows[0], id: referenciaId, descricao: rows[0].descricao_despesa ?? rows[0].descricao,
+        aeronave_id: rows[0].aeronave_id, valor_centavos: rows[0].valor_total_centavos },
+      rateios: rows,
+      cotista_id: allocation?.cotista_id ?? rows[0].cotista_id,
+    }
   }
   if (['CANCELADO', 'ESTORNO'].includes(upper(lancamento.status)) || upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
   const contas = await db.prepare(`SELECT DISTINCT cr.* FROM contas_areceber cr
