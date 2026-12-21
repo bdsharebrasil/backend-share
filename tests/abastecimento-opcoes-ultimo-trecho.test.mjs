@@ -19,3 +19,15 @@ test('opções do Controle de Abastecimento incluem lançamentos de voo individu
   assert.match(routes, /FROM lancamentos_diario_bordo l[\s\S]*WHERE l\.aeronave_id = \?1[\s\S]*ORDER BY date\(l\.data_registro\) DESC/);
   assert.match(routes, /trechos_diario: trechosDiario\.results/);
 });
+
+test('busca de abastecimentos pesquisa documentos, descrição e dados relacionados', () => {
+  assert.match(routes, /normalizarTermoBusca/);
+  assert.match(routes, /for \(const termo of termosBusca\)/);
+  assert.match(routes, /numero_comanda/);
+  assert.match(routes, /numero_nf/);
+  assert.match(routes, /COALESCE\(a\.observacao, ''\)/);
+  assert.match(routes, /COALESCE\(f\.nome_fornecedor, ''\)/);
+  assert.match(routes, /COALESCE\(cl\.razao_social, ''\)/);
+  assert.match(routes, /COALESCE\(hs\.nome, ''\)/);
+  assert.match(routes, /COALESCE\(ar\.matricula_registro, ''\)/);
+});
