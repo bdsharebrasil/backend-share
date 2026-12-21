@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 
 const source = await readFile(new URL("../src/financeiroRoutes.ts", import.meta.url), "utf8");
 
-test("movimentações financeiras preservam abastecimentos sem voo", () => {
+test("movimentações financeiras não misturam abastecimentos operacionais ainda não convertidos", () => {
   const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
   const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
   const route = source.slice(inicio, fim);
@@ -12,14 +12,9 @@ test("movimentações financeiras preservam abastecimentos sem voo", () => {
   assert.match(route, /const numeroVooInformado = String\(row\.numero_voo \|\| ''\)/);
   assert.match(route, /const vooKey = numeroVooInformado \? `voo:\$\{numeroVooInformado\}` : `sem-voo:\$\{periodo\}`/);
   assert.doesNotMatch(route, /if \(!numeroVoo\) continue/);
-});
-
-test("movimentações de abastecimento expõem descrição e fornecedor", () => {
-  const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
-  const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
-  const route = source.slice(inicio, fim);
-  assert.match(route, /COALESCE\(NULLIF\(TRIM\(a\.observacao\), ''\), 'Abastecimento'\) AS descricao/);
-  assert.match(route, /f\.nome_fornecedor AS fornecedor_nome/);
+  assert.doesNotMatch(route, /'abastecimento' AS origem/);
+  assert.doesNotMatch(route, /\.\.\.abastecimentos\.map/);
+  assert.match(route, /const consultaAbastecimentosPendentes/);
 });
 
 test("movimentações expõem abastecimentos pré-voo que ainda precisam de dados fiscais", () => {
@@ -34,4 +29,34 @@ test("movimentações expõem abastecimentos pré-voo que ainda precisam de dado
   assert.match(route, /NULLIF\(trim\(COALESCE\(a\.numero_nf, ''\)\), ''\) IS NULL OR NULLIF\(trim\(COALESCE\(a\.nota_url, ''\)\), ''\) IS NULL/);
   assert.match(route, /c\.req\.query\('somente'\) === 'abastecimentos_pendentes'/);
   assert.match(route, /return c\.json\(\{ abastecimentos_pendentes: abastecimentosPendentes \}\)/);
+});
+
+test("movimentações retornam a categoria do cotista identificada pelo cadastro", () => {
+  const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
+  const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
+  const route = source.slice(inicio, fim);
+
+  assert.match(route, /SELECT nome FROM hold_socios/);
+  assert.match(route, /SELECT nome FROM holdings/);
+  assert.match(route, /tipo_cotista: tipoCotista/);
+});
+
+test("movimentações exibem envios de despesa somente após conversão financeira", () => {
+  const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
+  const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
+  const route = source.slice(inicio, fim);
+
+  assert.match(route, /UPPER\(COALESCE\(e\.status,''\)\) IN \('CONVERTIDO','CONCLUIDO'\)/);
+});
+
+test("movimentações incluem URLs documentais das origens financeiras", () => {
+  const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
+  const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
+  const route = source.slice(inicio, fim);
+
+  for (const campo of ["a.nota_url", "r.url_recibo", "l.comprovante_url", "relatorio_pdf_url", "rd.url_nf", "l.url_doc"]) {
+    assert.ok(route.includes(campo), `a resposta deve carregar ${campo}`);
+  }
+  assert.match(route, /e\.anexos_json/);
+  assert.match(route, /normalizarDocumentosFinanceiros\(rows\)/);
 });
