@@ -656,6 +656,7 @@ emailRoutes.post('/api/interno/emails', async c => {
     if (!response.ok) {
       status = 'erro'
       erro = await response.text().catch(() => 'falha_ao_enviar_email')
+      log.error('[interno/emails] Resend recusou o envio', { status: response.status, erro })
       if (relatorioEnvioId && [400, 401, 403, 422, 429].includes(response.status)) {
         await db.prepare(`UPDATE relatorio_viagem_email SET status = 'FALHOU', atualizado_em = CURRENT_TIMESTAMP
           WHERE relatorio_id = ? AND tentativa_id = ?`).bind(relatorioEnvioId, id).run()

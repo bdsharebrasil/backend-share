@@ -122,6 +122,11 @@ test("dashboard não referencia fornecedor inexistente em rateio_despesas", () =
   assert.match(clienteBranch, /NULLIF\(TRIM\(l\.fornecedor_nome\), ''\) AS fornecedor_nome/);
 });
 
+test("dashboard protege documento_url opcional de movimentos_holding", () => {
+  assert.doesNotMatch(source, /NULLIF\(mh\.documento_url, ''\)/);
+  assert.match(source, /colunaOpcional\('movimentos_holding', 'mh', 'documento_url'\)/);
+});
+
 
 test("balanço usa o pagamento real e mantém IDs na matriz de compensação", () => {
   const resultado = calcularCompensacaoBalanco([

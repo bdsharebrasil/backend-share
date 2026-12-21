@@ -183,7 +183,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              COALESCE(mh.numero_nf, ${colunaOpcional('rateio_hold', 'r', 'numero_nf')}) AS numero_nf,
              COALESCE(mh.numero_recibo, ${colunaOpcional('rateio_hold', 'r', 'numero_recibo')}) AS numero_recibo,
              COALESCE(mh.numero_demonstrativo, ${colunaOpcional('rateio_hold', 'r', 'numero_demonstrativo')}) AS numero_demonstrativo,
-             COALESCE(NULLIF(mh.url_doc, ''), NULLIF(mh.documento_url, ''),
+             COALESCE(NULLIF(mh.url_doc, ''), NULLIF(${colunaOpcional('movimentos_holding', 'mh', 'documento_url')}, ''),
                NULLIF(${colunaOpcional('rateio_hold', 'r', 'url_doc')}, ''),
                NULLIF(${colunaOpcional('rateio_hold', 'r', 'documento_url')}, '')) AS url_doc,
              COALESCE(NULLIF(mh.url_demonstrativo, ''), ${colunaOpcional('rateio_hold', 'r', 'url_demonstrativo')}) AS url_demonstrativo,
