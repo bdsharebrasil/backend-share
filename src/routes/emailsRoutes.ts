@@ -527,7 +527,7 @@ emailRoutes.post('/api/interno/emails', async c => {
       // chave somente com user.id: registros legados podem ter sido criados
       // com o identificador do contexto de upload, embora continuem
       // vinculados à despesa autorizada.
-      const caminho = chaveStorageDeUrl(anexo.storage_key || anexo.url || anexo.url_arquivo || anexo.caminho_arquivo)
+      const caminho = chaveStorageDeUrl(anexo.storage_key || anexo.url || anexo.arquivo_url || anexo.url_arquivo || anexo.caminho_arquivo)
       if (!/^(?:share\/)?nf-boletos-clients\//.test(caminho)) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
       const bucket = shareBrasilBucket(c)
       const object = caminho && bucket ? await getShareBrasilObject(bucket, caminho) : null

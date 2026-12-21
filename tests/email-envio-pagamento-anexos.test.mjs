@@ -30,6 +30,12 @@ test("mantém anexos com escopo quando o email não é individualizado por cotis
   );
 });
 
+test("preserva o anexo cujo contrato legado usa arquivo_url", () => {
+  const anexo = { id: "50b2a2ab-4908-469c-8cbb-b8d53fbabc01", arquivo_url: "nf-boletos-clients/u/arquivo.pdf" };
+  assert.deepEqual(selecionarAnexosEnvioPagamento([anexo], [anexo.id], "u"), [anexo]);
+  assert.match(source, /anexo\.storage_key \|\| anexo\.url \|\| anexo\.arquivo_url/);
+});
+
 test("o envio falha se um UUID selecionado não existir no envio ou não estiver acessível no R2", () => {
   assert.match(source, /anexo_envio_despesa_nao_encontrado/);
   assert.match(source, /anexo_envio_despesa_indisponivel/);
