@@ -5,7 +5,7 @@ export async function enriquecerFornecedores(
   rows: Record<string, unknown>[],
 ): Promise<Record<string, unknown>[]> {
   if (!rows.length) return rows
-  const fornecedorIds = [...new Set(rows.map(row => String(row.fornecedor_id ?? row.fornecedores_favoritos_id ?? '').trim()).filter(Boolean))]
+  const fornecedorIds = [...new Set(rows.map(row => String(row.fornecedor_origem_id ?? row.fornecedor_id ?? row.fornecedores_favoritos_id ?? '').trim()).filter(Boolean))]
   const lancamentoIds = [...new Set(rows.map(row => String(row.lancamentos_id ?? '').trim()).filter(Boolean))]
   const porFornecedor = new Map<string, string>()
   const fornecedorPorLancamento = new Map<string, string>()
@@ -29,10 +29,10 @@ export async function enriquecerFornecedores(
   }
 
   return rows.map(row => {
-    const fornecedorId = String(row.fornecedor_id ?? row.fornecedores_favoritos_id ?? '').trim()
+    const fornecedorId = String(row.fornecedor_origem_id ?? row.fornecedor_id ?? row.fornecedores_favoritos_id ?? '').trim()
     const lancamentoId = String(row.lancamentos_id ?? '').trim()
-    const nomeDireto = String(row.fornecedor_nome ?? row.fornecedor ?? '').trim()
+    const nomeDireto = String(row.fornecedor_nome ?? row.fornecedor ?? row.movimento_fornecedor_nome ?? row.lancamento_fornecedor_nome ?? '').trim()
     const fornecedorNome = nomeDireto || fornecedorPorLancamento.get(lancamentoId) || porFornecedor.get(fornecedorId) || null
-    return { ...row, fornecedor_id: row.fornecedor_id ?? row.fornecedores_favoritos_id ?? null, fornecedor_nome: fornecedorNome }
+    return { ...row, fornecedor_id: row.fornecedor_id ?? row.fornecedor_origem_id ?? row.fornecedores_favoritos_id ?? null, fornecedor_nome: fornecedorNome }
   })
 }

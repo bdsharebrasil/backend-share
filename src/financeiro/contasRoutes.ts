@@ -36,9 +36,14 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['grupo_categoria'], 'lancamento_grupo_categoria'),
     selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedor_nome'], 'lancamento_fornecedor_nome'),
   ].join(', ')
+  const detalhesPrincipais = ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4', 'tipo_rateio', 'reembolsavel', 'reembolso_quitado', 'categoria_nome', 'grupo_categoria', 'fluxo', 'valor_centavos', 'tipo_caixa', 'numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc', 'anexos_json', 'fornecedor_id', 'fornecedor_nome']
+    .flatMap(campo => [
+      selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], `lancamento_${campo}`),
+      selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', [campo], `movimento_${campo}`),
+    ]).join(', ') + `, ${selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', ['fornecedor_id'], 'fornecedor_origem_id')}`
   const holdingLancamento = schema.get('lancamentos')?.has('holding_id') ? 'l.holding_id' : 'NULL'
   const origem = table === 'contas_apagar'
-    ? ' LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id'
+    ? ' LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id LEFT JOIN movimentos_holding mh ON mh.id = cp.movimentos_id'
     : ` LEFT JOIN lancamentos share_recebimento ON UPPER(COALESCE(cr.origem_tipo, '')) = 'RELATORIO_DESPESA_VIAGEM'
         AND share_recebimento.idempotency_key = 'RELATORIO_DESPESA_VIAGEM:' || cr.origem_id || ':REEMBOLSO_CLIENTE:LANCAMENTO_SHARE'
         AND UPPER(COALESCE(share_recebimento.tipo_caixa, '')) = 'SHARE'
@@ -66,13 +71,13 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     : 'NULL AS colaborador_nome'
   if (table === 'contas_apagar') {
     filtros.push("(cp.movimentos_id IS NULL OR (NOT EXISTS (SELECT 1 FROM contas_areceber receita_holding WHERE receita_holding.movimentos_id = cp.movimentos_id) AND EXISTS (SELECT 1 FROM movimentos_holding movimento JOIN contas_bancarias banco ON banco.id = movimento.conta_bancaria_id WHERE movimento.id = cp.movimentos_id AND UPPER(banco.tipo_caixa) = 'SHARE' AND UPPER(movimento.status) = 'PAGO')))")
-    filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'SAIDA')) IN ('SAIDA', 'DESPESA', 'SAIDA REEMBOLSO'))")
-    filtros.push("COALESCE(UPPER(l.tipo_caixa), 'SHARE') = 'SHARE'")
+    filtros.push("((l.id IS NULL AND mh.id IS NULL) OR UPPER(COALESCE(l.fluxo, mh.fluxo, 'SAIDA')) IN ('SAIDA', 'DESPESA', 'SAIDA REEMBOLSO'))")
+    filtros.push("COALESCE(UPPER(l.tipo_caixa), UPPER(mh.tipo_caixa), 'SHARE') = 'SHARE'")
     filtros.push("UPPER(COALESCE(cp.origem_tipo, '')) <> 'RELATORIO_DESPESA_VIAGEM'")
     if (incluirReembolsos) {
       filtros.push("NULLIF(TRIM(cp.colaborador_id), '') IS NULL")
     } else {
-      filtros.push('COALESCE(l.reembolsavel, 0) = 0')
+      filtros.push('COALESCE(l.reembolsavel, mh.reembolsavel, 0) = 0')
       filtros.push("UPPER(COALESCE(cp.categoria_nome, '')) NOT LIKE '%REEMBOLS%'")
     }
   }
@@ -89,7 +94,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
   const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
-  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${alias}.*, l.status AS lancamento_status, ${idLancamento}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_caixa'], 'lancamento_tipo_caixa')}, ${detalhesLancamento}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['periodicidade'], 'lancamento_periodicidade')}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_emissao', 'data'], 'lancamento_data_emissao')}, ${['numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], campo)).join(', ')}, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
+  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${alias}.*, l.status AS lancamento_status, ${idLancamento}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_caixa'], 'lancamento_tipo_caixa')}, ${detalhesLancamento}, ${detalhesPrincipais}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['periodicidade'], 'lancamento_periodicidade')}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_emissao', 'data'], 'lancamento_data_emissao')}, ${['numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], campo)).join(', ')}, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 
