@@ -10,7 +10,8 @@ const consulta = source.slice(start, end);
 
 test("contas a pagar preserva filtro padrão e permite recuperar obrigação Share reembolsável vinculada", () => {
   assert.match(consulta, /const incluirReembolsos = c\.req\.query\('incluirReembolsos'\) === 'true'/);
-  assert.match(consulta, /if \(incluirReembolsos\)\s*\{\s*filtros\.push\("NULLIF\(TRIM\(cp\.colaborador_id\), ''\) IS NULL"\)\s*\} else \{[\s\S]*?COALESCE\(l\.reembolsavel, mh\.reembolsavel, 0\) = 0[\s\S]*?NOT LIKE '%REEMBOLS%'/);
+  assert.match(consulta, /const reembolsavelMovimentoHolding = schema\.get\('movimentos_holding'\)\?\.has\('reembolsavel'\) \? 'mh\.reembolsavel' : '0'/);
+  assert.match(consulta, /if \(incluirReembolsos\)\s*\{\s*filtros\.push\("NULLIF\(TRIM\(cp\.colaborador_id\), ''\) IS NULL"\)\s*\} else \{[\s\S]*?COALESCE\(\$\{reembolsavelLancamento\}, \$\{reembolsavelMovimentoHolding\}, 0\) = 0[\s\S]*?NOT LIKE '%REEMBOLS%'/);
   assert.match(consulta, /UPPER\(COALESCE\(cp\.origem_tipo, ''\)\) <> 'RELATORIO_DESPESA_VIAGEM'/);
 });
 

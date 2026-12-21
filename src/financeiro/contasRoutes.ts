@@ -32,6 +32,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const fornecedorMovimento = schema.get('movimentos_holding')?.has('fornecedor_id') ? 'mh.fornecedor_id' : 'NULL'
   const grupoCategoriaLancamento = schema.get('lancamentos')?.has('grupo_categoria') ? 'l.grupo_categoria' : "''"
   const reembolsavelLancamento = schema.get('lancamentos')?.has('reembolsavel') ? 'l.reembolsavel' : '0'
+  const reembolsavelMovimentoHolding = schema.get('movimentos_holding')?.has('reembolsavel') ? 'mh.reembolsavel' : '0'
   // O espelho guarda a obrigação; os detalhes pertencem ao lançamento de origem.
   const detalhesLancamento = [
     ...['valor_efetivo_baixa_centavos', 'motivo_divergencia_baixa', 'observacoes_baixa'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], 'lancamento_' + campo)),
@@ -81,7 +82,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     if (incluirReembolsos) {
       filtros.push("NULLIF(TRIM(cp.colaborador_id), '') IS NULL")
     } else {
-      filtros.push('COALESCE(l.reembolsavel, mh.reembolsavel, 0) = 0')
+      filtros.push(`COALESCE(${reembolsavelLancamento}, ${reembolsavelMovimentoHolding}, 0) = 0`)
       filtros.push("UPPER(COALESCE(cp.categoria_nome, '')) NOT LIKE '%REEMBOLS%'")
     }
   }

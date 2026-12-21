@@ -41,6 +41,20 @@ test("resolve aliases legados e objetos aninhados", () => {
   assert.equal(chaveStorageDoAnexo({ arquivo: { caminho: "nf-boletos-clients/u/nested.pdf" } }), "nf-boletos-clients/u/nested.pdf");
 });
 
+test("extrai a chave de upload da URL relativa salva com query key codificada", () => {
+  assert.equal(
+    chaveStorageDoAnexo({ url: "/api/financeiro/envios-pagamento/anexos/arquivo?key=nf-boletos-clients%2Fu%2Farquivo.pdf" }),
+    "nf-boletos-clients/u/arquivo.pdf",
+  );
+});
+
+test("prefere um alias com chave de bucket autorizada a uma URL de apresentação", () => {
+  assert.equal(
+    chaveStorageDoAnexo({ storage_key: "/api/financeiro/anexos/arquivo", url: "nf-boletos-clients/u/arquivo.pdf" }),
+    "nf-boletos-clients/u/arquivo.pdf",
+  );
+});
+
 test("o envio falha se um UUID selecionado não existir no envio ou não estiver acessível no R2", () => {
   assert.match(source, /anexo_envio_despesa_nao_encontrado/);
   assert.match(source, /anexo_envio_despesa_indisponivel/);
