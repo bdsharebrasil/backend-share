@@ -34,6 +34,27 @@ async function normalizarLocalAbastecimento(db: D1Database, valor: unknown): Pro
 const texto = (value: unknown) => String(value ?? '').trim() || null
 const numero = (value: unknown) => { const parsed = Number(value); return Number.isFinite(parsed) ? parsed : 0 }
 const booleano = (value: unknown) => value === true || value === 1 || ['1', 'true', 'sim', 'yes'].includes(String(value ?? '').toLowerCase())
+const normalizarTermoBusca = (value: string) => value.normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+const normalizarBuscaSql = (expression: string) => {
+  const substitutions = [
+    ['á', 'a'], ['à', 'a'], ['â', 'a'], ['ã', 'a'], ['ä', 'a'],
+    ['é', 'e'], ['è', 'e'], ['ê', 'e'], ['ë', 'e'],
+    ['í', 'i'], ['ì', 'i'], ['î', 'i'], ['ï', 'i'],
+    ['ó', 'o'], ['ò', 'o'], ['ô', 'o'], ['õ', 'o'], ['ö', 'o'],
+    ['ú', 'u'], ['ù', 'u'], ['û', 'u'], ['ü', 'u'],
+    ['ç', 'c'], ['ñ', 'n'], ['ý', 'y'], ['ÿ', 'y'],
+    ['Á', 'a'], ['À', 'a'], ['Â', 'a'], ['Ã', 'a'], ['Ä', 'a'],
+    ['É', 'e'], ['È', 'e'], ['Ê', 'e'], ['Ë', 'e'],
+    ['Í', 'i'], ['Ì', 'i'], ['Î', 'i'], ['Ï', 'i'],
+    ['Ó', 'o'], ['Ò', 'o'], ['Ô', 'o'], ['Õ', 'o'], ['Ö', 'o'],
+    ['Ú', 'u'], ['Ù', 'u'], ['Û', 'u'], ['Ü', 'u'],
+    ['Ç', 'c'], ['Ñ', 'n'], ['Ý', 'y'],
+  ] as const
+  return substitutions.reduce(
+    (sql, [accent, letter]) => `replace(${sql}, '${accent}', '${letter}')`,
+    `lower(${expression})`
+  )
+}
 
 async function validarAcesso(c: AppContext) {
   return requireShareInternal(c)
@@ -90,6 +111,7 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
   const fornecedorId = texto(c.req.query('fornecedor_id'))
   const status = texto(c.req.query('status'))
   const busca = texto(c.req.query('busca'))
+  const termosBusca = busca?.split(/\s+/).map(normalizarTermoBusca).filter(Boolean) ?? []
   const conditions = ['1 = 1']
   const binds: unknown[] = []
   const add = (condition: string, value: unknown) => { conditions.push(condition); binds.push(value) }
@@ -98,8 +120,45 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
   if (aeronaveId) add('a.aeronave_id = ?', aeronaveId)
   if (fornecedorId) add('a.fornecedor_id = ?', fornecedorId)
   if (status) add('lower(a.status) = lower(?)', status)
-  if (busca) { const termo = `%${busca}%`; conditions.push('(lower(COALESCE(a.trecho, \'\')) LIKE lower(?) OR lower(COALESCE(a.local, \'\')) LIKE lower(?) OR lower(COALESCE(a.numero_comanda, \'\')) LIKE lower(?) OR lower(COALESCE(a.numero_nf, \'\')) LIKE lower(?))'); binds.push(termo, termo, termo, termo) }
-  const query = `SELECT a.* FROM abastecimentos a WHERE ${conditions.join(' AND ')} ORDER BY date(a.data) DESC, a.id DESC`
+  const camposBusca = [
+    "COALESCE(a.id, '')", "COALESCE(a.data, '')", "COALESCE(a.tipo_combustivel, '')",
+    "COALESCE(a.trecho, '')", "COALESCE(a.local, '')",
+    "('comanda ' || COALESCE(a.numero_comanda, ''))",
+    "('nota fiscal ' || COALESCE(a.numero_nf, ''))",
+    "('nf ' || COALESCE(a.numero_nf, ''))",
+    "('voo ' || COALESCE(a.numero_voo, ''))",
+    "('matricula ' || COALESCE(ar.matricula_registro, ''))",
+    "COALESCE(CAST(a.litros AS TEXT), '')",
+    "COALESCE(CAST(a.valor_unitario AS TEXT), '')",
+    "COALESCE(CAST(a.valor_total AS TEXT), '')",
+    "COALESCE(CAST(a.desconto AS TEXT), '')",
+    "COALESCE(a.status, '')", "COALESCE(a.observacao, '')",
+    "COALESCE(a.prazo_envio_cliente, '')", "COALESCE(a.lancamento_diario_id, '')",
+    "COALESCE(a.cliente_id, '')", "COALESCE(a.socio_id, '')",
+    "COALESCE(a.aeronave_id, '')", "COALESCE(a.fornecedor_id, '')",
+    "COALESCE(ar.fabricante, '')", "COALESCE(ar.modelo, '')",
+    "COALESCE(f.nome_fornecedor, '')", "COALESCE(f.nome_cidade, '')",
+    "COALESCE(f.codigo_icao, '')", "COALESCE(cl.razao_social, '')",
+    "COALESCE(cl.codigo_cliente, '')", "COALESCE(hs.nome, '')",
+    "COALESCE((SELECT COALESCE(ad.nome, '') || ' ' || COALESCE(ad.designativo_icao, '') FROM aerodromo ad WHERE ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) LIMIT 1), '')",
+  ]
+  const buscaSql = normalizarBuscaSql(camposBusca.join(" || ' ' || "))
+  for (const termo of termosBusca) {
+    conditions.push(`${buscaSql} LIKE ?`)
+    binds.push(`%${termo}%`)
+  }
+  const query = `SELECT a.*, ar.matricula_registro, ar.fabricante, ar.modelo,
+      f.nome_fornecedor AS fornecedor_nome, f.nome_fornecedor AS fornecedor_apelido,
+      cl.razao_social AS cliente_nome, hs.nome AS socio_nome,
+      COALESCE((SELECT ad.nome FROM aerodromo ad WHERE ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) LIMIT 1), a.local) AS aerodromo_nome,
+      COALESCE((SELECT ad.designativo_icao FROM aerodromo ad WHERE ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) LIMIT 1), a.local) AS aerodromo_icao
+    FROM abastecimentos a
+    LEFT JOIN aeronave ar ON ar.id = a.aeronave_id
+    LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id
+    LEFT JOIN cliente cl ON cl.id = a.cliente_id
+    LEFT JOIN hold_socios hs ON hs.id = a.socio_id
+    WHERE ${conditions.join(' AND ')}
+    ORDER BY date(a.data) DESC, a.id DESC`
   const result = await db.prepare(query).bind(...binds).all()
   return c.json({ abastecimentos: result.results, resumo_mensal: [] })
 })
