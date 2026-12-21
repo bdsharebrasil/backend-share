@@ -36,7 +36,7 @@ import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
 import { listar, listarTodos } from './financeiro/repositories/d1'
 import { contasRoutes } from './financeiro/contasRoutes'
-import { mapConta, projetarCamposConta } from './financeiro/contas'
+import { mapConta, projetarCamposConta, projetarCamposContaPagar } from './financeiro/contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './financeiro/documentosRelatorio'
 import { enriquecerFornecedores } from './financeiro/repositories/contas'
 import { balancoMensalRoutes } from './financeiro/balancoMensalRoutes'
@@ -178,7 +178,8 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
               AND NULLIF(TRIM(cp_colaborador.colaborador_id), '') IS NOT NULL
           )
         ORDER BY date(l.data_emissao) DESC, l.criado_em DESC LIMIT 500`),
-      listar(db, `SELECT cp.*, ${projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento')},
+      listar(db, `SELECT ${projetarCamposContaPagar(schema, 'cp')},
+          ${projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento')},
           ${projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento')},
           l.fornecedor_nome, l.numero_doc, l.numero_nf, l.numero_recibo, l.numero_demonstrativo,
           l.comprovante_url, a.matricula_registro,

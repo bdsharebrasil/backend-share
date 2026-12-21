@@ -2,6 +2,57 @@ import { selecionarColunaOpcional, type FinanceSchema } from './schemaSql'
 
 type FonteConta = 'lancamentos' | 'movimentos_holding'
 
+const camposContaPagar = [
+  'id',
+  'lancamentos_id',
+  'movimentos_id',
+  'cotista_id',
+  'colaborador_id',
+  'descricao',
+  'valor_centavos',
+  'data_emissao',
+  'data_vencimento',
+  'data_pagamento',
+  'categoria_id',
+  'categoria_nome',
+  'fornecedor_id',
+  'fornecedor_nome',
+  'aeronave_id',
+  'pago_diretamente',
+  'pago_por',
+  'status',
+  'origem_tipo',
+  'origem_id',
+  'tipo_documento',
+  'documento',
+  'numero_doc',
+  'numero_nf',
+  'numero_recibo',
+  'numero_boleto',
+  'numero_demonstrativo',
+  'url_doc',
+  'url_nf',
+  'url_recibo',
+  'url_boleto',
+  'url_demonstrativo',
+  'anexos_json',
+  'email_enviado_em',
+  'comprovante_url',
+  'comprovante_pagamento_url',
+  'banco_pagamento',
+  'conta_bancaria_id',
+  'observacoes',
+  'criado_por',
+  'criado_em',
+  'atualizado_em',
+] as const
+
+export function projetarCamposContaPagar(schema: FinanceSchema, alias: string): string {
+  return camposContaPagar
+    .map(campo => selecionarColunaOpcional(schema, 'contas_apagar', alias, [campo], campo))
+    .join(', ')
+}
+
 export function projetarCamposConta(
   schema: FinanceSchema,
   tabela: FonteConta,

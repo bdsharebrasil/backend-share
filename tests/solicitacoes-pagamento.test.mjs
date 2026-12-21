@@ -32,6 +32,8 @@ test("aba Caixa cliente lista despesas SHARE reembolsáveis não pagas diretamen
 });
 
 test("solicitações de pagamento retornam dados e classificação normalizados da fonte principal", () => {
+  assert.match(rota, /projetarCamposContaPagar\(schema, 'cp'\)/);
+  assert.doesNotMatch(rota, /listar\(db, `SELECT cp\.\*/);
   assert.match(rota, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
   assert.match(rota, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
   assert.match(rota, /enriquecerFornecedores\(db, envios\)/);

@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { createExpense, loadSchema, resolveReceivableAllocations } from './FinanceiroKernel'
-import { mapConta, projetarCamposConta } from './contas'
+import { mapConta, projetarCamposConta, projetarCamposContaPagar } from './contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './documentosRelatorio'
 import { errorResponse } from './errorResponse'
 import { enriquecerFornecedores } from './repositories/contas'
@@ -104,7 +104,8 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
   const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
-  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${alias}.*, ${idLancamento}, ${detalhesLancamento}, ${detalhesPrincipais}, ${anexosLancamento}, ${temContaAReceber}, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
+  const camposBase = table === 'contas_apagar' ? projetarCamposContaPagar(schema, alias) : `${alias}.*`
+  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${camposBase}, ${idLancamento}, ${detalhesLancamento}, ${detalhesPrincipais}, ${anexosLancamento}, ${temContaAReceber}, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 

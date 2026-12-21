@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { mapConta } from "../src/financeiro/contas.ts";
+import { mapConta, projetarCamposContaPagar } from "../src/financeiro/contas.ts";
 
 const source = await readFile(new URL("../src/financeiro/contasRoutes.ts", import.meta.url), "utf8");
 const start = source.indexOf("async function consultarContas");
@@ -21,10 +21,25 @@ test("listagem de contas a pagar resolve o nome do colaborador associado", () =>
 
 
 test("conta a pagar projeta detalhes da despesa a partir de lancamentos e movimentos_holding", () => {
+  assert.match(consulta, /projetarCamposContaPagar\(schema, alias\)/);
+  assert.doesNotMatch(consulta, /SELECT \$\{alias\}\.\*/);
   assert.match(consulta, /LEFT JOIN movimentos_holding mh ON mh\.id = cp\.movimentos_id/);
   assert.match(consulta, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
   assert.match(consulta, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
   assert.match(consulta, /AS tem_conta_areceber/);
+});
+
+test("projeção de contas a pagar limita colunas mesmo com schemas legados muito largos", () => {
+  const colunas = new Set([
+    "id",
+    "lancamentos_id",
+    "movimentos_id",
+    ...Array.from({ length: 2100 }, (_, index) => `campo_legado_${index}`),
+  ]);
+  const projecao = projetarCamposContaPagar(new Map([["contas_apagar", colunas]]), "cp");
+  assert.ok(projecao.split(", ").length <= 50);
+  assert.match(projecao, /cp\.lancamentos_id AS lancamentos_id/);
+  assert.doesNotMatch(projecao, /campo_legado_/);
 });
 
 test("mapper preserva subcategorias e classificação do movimento principal", () => {
