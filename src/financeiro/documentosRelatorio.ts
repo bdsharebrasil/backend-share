@@ -4,7 +4,7 @@ type Row = Record<string, unknown>
 
 /** Converte chaves R2 antigas em rotas autenticadas, sem alterar os dados salvos. */
 export async function documentosRelatorio(db: D1Database, rows: Row[]): Promise<Row[]> {
-  const chaves = [...new Set(rows.flatMap(row => [...[row.url_doc, row.documentoUrl].filter(v => typeof v === 'string' && !/^(https?:\/\/|\/api\/)/i.test(v)),
+  const chaves = [...new Set(rows.flatMap(row => [...[row.url_doc, row.lancamento_url_doc, row.movimento_url_doc, row.documentoUrl].filter(v => typeof v === 'string' && !/^(https?:\/\/|\/api\/)/i.test(v)),
     row.origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? row.origem_id : null,
     row.lancamento_origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? row.lancamento_origem_id : null,
   ]).filter((v): v is string => typeof v === 'string' && !!v.trim()))]
@@ -26,10 +26,11 @@ export async function documentosRelatorio(db: D1Database, rows: Row[]): Promise<
   return normalizarDocumentosFinanceiros(rows.map(row => {
     const porOrigem = row.origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? porId.get(String(row.origem_id)) : undefined
     const porLancamento = row.lancamento_origem_tipo === 'RELATORIO_DESPESA_VIAGEM' ? porId.get(String(row.lancamento_origem_id)) : undefined
-    const url = porOrigem ?? porLancamento ?? porCaminho.get(String(row.url_doc)) ?? porCaminho.get(String(row.documentoUrl))
+    const urlDoc = row.url_doc ?? row.lancamento_url_doc ?? row.movimento_url_doc
+    const url = porOrigem ?? porLancamento ?? porCaminho.get(String(urlDoc)) ?? porCaminho.get(String(row.documentoUrl))
     if (!url) return row
     return { ...row, relatorio_pdf_url: url,
-      url_doc: porCaminho.get(String(row.url_doc)) ?? row.url_doc ?? url,
+      url_doc: porCaminho.get(String(urlDoc)) ?? urlDoc ?? url,
       documentoUrl: porCaminho.get(String(row.documentoUrl)) ?? row.documentoUrl ?? url,
     }
   }))

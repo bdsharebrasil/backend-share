@@ -36,8 +36,8 @@ import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
 import { listar, listarTodos } from './financeiro/repositories/d1'
 import { contasRoutes } from './financeiro/contasRoutes'
-import { mapConta, projetarCamposConta, projetarCamposContaPagar } from './financeiro/contas'
-import { documentosRelatorio, colunaAnexosLancamento } from './financeiro/documentosRelatorio'
+import { mapConta, projetarCamposConta, projetarCamposContaPagar, projetarCamposFonteBaixa } from './financeiro/contas'
+import { documentosRelatorio } from './financeiro/documentosRelatorio'
 import { enriquecerFornecedores } from './financeiro/repositories/contas'
 import { balancoMensalRoutes } from './financeiro/balancoMensalRoutes'
 import { dashboardCotistaRoutes } from './financeiro/dashboardCotistaRoutes'
@@ -125,7 +125,6 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const schema = await loadSchema(db)
-    const anexosLancamento = await colunaAnexosLancamento(db)
     const [envios, reembolsos, holdings] = await Promise.all([
       listar(db, `SELECT l.*,
           'cliente' AS tipo,
@@ -179,15 +178,10 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           )
         ORDER BY date(l.data_emissao) DESC, l.criado_em DESC LIMIT 500`),
       listar(db, `SELECT ${projetarCamposContaPagar(schema, 'cp')},
-          ${projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento')},
-          ${projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento')},
-          l.fornecedor_nome, l.numero_doc, l.numero_nf, l.numero_recibo, l.numero_demonstrativo,
-          l.comprovante_url, a.matricula_registro,
-          ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, l.url_doc, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto,
-          COALESCE(NULLIF(TRIM(voo.numero_voo), ''), NULLIF(TRIM(l.numero_voo), '')) AS numero_voo,
-          l.aeronave_id, a.matricula_registro AS aeronave, l.cotista_aeronave_id,
+          ${projetarCamposFonteBaixa(schema, 'l', 'mh', 'cp')},
+          a.matricula_registro AS aeronave_matricula,
+      COALESCE(NULLIF(TRIM(voo.numero_voo), ''), NULLIF(TRIM(l.numero_voo), '')) AS numero_voo,
           COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS cotista_nome,
-          mh.holding_id, CASE WHEN cp.movimentos_id IS NOT NULL THEN 'HOLDING' ELSE COALESCE(l.tipo_caixa, 'SHARE') END AS tipo_caixa,
           EXISTS (SELECT 1 FROM contas_areceber cr
             LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
             WHERE UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'
@@ -241,19 +235,27 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
       .map(row => ({ ...row, ...mapConta(row) }))
     const holdingsComDetalhes = (await documentosRelatorio(db, holdingsComFornecedor))
       .map(row => ({ ...row, ...mapConta({ ...row, movimentos_id: row.movimento_holding_id ?? row.id }) }))
-    return c.json({ envios: enviosComDetalhes, holdings: holdingsComDetalhes, reembolsos: (await documentosRelatorio(db, reembolsosComFornecedor)).map((row) => ({
-      ...mapConta(row),
-      lancamentoId: row.lancamentos_id ?? null,
-      descricao: row.lancamento_descricao ?? null,
-      matricula_registro: row.matricula_registro ?? null,
-      aeronave_matricula: row.matricula_registro ?? null,
-      comprovante_url: row.comprovante_url ?? null,
-      url_doc: row.url_doc ?? null,
-      url_demonstrativo: row.url_demonstrativo ?? null,
-      url_nf: row.url_nf ?? null,
-      url_recibo: row.url_recibo ?? null,
-      url_boleto: row.url_boleto ?? null,
-    })) })
+    return c.json({
+      envios: enviosComDetalhes,
+      holdings: holdingsComDetalhes,
+      reembolsos: (await documentosRelatorio(db, reembolsosComFornecedor)).map(row => {
+        const conta = mapConta(row)
+        return {
+          ...conta,
+          lancamentoId: row.lancamentos_id ?? null,
+          descricao: conta.descricao ?? null,
+          numeroVoo: row.numero_voo ?? conta.numeroVoo,
+          matricula_registro: row.aeronave_matricula ?? null,
+          aeronave_matricula: row.aeronave_matricula ?? null,
+          comprovante_url: conta.comprovantePagamentoUrl ?? null,
+          url_doc: conta.url_doc ?? null,
+          url_demonstrativo: conta.url_demonstrativo ?? null,
+          url_nf: conta.url_nf ?? null,
+          url_recibo: conta.url_recibo ?? null,
+          url_boleto: conta.url_boleto ?? null,
+        }
+      }),
+    })
   } catch (error) { return errorResponse(c, error) }
 })
 

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { mapConta, projetarCamposContaPagar } from "../src/financeiro/contas.ts";
+import { mapConta, projetarCamposContaPagar, projetarCamposFonteBaixa } from "../src/financeiro/contas.ts";
 
 const source = await readFile(new URL("../src/financeiro/contasRoutes.ts", import.meta.url), "utf8");
 const start = source.indexOf("async function consultarContas");
@@ -24,8 +24,7 @@ test("conta a pagar projeta detalhes da despesa a partir de lancamentos e movime
   assert.match(consulta, /projetarCamposContaPagar\(schema, alias\)/);
   assert.doesNotMatch(consulta, /SELECT \$\{alias\}\.\*/);
   assert.match(consulta, /LEFT JOIN movimentos_holding mh ON mh\.id = cp\.movimentos_id/);
-  assert.match(consulta, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
-  assert.match(consulta, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
+  assert.match(consulta, /projetarCamposFonteBaixa\(schema, 'l', 'mh', alias\)/);
   assert.match(consulta, /AS tem_conta_areceber/);
 });
 
@@ -40,6 +39,20 @@ test("projeção de contas a pagar limita colunas mesmo com schemas legados muit
   assert.ok(projecao.split(", ").length <= 50);
   assert.match(projecao, /cp\.lancamentos_id AS lancamentos_id/);
   assert.doesNotMatch(projecao, /campo_legado_/);
+});
+
+test("projeção combinada de obrigação e fonte respeita o limite de 100 colunas do D1", () => {
+  const schema = new Map([
+    ["contas_apagar", new Set()],
+    ["lancamentos", new Set()],
+    ["movimentos_holding", new Set()],
+  ]);
+  const base = projetarCamposContaPagar(schema, "cp");
+  const fonte = projetarCamposFonteBaixa(schema, "l", "mh", "cp");
+  const colunasConsultaContas = base.split(", ").length + fonte.split(", ").length + 11;
+  const colunasConsultaSolicitacoes = base.split(", ").length + fonte.split(", ").length + 5;
+  assert.ok(colunasConsultaContas <= 100);
+  assert.ok(colunasConsultaSolicitacoes <= 100);
 });
 
 test("mapper preserva subcategorias e classificação do movimento principal", () => {

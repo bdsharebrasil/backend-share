@@ -34,8 +34,7 @@ test("aba Caixa cliente lista despesas SHARE reembolsáveis não pagas diretamen
 test("solicitações de pagamento retornam dados e classificação normalizados da fonte principal", () => {
   assert.match(rota, /projetarCamposContaPagar\(schema, 'cp'\)/);
   assert.doesNotMatch(rota, /listar\(db, `SELECT cp\.\*/);
-  assert.match(rota, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
-  assert.match(rota, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
+  assert.match(rota, /projetarCamposFonteBaixa\(schema, 'l', 'mh', 'cp'\)/);
   assert.match(rota, /enriquecerFornecedores\(db, envios\)/);
   assert.match(rota, /enriquecerFornecedores\(db, reembolsos\)/);
   assert.match(rota, /enriquecerFornecedores\(db, holdings\)/);
@@ -49,10 +48,9 @@ test("fila de reembolso colaborador exige colaborador_id e não expõe seu UUID 
 });
 
 test("reembolsos incluem campos do lançamento e resolvem categoria, cotista e número do voo", () => {
-  assert.match(rota, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
-  assert.match(rota, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
-  assert.match(rota, /l\.url_doc/);
-  assert.match(rota, /l\.numero_demonstrativo/);
+  assert.match(rota, /projetarCamposFonteBaixa\(schema, 'l', 'mh', 'cp'\)/);
+  assert.match(rota, /url_doc: conta\.url_doc/);
+  assert.match(rota, /numeroVoo: row\.numero_voo/);
   assert.match(rota, /categoria_movimentacao_share cat ON cat\.id = l\.categoria_share_id/);
   assert.match(rota, /AS lancamento_categoria_nome/);
   assert.match(rota, /cotista_aeronave ca ON ca\.id = l\.cotista_aeronave_id/);

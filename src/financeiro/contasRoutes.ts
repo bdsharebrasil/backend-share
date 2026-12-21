@@ -1,7 +1,7 @@
 import { Hono } from 'hono'
 import { createExpense, loadSchema, resolveReceivableAllocations } from './FinanceiroKernel'
-import { mapConta, projetarCamposConta, projetarCamposContaPagar } from './contas'
-import { documentosRelatorio, colunaAnexosLancamento } from './documentosRelatorio'
+import { mapConta, projetarCamposContaPagar, projetarCamposFonteBaixa } from './contas'
+import { documentosRelatorio } from './documentosRelatorio'
 import { errorResponse } from './errorResponse'
 import { enriquecerFornecedores } from './repositories/contas'
 import { listar, listarTodos } from './repositories/d1'
@@ -36,10 +36,7 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const detalhesLancamento = [
     ...['valor_efetivo_baixa_centavos', 'motivo_divergencia_baixa', 'observacoes_baixa'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], 'lancamento_' + campo)),
   ].join(', ')
-  const detalhesPrincipais = [
-    projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento'),
-    projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento'),
-  ].join(', ')
+  const detalhesPrincipais = projetarCamposFonteBaixa(schema, 'l', 'mh', alias)
   const holdingLancamento = schema.get('lancamentos')?.has('holding_id') ? 'l.holding_id' : 'NULL'
   const origem = table === 'contas_apagar'
     ? ' LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id LEFT JOIN movimentos_holding mh ON mh.id = cp.movimentos_id'
@@ -103,9 +100,8 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const urlRelatorio = table === 'contas_areceber'
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
-  const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
   const camposBase = table === 'contas_apagar' ? projetarCamposContaPagar(schema, alias) : `${alias}.*`
-  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${camposBase}, ${idLancamento}, ${detalhesLancamento}, ${detalhesPrincipais}, ${anexosLancamento}, ${temContaAReceber}, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
+  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${camposBase}, ${idLancamento}, ${detalhesLancamento}, ${detalhesPrincipais}, ${temContaAReceber}, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 

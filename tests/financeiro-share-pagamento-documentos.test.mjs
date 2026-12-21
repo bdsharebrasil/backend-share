@@ -109,17 +109,19 @@ test('baixa de relatório corrige o vínculo legado da conta para a entrada Shar
 
 test('relatórios legados por origem e chave R2 recebem URL autenticada; demais anexos são preservados', async () => {
   const { db } = fixture();
-  const [origem, legado, reembolso, externo] = await documentosRelatorio(db, [
+  const [origem, legado, reembolso, externo, lancamento] = await documentosRelatorio(db, [
     { origem_tipo: 'RELATORIO_DESPESA_VIAGEM', origem_id: 'rel-1' },
     { url_doc: 'share/relatorio_despesa_viagem/antigo.pdf' },
     { lancamento_origem_tipo: 'RELATORIO_DESPESA_VIAGEM', lancamento_origem_id: 'rel-1', url_nf: 'https://anexos.test/nota.pdf' },
     { url_doc: 'https://anexos.test/recibo.pdf' },
+    { lancamento_url_doc: 'share/relatorio_despesa_viagem/antigo.pdf' },
   ]);
   assert.equal(origem.documentoUrl, '/api/financeiro/relatorios-despesa-viagem/rel-1/pdf');
   assert.equal(legado.url_doc, origem.documentoUrl);
   assert.equal(reembolso.url_nf, 'https://anexos.test/nota.pdf');
   assert.equal(reembolso.documentoUrl, origem.documentoUrl);
   assert.equal(externo.url_doc, 'https://anexos.test/recibo.pdf');
+  assert.equal(lancamento.url_doc, origem.documentoUrl);
 });
 
 test('consulta de anexos funciona com e sem a coluna opcional no D1', async () => {

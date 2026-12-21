@@ -53,61 +53,93 @@ export function projetarCamposContaPagar(schema: FinanceSchema, alias: string): 
     .join(', ')
 }
 
+const camposFonteConta: Array<[string, readonly string[], readonly string[]]> = [
+  ['data_emissao', ['data_emissao', 'data'], ['data_emissao', 'data']],
+  ['data_vencimento', ['data_vencimento'], ['data_vencimento']],
+  ['data_pagamento', ['data_pagamento'], ['data_pagamento']],
+  ['periodicidade', ['periodicidade'], ['periodicidade']],
+  ['valor_centavos', ['valor_centavos'], ['valor_centavos']],
+  ['categoria_id', ['categoria_share_id', 'categoria_cliente_id', 'categoria_id'], ['categoria_id']],
+  ['categoria_nome', ['categoria_nome'], ['categoria_nome']],
+  ['grupo_categoria', ['grupo_categoria'], ['grupo_categoria']],
+  ['subcategoria_1', ['subcategoria_1'], ['subcategoria_1']],
+  ['subcategoria_2', ['subcategoria_2'], ['subcategoria_2']],
+  ['subcategoria_3', ['subcategoria_3'], ['subcategoria_3']],
+  ['subcategoria_4', ['subcategoria_4'], ['subcategoria_4']],
+  ['tipo_rateio', ['tipo_rateio'], ['tipo_rateio']],
+  ['fluxo', ['fluxo'], ['fluxo']],
+  ['tipo_caixa', ['tipo_caixa'], ['tipo_caixa']],
+  ['reembolsavel', ['reembolsavel'], ['reembolsavel']],
+  ['reembolso_quitado', ['reembolso_quitado'], ['reembolso_quitado']],
+  ['descricao', ['descricao'], ['descricao']],
+  ['aeronave_id', ['aeronave_id'], ['aeronave_id']],
+  ['holding_id', ['holding_id'], ['holding_id']],
+  ['conta_bancaria_id', ['conta_bancaria_id'], ['conta_bancaria_id']],
+  ['fornecedor_id', ['fornecedores_favoritos_id', 'fornecedor_id'], ['fornecedor_id']],
+  ['fornecedor_nome', ['fornecedor_nome'], ['fornecedor_nome']],
+  ['documento', ['documento'], ['documento']],
+  ['numero_doc', ['numero_doc', 'documento_numero'], ['numero_doc', 'documento_numero']],
+  ['tipo_documento', ['tipo_documento'], ['tipo_documento']],
+  ['numero_nf', ['numero_nf'], ['numero_nf']],
+  ['numero_recibo', ['numero_recibo'], ['numero_recibo']],
+  ['numero_boleto', ['numero_boleto'], ['numero_boleto']],
+  ['numero_demonstrativo', ['numero_demonstrativo'], ['numero_demonstrativo']],
+  ['url_doc', ['url_doc', 'documento_url'], ['url_doc', 'documento_url']],
+  ['url_nf', ['url_nf'], ['url_nf']],
+  ['url_recibo', ['url_recibo'], ['url_recibo']],
+  ['url_demonstrativo', ['url_demonstrativo'], ['url_demonstrativo']],
+  ['url_boleto', ['url_boleto'], ['url_boleto']],
+  ['anexos_json', ['anexos_json'], ['anexos_json']],
+  ['email_enviado_em', ['email_enviado_em'], ['email_enviado_em']],
+  ['comprovante_url', ['comprovante_url'], ['comprovante_url']],
+  ['pago_diretamente', ['pago_diretamente'], ['pago_diretamente']],
+  ['pago_por', ['pago_por'], ['pago_por']],
+  ['status', ['status'], ['status']],
+  ['observacoes', ['observacoes'], ['observacoes']],
+  ['origem_tipo', ['origem_tipo'], ['origem_tipo']],
+  ['origem_id', ['origem_id'], ['origem_id']],
+  ['numero_voo', ['numero_voo'], ['numero_voo']],
+]
+
+function expressaoOpcional(
+  schema: FinanceSchema,
+  tabela: FonteConta,
+  alias: 'l' | 'mh',
+  alternativas: readonly string[],
+): string {
+  const disponiveis = alternativas.filter(coluna => schema.get(tabela)?.has(coluna))
+  if (!disponiveis.length) return 'NULL'
+  if (disponiveis.length === 1) return `${alias}.${disponiveis[0]}`
+  return `COALESCE(${disponiveis.map(coluna => `${alias}.${coluna}`).join(', ')})`
+}
+
+export function projetarCamposFonteBaixa(
+  schema: FinanceSchema,
+  aliasLancamento: 'l',
+  aliasMovimento: 'mh',
+  aliasObrigacao: 'cp' | 'cr',
+): string {
+  return camposFonteConta.map(([campo, alternativasLancamento, alternativasMovimento]) => {
+    const lancamento = expressaoOpcional(schema, 'lancamentos', aliasLancamento, alternativasLancamento)
+    const movimento = expressaoOpcional(schema, 'movimentos_holding', aliasMovimento, alternativasMovimento)
+    const expressao = campo === 'tipo_caixa'
+      ? `CASE WHEN ${aliasObrigacao}.movimentos_id IS NOT NULL THEN 'HOLDING' ELSE ${lancamento} END`
+      : `CASE WHEN ${aliasObrigacao}.movimentos_id IS NOT NULL THEN ${movimento} ELSE ${lancamento} END`
+    return `${expressao} AS lancamento_${campo}`
+  }).join(', ')
+}
+
 export function projetarCamposConta(
   schema: FinanceSchema,
   tabela: FonteConta,
   alias: string,
   prefixo: 'lancamento' | 'movimento',
 ): string {
-  const campos: Array<[string, readonly string[]]> = [
-    ['data_emissao', ['data_emissao', 'data']],
-    ['data_vencimento', ['data_vencimento']],
-    ['data_pagamento', ['data_pagamento']],
-    ['periodicidade', ['periodicidade']],
-    ['valor_centavos', ['valor_centavos']],
-    ['categoria_id', ['categoria_share_id', 'categoria_cliente_id', 'categoria_id']],
-    ['categoria_nome', ['categoria_nome']],
-    ['grupo_categoria', ['grupo_categoria']],
-    ['subcategoria_1', ['subcategoria_1']],
-    ['subcategoria_2', ['subcategoria_2']],
-    ['subcategoria_3', ['subcategoria_3']],
-    ['subcategoria_4', ['subcategoria_4']],
-    ['tipo_rateio', ['tipo_rateio']],
-    ['fluxo', ['fluxo']],
-    ['tipo_caixa', ['tipo_caixa']],
-    ['reembolsavel', ['reembolsavel']],
-    ['reembolso_quitado', ['reembolso_quitado']],
-    ['descricao', ['descricao']],
-    ['aeronave_id', ['aeronave_id']],
-    ['holding_id', ['holding_id']],
-    ['conta_bancaria_id', ['conta_bancaria_id']],
-    ['fornecedor_id', tabela === 'lancamentos' ? ['fornecedores_favoritos_id', 'fornecedor_id'] : ['fornecedor_id']],
-    ['fornecedor_nome', ['fornecedor_nome']],
-    ['documento', ['documento']],
-    ['numero_doc', ['numero_doc', 'documento_numero']],
-    ['tipo_documento', ['tipo_documento']],
-    ['numero_nf', ['numero_nf']],
-    ['numero_recibo', ['numero_recibo']],
-    ['numero_boleto', ['numero_boleto']],
-    ['numero_demonstrativo', ['numero_demonstrativo']],
-    ['url_doc', ['url_doc', 'documento_url']],
-    ['url_nf', ['url_nf']],
-    ['url_recibo', ['url_recibo']],
-    ['url_demonstrativo', ['url_demonstrativo']],
-    ['url_boleto', ['url_boleto']],
-    ['anexos_json', ['anexos_json']],
-    ['email_enviado_em', ['email_enviado_em']],
-    ['comprovante_url', ['comprovante_url']],
-    ['pago_diretamente', ['pago_diretamente']],
-    ['pago_por', ['pago_por']],
-    ['status', ['status']],
-    ['observacoes', ['observacoes']],
-    ['origem_tipo', ['origem_tipo']],
-    ['origem_id', ['origem_id']],
-    ['numero_voo', ['numero_voo']],
-  ]
-  return campos
-    .map(([campo, alternativas]) => selecionarColunaOpcional(schema, tabela, alias, alternativas, `${prefixo}_${campo}`))
+  return camposFonteConta
+    .map(([campo, alternativasLancamento, alternativasMovimento]) => {
+      const alternativas = tabela === 'lancamentos' ? alternativasLancamento : alternativasMovimento
+      return selecionarColunaOpcional(schema, tabela, alias, alternativas, `${prefixo}_${campo}`)
+    })
     .join(', ')
 }
 
