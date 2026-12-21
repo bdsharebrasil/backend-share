@@ -8,6 +8,10 @@ const contexto = kernel.slice(
   kernel.indexOf('export async function contextoBaixaCotista('),
   kernel.indexOf('export async function pagamentosContextoBaixa(', kernel.indexOf('export async function contextoBaixaCotista(')),
 );
+const consultaRecebiveis = kernel.slice(
+  kernel.indexOf('async function contasReceberVinculadas('),
+  kernel.indexOf('export async function contextoBaixaCotista('),
+);
 
 function bancoContexto(rateio) {
   const consultas = [];
@@ -16,6 +20,7 @@ function bancoContexto(rateio) {
     prepare(sql) {
       consultas.push(sql);
       return {
+        all: async () => ({ results: [] }),
         bind(...values) {
           return {
             first: async () => {
@@ -55,7 +60,8 @@ test('rateio legado sem lançamento e sem recebível é pagamento direto, usando
 
 test('consulta de contexto não usa envio_despesas como fonte de classificação ou detalhes', () => {
   assert.doesNotMatch(contexto, /FROM envio_despesas/);
-  assert.match(contexto, /FROM contas_areceber/);
+  assert.match(contexto, /contasReceberVinculadas/);
+  assert.match(consultaRecebiveis, /FROM contas_areceber/);
   assert.match(contexto, /natureza: 'PAGAMENTO_DIRETO'/);
   assert.match(contexto, /natureza: 'RECEBIMENTO_SHARE'/);
 });

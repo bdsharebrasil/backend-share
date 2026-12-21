@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { createExpense, loadSchema, resolveReceivableAllocations } from './FinanceiroKernel'
-import { mapConta } from './contas'
+import { mapConta, projetarCamposConta } from './contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './documentosRelatorio'
 import { errorResponse } from './errorResponse'
 import { enriquecerFornecedores } from './repositories/contas'
@@ -23,24 +23,23 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const params: unknown[] = []
   const alias = table === 'contas_apagar' ? 'cp' : 'cr'
   const schema = await loadSchema(c.env.SHARE_DB)
+  const colunasFornecedorLancamento = ['fornecedores_favoritos_id', 'fornecedor_id']
+    .filter(coluna => schema.get('lancamentos')?.has(coluna))
+    .map(coluna => `l.${coluna}`)
+  const fornecedorLancamento = colunasFornecedorLancamento.length > 1
+    ? `COALESCE(${colunasFornecedorLancamento.join(', ')})`
+    : colunasFornecedorLancamento[0] ?? 'NULL'
+  const fornecedorMovimento = schema.get('movimentos_holding')?.has('fornecedor_id') ? 'mh.fornecedor_id' : 'NULL'
+  const grupoCategoriaLancamento = schema.get('lancamentos')?.has('grupo_categoria') ? 'l.grupo_categoria' : "''"
+  const reembolsavelLancamento = schema.get('lancamentos')?.has('reembolsavel') ? 'l.reembolsavel' : '0'
   // O espelho guarda a obrigação; os detalhes pertencem ao lançamento de origem.
   const detalhesLancamento = [
-    ...['valor_efetivo_baixa_centavos', 'motivo_divergencia_baixa', 'observacoes_baixa', 'observacoes'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], 'lancamento_' + campo)),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['boleto_url', 'url_boleto'], 'lancamento_boleto_url'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['nf_url', 'url_nf'], 'lancamento_nf_url'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['documento', 'numero_doc'], 'lancamento_documento'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_documento'], 'lancamento_tipo_documento'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['email_enviado_em'], 'lancamento_email_enviado_em'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['conta_bancaria_id'], 'lancamento_conta_bancaria_id'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedores_favoritos_id', 'fornecedor_id'], 'lancamento_fornecedor_id'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['grupo_categoria'], 'lancamento_grupo_categoria'),
-    selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedor_nome'], 'lancamento_fornecedor_nome'),
+    ...['valor_efetivo_baixa_centavos', 'motivo_divergencia_baixa', 'observacoes_baixa'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], 'lancamento_' + campo)),
   ].join(', ')
-  const detalhesPrincipais = ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4', 'tipo_rateio', 'reembolsavel', 'reembolso_quitado', 'categoria_nome', 'grupo_categoria', 'fluxo', 'valor_centavos', 'tipo_caixa', 'numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc', 'anexos_json', 'fornecedor_id', 'fornecedor_nome']
-    .flatMap(campo => [
-      selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], `lancamento_${campo}`),
-      selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', [campo], `movimento_${campo}`),
-    ]).join(', ') + `, ${selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', ['fornecedor_id'], 'fornecedor_origem_id')}`
+  const detalhesPrincipais = [
+    projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento'),
+    projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento'),
+  ].join(', ')
   const holdingLancamento = schema.get('lancamentos')?.has('holding_id') ? 'l.holding_id' : 'NULL'
   const origem = table === 'contas_apagar'
     ? ' LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id LEFT JOIN movimentos_holding mh ON mh.id = cp.movimentos_id'
@@ -69,6 +68,14 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   const nomeColaborador = table === 'contas_apagar'
     ? "COALESCE(NULLIF(TRIM(up_colaborador.nome_exibicao), ''), NULLIF(TRIM(up_colaborador.nome_completo), ''), NULLIF(TRIM(up_colaborador.email), '')) AS colaborador_nome"
     : 'NULL AS colaborador_nome'
+  const temContaAReceber = table === 'contas_apagar'
+    ? `EXISTS (SELECT 1 FROM contas_areceber cr LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
+        WHERE UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'
+          AND (cr.lancamentos_id IN (l.id, l.origem_id) OR cr.origem_id = l.id
+            OR re.lancamento_cliente_id = l.id OR cr.movimentos_id = mh.id)) AS tem_conta_areceber`
+    : `CASE WHEN UPPER(COALESCE(cr.origem_tipo, '')) IN ('REEMBOLSO', 'RELATORIO_DESPESA_VIAGEM')
+        OR UPPER(COALESCE(${grupoCategoriaLancamento}, '')) LIKE '%REEMBOLS%'
+        OR COALESCE(${reembolsavelLancamento}, 0) = 1 THEN 1 ELSE 0 END AS tem_conta_areceber`
   if (table === 'contas_apagar') {
     filtros.push("(cp.movimentos_id IS NULL OR (NOT EXISTS (SELECT 1 FROM contas_areceber receita_holding WHERE receita_holding.movimentos_id = cp.movimentos_id) AND EXISTS (SELECT 1 FROM movimentos_holding movimento JOIN contas_bancarias banco ON banco.id = movimento.conta_bancaria_id WHERE movimento.id = cp.movimentos_id AND UPPER(banco.tipo_caixa) = 'SHARE' AND UPPER(movimento.status) = 'PAGO')))")
     filtros.push("((l.id IS NULL AND mh.id IS NULL) OR UPPER(COALESCE(l.fluxo, mh.fluxo, 'SAIDA')) IN ('SAIDA', 'DESPESA', 'SAIDA REEMBOLSO'))")
@@ -88,13 +95,16 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
   if (table === 'contas_areceber') filtros.push("(l.id IS NULL OR UPPER(COALESCE(l.fluxo, 'ENTRADA')) IN ('ENTRADA', 'RECEITA', 'ENTRADA REEMBOLSO'))")
   if (status) { filtros.push(`CASE WHEN UPPER(COALESCE(l.status, '')) = 'CANCELADO' THEN 'CANCELADO' ELSE ${alias}.status END = ?`); params.push(status) }
   if (cotistaId && table === 'contas_areceber') { filtros.push(`${alias}.cotista_id = ?`); params.push(cotistaId) }
-  if (fornecedorId && table === 'contas_apagar') { filtros.push(`${alias}.fornecedor_id = ?`); params.push(fornecedorId) }
+  if (fornecedorId && table === 'contas_apagar') {
+    filtros.push(`COALESCE(${fornecedorLancamento}, ${fornecedorMovimento}, ${alias}.fornecedor_id) = ?`)
+    params.push(fornecedorId)
+  }
   if (vencidasAte) { filtros.push(`date(${alias}.data_vencimento) <= date(?)`); params.push(vencidasAte) }
   const urlRelatorio = table === 'contas_areceber'
     ? "COALESCE(NULLIF(rv.pdf_url, ''), CASE WHEN NULLIF(rv.pdf_path, '') IS NOT NULL THEN '/api/financeiro/relatorios-despesa-viagem/' || cr.origem_id || '/pdf' END) AS relatorio_pdf_url"
     : 'NULL AS relatorio_pdf_url'
   const anexosLancamento = await colunaAnexosLancamento(c.env.SHARE_DB)
-  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${alias}.*, l.status AS lancamento_status, ${idLancamento}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_caixa'], 'lancamento_tipo_caixa')}, ${detalhesLancamento}, ${detalhesPrincipais}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['periodicidade'], 'lancamento_periodicidade')}, ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_emissao', 'data'], 'lancamento_data_emissao')}, ${['numero_nf', 'numero_recibo', 'numero_doc', 'numero_demonstrativo', 'url_demonstrativo', 'url_nf', 'url_recibo', 'url_boleto', 'url_doc'].map(campo => selecionarColunaOpcional(schema, 'lancamentos', 'l', [campo], campo)).join(', ')}, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
+  const rows = await listarTodos(c.env.SHARE_DB, `SELECT ${alias}.*, ${idLancamento}, ${detalhesLancamento}, ${detalhesPrincipais}, ${anexosLancamento}, ${temContaAReceber}, ${urlRelatorio}, ${nomeCotista}, ${matriculaAeronave}, ${nomeHolding}, ${nomeColaborador} FROM ${table} ${alias}${origem}${joinRelatorio}${joinsCotista}${joinsAeronave}${joinsHolding}${joinsColaborador}${filtros.length ? ` WHERE ${filtros.join(' AND ')}` : ''} ORDER BY date(${alias}.data_vencimento) ASC, ${alias}.criado_em DESC, ${alias}.id DESC`, ...params)
   const mapped = (await documentosRelatorio(c.env.SHARE_DB, await enriquecerFornecedores(c.env.SHARE_DB, rows))).map(mapConta)
   if (table !== 'contas_areceber') return mapped
 

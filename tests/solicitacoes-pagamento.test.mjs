@@ -14,6 +14,8 @@ test("aba Caixa cliente lista despesas SHARE reembolsáveis não pagas diretamen
   assert.match(consultaCaixaCliente, /SELECT l\.\*/);
   assert.match(consultaCaixaCliente, /FROM lancamentos l/);
   assert.match(consultaCaixaCliente, /COALESCE\(l\.reembolsavel, 0\) = 1/);
+  assert.match(consultaCaixaCliente, /OR UPPER\(COALESCE\(l\.grupo_categoria, ''\)\) LIKE '%REEMBOLS%'/);
+  assert.match(consultaCaixaCliente, /AS tem_conta_areceber/);
   assert.match(consultaCaixaCliente, /COALESCE\(l\.pago_diretamente, 0\) = 0/);
   assert.match(consultaCaixaCliente, /UPPER\(COALESCE\(l\.fluxo, ''\)\) = 'SAIDA'/);
   assert.match(consultaCaixaCliente, /UPPER\(COALESCE\(l\.tipo_caixa, ''\)\) = 'SHARE'/);
@@ -29,6 +31,15 @@ test("aba Caixa cliente lista despesas SHARE reembolsáveis não pagas diretamen
   assert.doesNotMatch(consultaCaixaCliente, /FROM envio_despesas e/);
 });
 
+test("solicitações de pagamento retornam dados e classificação normalizados da fonte principal", () => {
+  assert.match(rota, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
+  assert.match(rota, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
+  assert.match(rota, /enriquecerFornecedores\(db, envios\)/);
+  assert.match(rota, /enriquecerFornecedores\(db, reembolsos\)/);
+  assert.match(rota, /enriquecerFornecedores\(db, holdings\)/);
+  assert.match(rota, /\.\.\.mapConta\(row\)/);
+});
+
 test("fila de reembolso colaborador exige colaborador_id e não expõe seu UUID como nome", () => {
   assert.match(rota, /AND NULLIF\(TRIM\(cp\.colaborador_id\), ''\) IS NOT NULL/);
   assert.match(rota, /COALESCE\(NULLIF\(TRIM\(u\.nome_exibicao\), ''\), NULLIF\(TRIM\(u\.nome_completo\), ''\), NULLIF\(TRIM\(u\.email\), ''\)\) AS solicitante_nome/);
@@ -36,7 +47,8 @@ test("fila de reembolso colaborador exige colaborador_id e não expõe seu UUID 
 });
 
 test("reembolsos incluem campos do lançamento e resolvem categoria, cotista e número do voo", () => {
-  assert.match(rota, /l\.data_emissao AS lancamento_data_emissao/);
+  assert.match(rota, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
+  assert.match(rota, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
   assert.match(rota, /l\.url_doc/);
   assert.match(rota, /l\.numero_demonstrativo/);
   assert.match(rota, /categoria_movimentacao_share cat ON cat\.id = l\.categoria_share_id/);

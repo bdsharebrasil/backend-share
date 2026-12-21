@@ -4346,6 +4346,38 @@ export async function commitSettlement(db: Database, statements: D1PreparedState
   }
 }
 
+async function contasReceberVinculadas(db: Database, ids: string[]): Promise<Row[]> {
+  const [colunasContaResult, colunasReembolsoResult] = await Promise.all([
+    db.prepare("SELECT name FROM pragma_table_info('contas_areceber')").all<{ name: string }>(),
+    db.prepare("SELECT name FROM pragma_table_info('reembolsos')").all<{ name: string }>(),
+  ])
+  const colunasConta = new Set((colunasContaResult.results || []).map(({ name }) => name))
+  const colunasReembolso = new Set((colunasReembolsoResult.results || []).map(({ name }) => name))
+  const idsValidos = [...new Set(ids.map(nullableText).filter((value): value is string => Boolean(value)))]
+  if (!idsValidos.length) return []
+
+  const predicados: string[] = []
+  const params: string[] = []
+  for (const coluna of ['lancamentos_id', 'origem_id', 'recibos_saida_id', 'nf_saida_id']) {
+    if (!colunasConta.has(coluna)) continue
+    predicados.push(`cr.${coluna} IN (${idsValidos.map(() => '?').join(', ')})`)
+    params.push(...idsValidos)
+  }
+
+  const joinReembolso = colunasReembolso.has('conta_receber_id')
+    ? ' LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id'
+    : ''
+  if (joinReembolso && colunasReembolso.has('lancamento_cliente_id')) {
+    predicados.push(`re.lancamento_cliente_id IN (${idsValidos.map(() => '?').join(', ')})`)
+    params.push(...idsValidos)
+  }
+  if (!predicados.length) return []
+
+  const status = colunasConta.has('status') ? "UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'" : '1 = 1'
+  return (await db.prepare(`SELECT DISTINCT cr.* FROM contas_areceber cr${joinReembolso}
+    WHERE (${predicados.join(' OR ')}) AND ${status}`).bind(...params).all<Row>()).results || []
+}
+
 export async function contextoBaixaCotista(db: Database, entityId: string): Promise<Row> {
   const allocation = await db.prepare('SELECT * FROM rateio_despesas WHERE id = ?').bind(entityId).first<Row>()
   const referenciaId = nullableText(allocation?.lancamento_id) ?? entityId
@@ -4359,12 +4391,9 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
       ? [allocation]
       : (await db.prepare("SELECT * FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' ORDER BY id").bind(referenciaId).all<Row>()).results || []
     if (!rows.length) throw new FinanceError('Lançamento vinculado não encontrado', 'lancamento_nao_encontrado', 404)
-    const contas = await db.prepare(`SELECT DISTINCT cr.* FROM contas_areceber cr
-      LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
-      WHERE (cr.lancamentos_id = ? OR cr.origem_id = ? OR re.lancamento_cliente_id = ?)
-        AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'`).bind(referenciaId, referenciaId, referenciaId).all<Row>()
-    if ((contas.results || []).length > 1) throw new FinanceError('Mais de uma conta vinculada ao lançamento', 'vinculo_ambiguo', 409)
-    const conta = contas.results?.[0]
+    const contas = await contasReceberVinculadas(db, [referenciaId])
+    if (contas.length > 1) throw new FinanceError('Mais de uma conta vinculada ao lançamento', 'vinculo_ambiguo', 409)
+    const conta = contas[0]
     if (conta) {
       const resolved = await resolveReceivableAllocation(db, conta)
       const rateios = allocation ? resolved.rateios.filter(row => row.id === allocation.id) : resolved.rateios
@@ -4376,6 +4405,8 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
     return {
       natureza: 'PAGAMENTO_DIRETO',
       conta_id: null,
+      envio_id: null,
+      envio_lancamento_id: referenciaId,
       lancamento: { ...rows[0], id: referenciaId, descricao: rows[0].descricao_despesa ?? rows[0].descricao,
         aeronave_id: rows[0].aeronave_id, valor_centavos: rows[0].valor_total_centavos },
       rateios: rows,
@@ -4383,13 +4414,9 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
     }
   }
   if (['CANCELADO', 'ESTORNO'].includes(upper(lancamento.status)) || upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
-  const contas = await db.prepare(`SELECT DISTINCT cr.* FROM contas_areceber cr
-    LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
-    WHERE (cr.lancamentos_id = ? OR cr.lancamentos_id = ? OR re.lancamento_cliente_id = ?
-      OR cr.recibos_saida_id = ? OR cr.nf_saida_id = ?)
-      AND COALESCE(cr.status, '') <> 'CANCELADO'`).bind(lancamento.id, nullableText(lancamento.origem_id), lancamento.id, nullableText(lancamento.origem_id), nullableText(lancamento.origem_id)).all<Row>()
-  if ((contas.results || []).length > 1) throw new FinanceError('Mais de uma conta vinculada ao lançamento', 'vinculo_ambiguo', 409)
-  const conta = contas.results?.[0]
+  const contas = await contasReceberVinculadas(db, [String(lancamento.id), String(lancamento.origem_id ?? '')])
+  if (contas.length > 1) throw new FinanceError('Mais de uma conta vinculada ao lançamento', 'vinculo_ambiguo', 409)
+  const conta = contas[0]
   if (conta) {
     const resolved = await resolveReceivableAllocation(db, conta)
     if (allocation && !resolved.rateios.some(r => r.id === allocation.id)) throw new FinanceError('Rateio não pertence à conta identificada', 'rateio_fora_da_conta', 409)
@@ -4801,11 +4828,12 @@ export async function settleCotista(
     data_pagamento = CASE WHEN NOT EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0)) THEN ? ELSE NULL END,
     pago_diretamente = 1${lancamentoTemRegistro ? ', registrado_por = ?' : ''}, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
       lancamentoId, lancamentoId, dataPagamentoGrupo, ...(lancamentoTemRegistro ? [registradoPor] : []), lancamentoId))
-  if (envioId && envioLancamentoId) statements.push(db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
-    WHERE id = ? AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')
+  if (envioLancamentoId) statements.push(db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
+    WHERE ${envioId ? 'id = ?' : 'lancamento_id = ?'} AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')
       AND EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')
       AND NOT EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'
-        AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0))`).bind(envioId, envioLancamentoId, envioLancamentoId))
+        AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0))`)
+      .bind(envioId ?? envioLancamentoId, envioLancamentoId, envioLancamentoId))
   if (movimentoId) {
     const column = holdingMovementColumn(schema)
     const quitado = `SELECT id FROM movimentos_holding WHERE id = ? AND status = 'PAGO' AND pago_diretamente = 1`

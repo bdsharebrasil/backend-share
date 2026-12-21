@@ -36,5 +36,5 @@ test('conversão de envio cliente não materializa caixa; dashboard preserva ori
  assert.doesNotMatch(conversao,/movimentoDoEnvio\(/)
  const dashboard=await readFile(new URL('../src/financeiro/dashboardCotistaRoutes.ts',import.meta.url),'utf8')
  assert.match(dashboard,/FROM rateio_despesas r\s+LEFT JOIN lancamentos l/)
- assert.match(dashboard,/r\.valor_total_centavos AS valor_total_centavos, COALESCE\(l\.tipo_caixa, e\.tipo_caixa, 'CLIENTE'\) AS tipo_caixa/)
+ assert.match(dashboard,/COALESCE\(l\.valor_centavos, r\.valor_total_centavos\) AS valor_total_centavos, COALESCE\(l\.tipo_caixa, 'CLIENTE'\) AS tipo_caixa/)
 })

@@ -460,6 +460,10 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
   const contexto = await leitura.json();
   assert.equal(contexto.pagamentos[0].comprovante_url, 'https://documentos.test/a.pdf');
   assert.equal(contexto.rateios[0].registrado_por, undefined);
+  assert.equal(contexto.movimento.id, 'mh');
+  assert.equal(contexto.descricao, 'Despesa Hold');
+  assert.equal(contexto.naturezaBaixa, 'PAGAMENTO_DIRETO');
+  assert.equal(contexto.rotuloNaturezaBaixa, 'Pagamento direto');
   assert.equal((await confirmar('b')).status, 200);
   const mov = db.sqlite.prepare("SELECT status, pago_diretamente, conta_bancaria_id, registrado_por FROM movimentos_holding WHERE id = 'mh'").get();
   assert.deepEqual({ ...mov }, { status: 'PAGO', pago_diretamente: 1, conta_bancaria_id: null, registrado_por: 'Nome da Analista' });

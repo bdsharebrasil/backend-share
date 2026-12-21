@@ -22,8 +22,9 @@ test("listagem de contas a pagar resolve o nome do colaborador associado", () =>
 
 test("conta a pagar projeta detalhes da despesa a partir de lancamentos e movimentos_holding", () => {
   assert.match(consulta, /LEFT JOIN movimentos_holding mh ON mh\.id = cp\.movimentos_id/);
-  assert.match(consulta, /const detalhesPrincipais = \['subcategoria_1'[\s\S]*?'tipo_rateio'[\s\S]*?'anexos_json'/);
-  assert.match(consulta, /selecionarColunaOpcional\(schema, 'movimentos_holding', 'mh'/);
+  assert.match(consulta, /projetarCamposConta\(schema, 'lancamentos', 'l', 'lancamento'\)/);
+  assert.match(consulta, /projetarCamposConta\(schema, 'movimentos_holding', 'mh', 'movimento'\)/);
+  assert.match(consulta, /AS tem_conta_areceber/);
 });
 
 test("mapper preserva subcategorias e classificação do movimento principal", () => {
@@ -32,4 +33,31 @@ test("mapper preserva subcategorias e classificação do movimento principal", (
   assert.equal(conta.tipoRateio, "VARIAVEL");
   assert.equal(conta.reembolsavel, true);
   assert.equal(conta.reembolsoQuitado, false);
+});
+
+test("mapper prioriza os detalhes da tabela principal e classifica as três naturezas", () => {
+  const principal = mapConta({
+    id: "cp-1",
+    descricao: "Descrição do espelho",
+    lancamento_descricao: "Descrição do lançamento",
+    categoria_nome: "Categoria do espelho",
+    lancamento_categoria_nome: "Categoria do lançamento",
+    lancamento_fornecedor_nome: "Fornecedor principal",
+    fornecedor_nome: "Fornecedor do espelho",
+    tipo_caixa: "CLIENTE",
+    fluxo: "SAIDA",
+  });
+  assert.equal(principal.descricao, "Descrição do lançamento");
+  assert.equal(principal.categoriaNome, "Categoria do lançamento");
+  assert.equal(principal.fornecedor, "Fornecedor principal");
+  assert.equal(principal.naturezaBaixa, "PAGAMENTO_DIRETO");
+  assert.equal(principal.rotuloNaturezaBaixa, "Pagamento direto");
+
+  const recebimento = mapConta({ tipo_caixa: "SHARE", fluxo: "ENTRADA", tem_conta_areceber: 1 });
+  assert.equal(recebimento.naturezaBaixa, "RECEBIMENTO_SHARE");
+  assert.equal(recebimento.rotuloNaturezaBaixa, "Reembolso Share");
+
+  const despesaShare = mapConta({ tipo_caixa: "SHARE", fluxo: "SAIDA", reembolsavel: 1 });
+  assert.equal(despesaShare.naturezaBaixa, "DESPESA_SHARE");
+  assert.equal(despesaShare.rotuloNaturezaBaixa, "Despesa Share");
 });

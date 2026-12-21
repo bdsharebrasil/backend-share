@@ -36,7 +36,7 @@ import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
 import { listar, listarTodos } from './financeiro/repositories/d1'
 import { contasRoutes } from './financeiro/contasRoutes'
-import { mapConta } from './financeiro/contas'
+import { mapConta, projetarCamposConta } from './financeiro/contas'
 import { documentosRelatorio, colunaAnexosLancamento } from './financeiro/documentosRelatorio'
 import { enriquecerFornecedores } from './financeiro/repositories/contas'
 import { balancoMensalRoutes } from './financeiro/balancoMensalRoutes'
@@ -56,6 +56,7 @@ import { portalBaixasRoutes } from './financeiro/portalBaixasRoutes'
 import { usuarioPodeDarBaixaDireta, usuarioPodeEditarLancamentoPago } from './financeiro/financeiroAuth'
 import { financeiroOperationsRoutes } from './financeiro/FinanceiroOperationsRoutes'
 import { normalizarDocumentosFinanceiros } from './financeiro/documentosUrl'
+import { selecionarColunaOpcional } from './financeiro/schemaSql'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -123,6 +124,7 @@ financeiroRoutes.get('/solicitacoes-compra', async (c) => {
 financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
   try {
     const db = c.env.SHARE_DB
+    const schema = await loadSchema(db)
     const anexosLancamento = await colunaAnexosLancamento(db)
     const [envios, reembolsos, holdings] = await Promise.all([
       listar(db, `SELECT l.*,
@@ -134,12 +136,18 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           cp_pagar.id AS conta_a_pagar_id,
           cp_pagar.status AS conta_a_pagar_status,
           l.fornecedores_favoritos_id AS fornecedor_id,
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedores_favoritos_id', 'fornecedor_id'], 'lancamento_fornecedor_id')},
           COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(ff.apelido), ''), NULLIF(TRIM(ff.nome_completo), ''), NULLIF(TRIM(fc.nome_fornecedor), ''), NULLIF(TRIM(fc.nome_cidade), '')) AS lancamento_fornecedor_nome,
           COALESCE(NULLIF(TRIM(cat_cliente.nome), ''), NULLIF(TRIM(cat_share.nome), ''), NULLIF(TRIM(l.categoria_nome), '')) AS lancamento_categoria_nome,
           a.matricula_registro AS aeronave_matricula,
           COALESCE(NULLIF(TRIM(voo.numero_voo), ''), NULLIF(TRIM(l.numero_voo), '')) AS numero_voo_exibicao,
           COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS cliente_razao_social,
-          COALESCE(NULLIF(TRIM(u.nome_exibicao), ''), NULLIF(TRIM(u.nome_completo), ''), NULLIF(TRIM(u.email), '')) AS solicitante_nome
+          COALESCE(NULLIF(TRIM(u.nome_exibicao), ''), NULLIF(TRIM(u.nome_completo), ''), NULLIF(TRIM(u.email), '')) AS solicitante_nome,
+          EXISTS (SELECT 1 FROM contas_areceber cr
+              LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
+              WHERE UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'
+                AND (cr.lancamentos_id IN (l.id, l.origem_id) OR cr.origem_id = l.id
+                  OR re.lancamento_cliente_id = l.id)) AS tem_conta_areceber
         FROM lancamentos l
         LEFT JOIN cotista_aeronave ca ON ca.id = l.cotista_aeronave_id
         LEFT JOIN cliente cl ON cl.id = COALESCE(l.cliente_id, ca.cliente_id)
@@ -160,7 +168,8 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
         )
         WHERE UPPER(COALESCE(l.fluxo, '')) = 'SAIDA'
           AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
-          AND COALESCE(l.reembolsavel, 0) = 1
+          AND (COALESCE(l.reembolsavel, 0) = 1
+            OR UPPER(COALESCE(l.grupo_categoria, '')) LIKE '%REEMBOLS%')
           AND COALESCE(l.pago_diretamente, 0) = 0
           AND NULLIF(TRIM(l.colaborador_id), '') IS NULL
           AND NOT EXISTS (
@@ -169,14 +178,20 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
               AND NULLIF(TRIM(cp_colaborador.colaborador_id), '') IS NOT NULL
           )
         ORDER BY date(l.data_emissao) DESC, l.criado_em DESC LIMIT 500`),
-      listar(db, `SELECT cp.*, l.fornecedor_nome, l.numero_doc, l.numero_nf, l.numero_recibo, l.numero_demonstrativo,
+      listar(db, `SELECT cp.*, ${projetarCamposConta(schema, 'lancamentos', 'l', 'lancamento')},
+          ${projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento')},
+          l.fornecedor_nome, l.numero_doc, l.numero_nf, l.numero_recibo, l.numero_demonstrativo,
           l.comprovante_url, a.matricula_registro,
-          l.data_emissao AS lancamento_data_emissao, ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, l.url_doc, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto,
+          ${anexosLancamento}, l.origem_tipo AS lancamento_origem_tipo, l.origem_id AS lancamento_origem_id, l.url_doc, l.url_demonstrativo, l.url_nf, l.url_recibo, l.url_boleto,
           COALESCE(NULLIF(TRIM(voo.numero_voo), ''), NULLIF(TRIM(l.numero_voo), '')) AS numero_voo,
-          l.aeronave_id, a.matricula_registro AS aeronave, l.cotista_aeronave_id, l.descricao AS lancamento_descricao,
-          COALESCE(NULLIF(TRIM(cat.nome), ''), NULLIF(TRIM(l.categoria_nome), ''), NULLIF(TRIM(cp.categoria_nome), '')) AS lancamento_categoria_nome,
+          l.aeronave_id, a.matricula_registro AS aeronave, l.cotista_aeronave_id,
           COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS cotista_nome,
           mh.holding_id, CASE WHEN cp.movimentos_id IS NOT NULL THEN 'HOLDING' ELSE COALESCE(l.tipo_caixa, 'SHARE') END AS tipo_caixa,
+          EXISTS (SELECT 1 FROM contas_areceber cr
+            LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
+            WHERE UPPER(COALESCE(cr.status, '')) <> 'CANCELADO'
+              AND (cr.lancamentos_id IN (l.id, l.origem_id) OR cr.origem_id = l.id
+                OR re.lancamento_cliente_id = l.id OR cr.movimentos_id = mh.id)) AS tem_conta_areceber,
           COALESCE(NULLIF(TRIM(u.nome_exibicao), ''), NULLIF(TRIM(u.nome_completo), ''), NULLIF(TRIM(u.email), '')) AS solicitante_nome
         FROM contas_apagar cp
         LEFT JOIN lancamentos l ON l.id = cp.lancamentos_id
@@ -196,12 +211,15 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
         ORDER BY date(cp.data_vencimento) ASC LIMIT 500`),
       listar(db, `SELECT mh.id, mh.id AS movimento_holding_id, mh.holding_id, h.nome AS holding_nome,
           mh.socio_id, hs.nome AS socio_nome, mh.aeronave_id, a.matricula_registro AS aeronave_matricula,
+          ${projetarCamposConta(schema, 'movimentos_holding', 'mh', 'movimento')},
           mh.data_emissao, mh.data_vencimento, mh.data_vencimento AS vencimento,
-          mh.descricao, mh.categoria_nome, mh.valor_centavos,
+          mh.descricao, mh.categoria_nome, mh.valor_centavos, mh.fluxo,
           mh.numero_doc, mh.numero_nf, mh.numero_recibo, mh.numero_boleto, mh.numero_demonstrativo,
           mh.url_doc, mh.url_nf, mh.url_recibo, mh.url_boleto, mh.url_demonstrativo,
           CAST(mh.valor_centavos AS REAL) / 100 AS valor, mh.status, mh.fornecedor_nome,
           mh.fornecedor_id, mh.conta_bancaria_id, mh.pago_diretamente, mh.comprovante_url,
+          EXISTS (SELECT 1 FROM contas_areceber cr
+            WHERE cr.movimentos_id = mh.id AND UPPER(COALESCE(cr.status, '')) <> 'CANCELADO') AS tem_conta_areceber,
           'HOLDING' AS tipo_caixa, NULL AS lancamento_id, NULL AS conta_a_pagar_id,
           NULL AS conta_a_pagar_status, mh.criado_por, mh.criado_em
         FROM movimentos_holding mh
@@ -213,7 +231,16 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           AND COALESCE(mh.pago_diretamente, 0) = 0
         ORDER BY date(mh.data_vencimento) ASC, mh.criado_em DESC LIMIT 500`),
     ])
-    return c.json({ envios: await documentosRelatorio(db, envios), holdings, reembolsos: (await documentosRelatorio(db, reembolsos)).map((row) => ({
+    const [enviosComFornecedor, reembolsosComFornecedor, holdingsComFornecedor] = await Promise.all([
+      enriquecerFornecedores(db, envios),
+      enriquecerFornecedores(db, reembolsos),
+      enriquecerFornecedores(db, holdings),
+    ])
+    const enviosComDetalhes = (await documentosRelatorio(db, enviosComFornecedor))
+      .map(row => ({ ...row, ...mapConta(row) }))
+    const holdingsComDetalhes = (await documentosRelatorio(db, holdingsComFornecedor))
+      .map(row => ({ ...row, ...mapConta({ ...row, movimentos_id: row.movimento_holding_id ?? row.id }) }))
+    return c.json({ envios: enviosComDetalhes, holdings: holdingsComDetalhes, reembolsos: (await documentosRelatorio(db, reembolsosComFornecedor)).map((row) => ({
       ...mapConta(row),
       lancamentoId: row.lancamentos_id ?? null,
       descricao: row.lancamento_descricao ?? null,
@@ -1091,10 +1118,23 @@ financeiroRoutes.delete('/lancamentos/:id', async (c) => {
 })
 financeiroRoutes.get('/lancamentos/:id/contexto-baixa', async (c) => {
   try {
-    const contexto = await contextoBaixaCotista(c.env.SHARE_DB, c.req.param('id'))
+    const db = c.env.SHARE_DB
+    const contexto = await contextoBaixaCotista(db, c.req.param('id'))
     if (contexto.natureza === 'RECEBIMENTO_SHARE') { const denied = await requireCaixaShareAccess(c); if (denied) return denied }
-    const pagamentos = await pagamentosContextoBaixa(c.env.SHARE_DB, contexto)
-    return c.json({ ...contexto, rateios: (contexto.rateios as Record<string, unknown>[]).map(({ registrado_por, ...rateio }) => rateio), pagamentos })
+    const pagamentos = await pagamentosContextoBaixa(db, contexto)
+    const [lancamento] = await enriquecerFornecedores(db, [contexto.lancamento as Record<string, unknown>])
+    const detalhes = mapConta({
+      ...lancamento,
+      natureza: contexto.natureza,
+      tem_conta_areceber: contexto.natureza === 'RECEBIMENTO_SHARE' ? 1 : 0,
+    })
+    return c.json({
+      ...contexto,
+      ...detalhes,
+      lancamento,
+      rateios: (contexto.rateios as Record<string, unknown>[]).map(({ registrado_por, ...rateio }) => rateio),
+      pagamentos,
+    })
   }
   catch (error) { return errorResponse(c, error) }
 })
@@ -1121,8 +1161,26 @@ financeiroRoutes.on(['GET', 'POST'], '/fechamento-cotista/baixa/:tabela/:id', as
     }) => ({ id, cotista_id, socio_id, cotista_nome, valor_rateado_centavos, valor_pago_real_centavos,
       data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo }))
     const { descricao, aeronave_id } = contexto.lancamento as Record<string, unknown>
-    return c.json({ natureza: contexto.natureza, conta_id: null, cotista_id: contexto.cotista_id,
-      lancamento: { descricao, aeronave_id }, rateios, pagamentos })
+    const movimento = contexto.movimento_id
+      ? await db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(contexto.movimento_id).first<Record<string, unknown>>()
+      : null
+    const [fonte] = await enriquecerFornecedores(db, [movimento ?? contexto.lancamento as Record<string, unknown>])
+    const detalhes = mapConta({
+      ...fonte,
+      natureza: contexto.natureza,
+      tem_conta_areceber: contexto.natureza === 'RECEBIMENTO_SHARE' ? 1 : 0,
+      ...(movimento ? { movimentos_id: movimento.id } : {}),
+    })
+    return c.json({
+      ...detalhes,
+      natureza: contexto.natureza,
+      conta_id: null,
+      cotista_id: contexto.cotista_id,
+      lancamento: { descricao, aeronave_id },
+      ...(movimento ? { movimento: fonte } : {}),
+      rateios,
+      pagamentos,
+    })
   } catch (error) { return errorResponse(c, error) }
 })
 financeiroRoutes.post('/lancamentos/:id/baixa-conciliada', async (c) => {
