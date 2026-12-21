@@ -110,7 +110,7 @@ test("dashboard Cotista recupera fornecedor, número e PDF do lançamento vincul
   assert.match(clienteBranch, /COALESCE\(l\.fornecedores_favoritos_id, r\.fornecedor_id\) AS fornecedor_id/);
   assert.match(clienteBranch, /NULLIF\(TRIM\(l\.fornecedor_nome\), ''\) AS fornecedor_nome/);
   assert.match(clienteBranch, /NULLIF\(TRIM\(l\.numero_nf\), ''\)[\s\S]*NULLIF\(TRIM\(r\.documento_numero\), ''\)\s*\) AS numero_doc/);
-  assert.match(clienteBranch, /COALESCE\(NULLIF\(l\.url_doc, ''\), NULLIF\(l\.documento_url, ''\), NULLIF\(r\.url_doc, ''\), NULLIF\(r\.documento_url, ''\)\) AS url_doc/);
+  assert.match(clienteBranch, /COALESCE\(NULLIF\(l\.url_doc, ''\), NULLIF\(\$\{colunaOpcional\('lancamentos', 'l', 'documento_url'\)\}, ''\), NULLIF\(r\.url_doc, ''\), NULLIF\(\$\{colunaOpcional\('rateio_despesas', 'r', 'documento_url'\)\}, ''\)\) AS url_doc/);
   assert.equal((clienteBranch.match(/LEFT JOIN lancamentos l ON l\.id = r\.lancamento_id/g) || []).length, 1);
 });
 
@@ -125,6 +125,12 @@ test("dashboard não referencia fornecedor inexistente em rateio_despesas", () =
 test("dashboard protege documento_url opcional de movimentos_holding", () => {
   assert.doesNotMatch(source, /NULLIF\(mh\.documento_url, ''\)/);
   assert.match(source, /colunaOpcional\('movimentos_holding', 'mh', 'documento_url'\)/);
+});
+
+test("solicitacoes-pagamento não expande a projeção de baixa com campos duplicados", () => {
+  assert.doesNotMatch(financeRoutes, /projetarCamposFonteBaixa\(schema, 'l', 'mh', 'cp'\)/);
+  assert.match(financeRoutes, /projetarCamposContaPagar\(schema, 'cp'\)/);
+  assert.match(financeRoutes, /lancamento_data_emissao/);
 });
 
 

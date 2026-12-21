@@ -139,7 +139,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              COALESCE(NULLIF(TRIM(l.numero_nf), ''), NULLIF(TRIM(r.numero_nf), '')) AS numero_nf,
              COALESCE(NULLIF(TRIM(l.numero_recibo), ''), NULLIF(TRIM(r.numero_recibo), '')) AS numero_recibo,
              COALESCE(NULLIF(TRIM(l.numero_demonstrativo), ''), NULLIF(TRIM(r.numero_demonstrativo), '')) AS numero_demonstrativo,
-             COALESCE(NULLIF(l.url_doc, ''), NULLIF(l.documento_url, ''), NULLIF(r.url_doc, ''), NULLIF(r.documento_url, '')) AS url_doc,
+             COALESCE(NULLIF(l.url_doc, ''), NULLIF(${colunaOpcional('lancamentos', 'l', 'documento_url')}, ''), NULLIF(r.url_doc, ''), NULLIF(${colunaOpcional('rateio_despesas', 'r', 'documento_url')}, '')) AS url_doc,
              COALESCE(NULLIF(l.url_demonstrativo, ''), r.url_demonstrativo) AS url_demonstrativo,
              COALESCE(NULLIF(l.url_nf, ''), r.url_nf) AS url_nf,
              COALESCE(NULLIF(l.url_recibo, ''), r.url_recibo) AS url_recibo,

@@ -36,7 +36,7 @@ import { configuracoesRoutes } from './financeiro/configuracoesRoutes'
 import { errorResponse } from './financeiro/errorResponse'
 import { listar, listarTodos } from './financeiro/repositories/d1'
 import { contasRoutes } from './financeiro/contasRoutes'
-import { mapConta, projetarCamposConta, projetarCamposContaPagar, projetarCamposFonteBaixa } from './financeiro/contas'
+import { mapConta, projetarCamposConta, projetarCamposContaPagar } from './financeiro/contas'
 import { documentosRelatorio } from './financeiro/documentosRelatorio'
 import { enriquecerFornecedores } from './financeiro/repositories/contas'
 import { balancoMensalRoutes } from './financeiro/balancoMensalRoutes'
@@ -178,7 +178,28 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           )
         ORDER BY date(l.data_emissao) DESC, l.criado_em DESC LIMIT 500`),
       listar(db, `SELECT ${projetarCamposContaPagar(schema, 'cp')},
-          ${projetarCamposFonteBaixa(schema, 'l', 'mh', 'cp')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_emissao', 'data'], 'lancamento_data_emissao')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_vencimento'], 'lancamento_data_vencimento')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['data_pagamento'], 'lancamento_data_pagamento')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['valor_centavos'], 'lancamento_valor_centavos')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['categoria_nome'], 'lancamento_categoria_nome')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['grupo_categoria'], 'lancamento_grupo_categoria')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_rateio'], 'lancamento_tipo_rateio')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fluxo'], 'lancamento_fluxo')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['tipo_caixa'], 'lancamento_tipo_caixa')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['reembolsavel'], 'lancamento_reembolsavel')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['reembolso_quitado'], 'lancamento_reembolso_quitado')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['descricao'], 'lancamento_descricao')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['aeronave_id'], 'lancamento_aeronave_id')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedor_id', 'fornecedores_favoritos_id'], 'lancamento_fornecedor_id')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedor_nome'], 'lancamento_fornecedor_nome')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['numero_doc', 'documento_numero'], 'lancamento_numero_doc')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['url_doc', 'documento_url'], 'lancamento_url_doc')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['status'], 'lancamento_status')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['observacoes'], 'lancamento_observacoes')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['origem_tipo'], 'lancamento_origem_tipo')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['origem_id'], 'lancamento_origem_id')},
+          ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['numero_voo'], 'lancamento_numero_voo')},
           a.matricula_registro AS aeronave_matricula,
       COALESCE(NULLIF(TRIM(voo.numero_voo), ''), NULLIF(TRIM(l.numero_voo), '')) AS numero_voo,
           COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), '')) AS cotista_nome,
