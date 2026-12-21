@@ -68,6 +68,7 @@ import { prepararFechamentoMensal } from './lib/pontoServico'
 import { shareBrasilPontoRoutes } from './routes/shareBrasilPontoRoutes'
 import { createLogger } from './lib/logger'
 import { excluirAgendamentoDoBanco } from './lib/agendamentoDelete'
+import { deactivatePushToken, normalizePushToken, notifyFlightCrew, sendPushToUsers, upsertPushToken, userIdsForCrew, type PushPlatform } from './lib/expoPush'
 import type { Env } from './types/env'
 import { quizRoutes, limparContadoresQuiz } from './quizRoutes'
 import {
@@ -1269,6 +1270,35 @@ app.get('/api/colaborador/folha-pagamento', async c => {
     return c.json({ error: 'falha_ao_carregar_folha' }, 503)
   }
 })
+app.post('/api/colaborador/push-token', async c => {
+  const colaborador = await authenticatedColaborador(c)
+  if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
+  const body = await c.req.json<{ token?: unknown; plataforma?: unknown; app_id?: unknown; device_id?: unknown }>().catch(() => null)
+  const token = normalizePushToken(body?.token)
+  const plataforma = body?.plataforma === 'ios' || body?.plataforma === 'android' ? body.plataforma : null
+  const appId = typeof body?.app_id === 'string' ? body.app_id.trim() : ''
+  if (!token) return c.json({ error: 'token_push_invalido' }, 400)
+  if (!plataforma) return c.json({ error: 'plataforma_invalida' }, 400)
+  if (!appId || appId.length > 128) return c.json({ error: 'app_id_invalido' }, 400)
+  try {
+    await upsertPushToken(c.env.SHARE_DB, colaborador.id, { token, plataforma: plataforma as PushPlatform, appId, deviceId: typeof body?.device_id === 'string' ? body.device_id.slice(0, 128) : null })
+    return c.json({ success: true, ativo: true })
+  } catch (error) {
+    log.error('[push] falha ao registrar token', error)
+    return c.json({ error: 'push_indisponivel' }, 503)
+  }
+})
+
+app.delete('/api/colaborador/push-token', async c => {
+  const colaborador = await authenticatedColaborador(c)
+  if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
+  const body = await c.req.json<{ token?: unknown }>().catch(() => null)
+  const token = normalizePushToken(body?.token)
+  if (!token) return c.json({ error: 'token_push_invalido' }, 400)
+  await deactivatePushToken(c.env.SHARE_DB, colaborador.id, token)
+  return c.json({ success: true })
+})
+
 app.get('/api/colaborador/folha-pagamento/anexos', async c => {
   const colaborador = await authenticatedColaborador(c)
   if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
@@ -2124,6 +2154,15 @@ app.patch('/api/interno/agendamento/:id', async c => {
     if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
     return c.json({ error: 'agendamento_alterado', detail: 'O agendamento foi alterado. Atualize a página e tente novamente.' }, 409)
   }
+  if (statusAtual === 'aprovada' && alterouEscala) {
+    const crewIds = mudancaEquipe
+      ? [pilotoId, copilotoId].filter((value): value is string => Boolean(value))
+      : [atual.piloto_id, atual.copiloto_id].filter((value): value is string => Boolean(value))
+    const envio = mudancaEquipe
+      ? notifyFlightCrew(db, crewIds, { title: 'Novo voo agendado', body: `${dataAgendada} · ${origem} → ${destino}`, data: { route: 'agenda', voo_id: id, tipo: 'voo_alterado' } })
+      : userIdsForCrew(db, crewIds).then(userIds => sendPushToUsers(db, userIds, { title: 'Voo agendado alterado', body: `${dataAgendada} · ${origem} → ${destino}`, data: { route: 'agenda', voo_id: id, tipo: 'voo_alterado' } }))
+    c.executionCtx.waitUntil(envio.catch(error => log.error('[push] falha ao notificar alteração de voo', error)))
+  }
   return c.json({ success: true, id, alertas })
 })
 app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
@@ -2259,7 +2298,12 @@ app.post('/api/interno/solicitacoes/:id/aprovar', async c => {
     return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.' }, 409)
   }
   if (!result.meta.changes) return c.json({ error: 'solicitacao_nao_pendente' }, 409)
-  return c.json({ success: true, status: 'aprovada', solicitacao_id: id, numero_voo: numeroVoo, aeronave_id: aeronaveId, data_agendada: dataAgendada, horario_previsto_agendamento: horarioPrevisto, dias_duracao: diasDuracao, numero_passageiros: numeroPassageiros, voo_emprestado: vooEmprestado ? 'sim' : 'nao', piloto, copiloto, notification_sent: false, alertas: avaliacao.alertas })
+  c.executionCtx.waitUntil(notifyFlightCrew(c.env.SHARE_DB, [piloto.id, copiloto?.id || ''], {
+    title: 'Novo voo agendado',
+    body: `Voo ${numeroVoo} · ${dataAgendada} · ${aeronave.matricula_registro || 'aeronave definida'}`,
+    data: { route: 'agenda', voo_id: id, tipo: 'voo_aprovado', numero_voo: numeroVoo },
+  }).catch(error => log.error('[push] falha ao notificar aprovação de voo', error)))
+  return c.json({ success: true, status: 'aprovada', solicitacao_id: id, numero_voo: numeroVoo, aeronave_id: aeronaveId, data_agendada: dataAgendada, horario_previsto_agendamento: horarioPrevisto, dias_duracao: diasDuracao, numero_passageiros: numeroPassageiros, voo_emprestado: vooEmprestado ? 'sim' : 'nao', piloto, copiloto, notification_sent: true, alertas: avaliacao.alertas })
 })
 
 app.post('/api/interno/solicitacoes/:id/reprovar', async c => {

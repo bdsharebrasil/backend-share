@@ -41,7 +41,7 @@ function ehCma(tipo: string | null | undefined) {
   return String(tipo || '').trim().toUpperCase() === 'CMA'
 }
 
-/** Persist a CHT PDF and QR data supplied only by a trusted, reviewed backend workflow. */
+/** Persiste o PDF da CHT e o payload do QR depois da autorização da origem. */
 export async function atualizarChtTripulacao(params: {
   db: D1Database
   bucket: R2Bucket
@@ -101,6 +101,45 @@ tripulacaoRoutes.post('/api/tripulacao/:id/cht', async c => {
   try {
     const result = await atualizarChtTripulacao({ db: c.env.SHARE_DB, bucket,
       tripulacaoId: c.req.param('id'), pdfBytes, qrPayload,
+      cmaClasse: optional('cma_classe'), cmaValidade: optional('cma_validade'),
+      chtEmitidaEm: optional('cht_emitida_em') })
+    return c.json(result, 200)
+  } catch (error) {
+    if (error instanceof Error && error.message === 'tripulante_nao_encontrado') return c.notFound()
+    throw error
+  }
+})
+
+tripulacaoRoutes.post('/api/colaborador/cht', async c => {
+  const colaborador = await authenticatedColaborador(c)
+  if (!colaborador) return c.json({ error: 'nao_autorizado' }, 401)
+  const bucket = c.env.SHARE_FILES || c.env.FILES
+  if (!bucket) return c.json({ error: 'storage_indisponivel' }, 503)
+  const contentLength = Number(c.req.header('content-length') || 0)
+  if (contentLength > 16 * 1024 * 1024) return c.json({ error: 'arquivo_excede_15mb' }, 413)
+  const form = await c.req.formData().catch(() => null)
+  if (!form) return c.json({ error: 'multipart_invalido' }, 400)
+  const arquivo = form.get('arquivo')
+  if (!(arquivo instanceof File) || !arquivo.size) return c.json({ error: 'pdf_obrigatorio' }, 400)
+  if (arquivo.size > 15 * 1024 * 1024) return c.json({ error: 'arquivo_excede_15mb' }, 413)
+  const pdfBytes = new Uint8Array(await arquivo.arrayBuffer())
+  if (new TextDecoder().decode(pdfBytes.slice(0, 5)) !== '%PDF-') return c.json({ error: 'pdf_invalido' }, 400)
+  const qrPayload = String(form.get('qr_payload') || '').trim()
+  if (!qrPayload || qrPayload.length > 8192) return c.json({ error: 'qr_payload_obrigatorio_ou_invalido' }, 400)
+  const tripulante = await c.env.SHARE_DB.prepare(`SELECT id FROM tripulacao
+    WHERE (user_id = ?1 OR (user_id IS NULL AND NULLIF(trim(?2), '') IS NOT NULL
+      AND lower(trim(canac)) = lower(trim(?2))))
+      AND lower(COALESCE(status, 'ativo')) = 'ativo'
+    ORDER BY CASE WHEN user_id = ?1 THEN 0 ELSE 1 END LIMIT 1`)
+    .bind(colaborador.id, colaborador.canac || '').first<{ id: string }>()
+  if (!tripulante) return c.json({ error: 'tripulante_nao_encontrado' }, 404)
+  const optional = (name: string) => {
+    const value = form.get(name)
+    return typeof value === 'string' && value.trim() ? value.trim() : null
+  }
+  try {
+    const result = await atualizarChtTripulacao({ db: c.env.SHARE_DB, bucket,
+      tripulacaoId: tripulante.id, pdfBytes, qrPayload,
       cmaClasse: optional('cma_classe'), cmaValidade: optional('cma_validade'),
       chtEmitidaEm: optional('cht_emitida_em') })
     return c.json(result, 200)
