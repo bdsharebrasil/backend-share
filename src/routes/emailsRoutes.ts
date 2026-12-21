@@ -7,7 +7,7 @@ import { validateWorkerSchema } from '../lib/schema'
 import { authenticatedColaborador, checkInternalAuth, extractSupabaseUserId, requireAuthenticatedUser, shareBrasilUser } from '../lib/auth'
 import { chaveStorageDeUrl, getShareBrasilObject, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
 import { holdingMovementColumn, loadSchema } from '../financeiro/FinanceiroKernel'
-import { selecionarAnexosEnvioPagamento } from '../financeiro/paymentEmailAttachments'
+import { chaveStorageDoAnexo, selecionarAnexosEnvioPagamento } from '../financeiro/paymentEmailAttachments'
 
 type Bindings = { SHARE_DB: D1Database; FILES: R2Bucket; SHARE_FILES?: R2Bucket; RESEND_API_KEY?: string; INTERNAL_TOKEN?: string; SUPABASE_URL?: string; SUPABASE_ANON_KEY?: string; SUPABASE_SERVICE_ROLE_KEY?: string; VITE_SUPABASE_PUBLISHABLE_KEY?: string; EMAIL_FROM?: string; R2_PUBLIC_URL?: string; RESEND_WEBHOOK_SECRET?: string; CENTRAL_EMAIL_INBOUND_ENABLED?: string }
 type Variables = Record<string, never>
@@ -527,7 +527,7 @@ emailRoutes.post('/api/interno/emails', async c => {
       // chave somente com user.id: registros legados podem ter sido criados
       // com o identificador do contexto de upload, embora continuem
       // vinculados à despesa autorizada.
-      const caminho = chaveStorageDeUrl(anexo.storage_key || anexo.url || anexo.arquivo_url || anexo.url_arquivo || anexo.caminho_arquivo)
+      const caminho = chaveStorageDoAnexo(anexo)
       if (!/^(?:share\/)?nf-boletos-clients\//.test(caminho)) { erroAnexo = `anexo_envio_despesa_invalido:${id}`; continue }
       const bucket = shareBrasilBucket(c)
       const object = caminho && bucket ? await getShareBrasilObject(bucket, caminho) : null

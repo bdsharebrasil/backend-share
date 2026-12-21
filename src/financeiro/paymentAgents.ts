@@ -158,7 +158,14 @@ export function validatePaymentRequest(body: Row): PaymentRequest {
     cotista_pagador_id: body.cotista_pagador_id ? String(body.cotista_pagador_id) : null,
     data_despesa: String(body.data_despesa), data_vencimento: body.data_vencimento ? String(body.data_vencimento) : null,
     aeronave_id: body.aeronave_id ? String(body.aeronave_id) : null, numero_voo: body.numero_voo ? String(body.numero_voo) : null, rateio_linhas: rateioLinhas,
-    anexos: anexos.map((anexo) => ({ id: String(anexo.id ?? ''), tipo: String(anexo.tipo ?? 'outro'), numero: String(anexo.numero ?? ''), url: anexo.url ? String(anexo.url) : null, ...(!solicitacaoRelatorioId && anexo.cotista_id ? { cotista_id: String(anexo.cotista_id) } : {}) })),
+    anexos: anexos.map((anexo) => ({
+      id: String(anexo.id ?? ''), tipo: String(anexo.tipo ?? 'outro'), numero: String(anexo.numero ?? ''),
+      url: anexo.url ? String(anexo.url) : null,
+      ...(['storage_key', 'storageKey', 'key', 'arquivo_url', 'url_arquivo', 'caminho_arquivo', 'path', 'caminho']
+        .filter((campo) => anexo[campo] != null && String(anexo[campo]).trim())
+        .reduce<Record<string, string>>((resultado, campo) => ({ ...resultado, [campo]: String(anexo[campo]) }), {})),
+      ...(!solicitacaoRelatorioId && anexo.cotista_id ? { cotista_id: String(anexo.cotista_id) } : {}),
+    })),
     periodicidade: body.periodicidade ? String(body.periodicidade) : null, tipo_rateio: body.tipo_rateio ? String(body.tipo_rateio) : null,
     categoria_id: solicitacaoRelatorioId ? CATEGORIA_SHARE_DESPESA_RELATORIO.categoria_share_id : String(body.categoria_id), categoria_cliente_id: categoriaClienteId, colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null, fornecedor_id: body.fornecedor_id ? String(body.fornecedor_id) : null,
     fornecedor: (body.fornecedor ?? body.fornecedor_nome) ? String(body.fornecedor ?? body.fornecedor_nome) : null, categoria_nome: body.categoria_nome ? String(body.categoria_nome) : null, grupo_categoria: body.grupo_categoria ? String(body.grupo_categoria) : null,

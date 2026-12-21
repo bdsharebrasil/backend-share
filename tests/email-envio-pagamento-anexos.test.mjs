@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
-import { selecionarAnexosEnvioPagamento } from "../src/financeiro/paymentEmailAttachments.ts";
+import { chaveStorageDoAnexo, selecionarAnexosEnvioPagamento } from "../src/financeiro/paymentEmailAttachments.ts";
 import { getShareBrasilObject } from "../src/lib/storage.ts";
 
 const source = await readFile(new URL("../src/routes/emailsRoutes.ts", import.meta.url), "utf8");
@@ -33,7 +33,12 @@ test("mantém anexos com escopo quando o email não é individualizado por cotis
 test("preserva o anexo cujo contrato legado usa arquivo_url", () => {
   const anexo = { id: "50b2a2ab-4908-469c-8cbb-b8d53fbabc01", arquivo_url: "nf-boletos-clients/u/arquivo.pdf" };
   assert.deepEqual(selecionarAnexosEnvioPagamento([anexo], [anexo.id], "u"), [anexo]);
-  assert.match(source, /anexo\.storage_key \|\| anexo\.url \|\| anexo\.arquivo_url/);
+  assert.match(source, /chaveStorageDoAnexo\(anexo\)/);
+});
+
+test("resolve aliases legados e objetos aninhados", () => {
+  assert.equal(chaveStorageDoAnexo({ key: "nf-boletos-clients/u/key.pdf" }), "nf-boletos-clients/u/key.pdf");
+  assert.equal(chaveStorageDoAnexo({ arquivo: { caminho: "nf-boletos-clients/u/nested.pdf" } }), "nf-boletos-clients/u/nested.pdf");
 });
 
 test("o envio falha se um UUID selecionado não existir no envio ou não estiver acessível no R2", () => {
@@ -41,7 +46,7 @@ test("o envio falha se um UUID selecionado não existir no envio ou não estiver
   assert.match(source, /anexo_envio_despesa_indisponivel/);
   assert.match(source, /(?:share\\\/)?nf-boletos-clients/);
   assert.match(source, /getShareBrasilObject\(bucket, caminho\)/);
-  assert.match(source, /anexo\.storage_key \|\| anexo\.url/);
+  assert.match(source, /chaveStorageDoAnexo\(anexo\)/);
   assert.match(source, /anexo_envio_despesa_invalido/);
   assert.match(source, /attachments: \[\.\.\.logoInline, \.\.\.anexos\]/);
   assert.match(source, /JSON\.stringify\(anexosDetalhes\), anexos\.length/);
