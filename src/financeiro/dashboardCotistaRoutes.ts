@@ -119,7 +119,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
                 OR re.lancamento_cliente_id = l.id OR cr.recibos_saida_id = l.origem_id OR cr.nf_saida_id = l.origem_id)))
           OR (l.id IS NULL AND NOT EXISTS (SELECT 1 FROM contas_areceber cr LEFT JOIN reembolsos re ON re.conta_receber_id = cr.id
             WHERE COALESCE(cr.status, '') <> 'CANCELADO'
-              AND (cr.lancamentos_id = r.lancamento_id OR cr.origem_id = r.lancamento_id OR re.lancamento_cliente_id = r.lancamento_id))))`
+              AND (cr.lancamentos_id = r.lancamento_id OR cr.origem_id = r.lancamento_id OR re.lancamento_cliente_id = r.lancamento_id)))))`
       : '0'
     const baixaDiretaHolding = podeDarBaixa && schema.get('rateio_hold')?.has('registrado_por')
       ? `(${rateioEmAberto} AND mh.aeronave_id = r.aeronave_id AND ${condicaoPagamentoDiretoHolding('mh')})`

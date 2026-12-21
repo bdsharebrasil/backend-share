@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
+import { DatabaseSync } from "node:sqlite";
+import { Hono } from "hono";
 import { buildLancamentoSemRateioPredicate, dashboardCotistaRoutes } from "../src/financeiro/dashboardCotistaRoutes.ts";
 import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from "../src/financeiro/cotistaDashboard.ts";
 
@@ -305,4 +307,49 @@ test("balanço resolve documentos, aeronaves, fornecedores e pagadores acima do 
   assert.equal(dados.lancamentos.length, 125);
   assert.equal(dados.lancamentos[124].pagoPor, "Pagador");
   assert.equal(dados.lancamentos[124].documentos[0].url, "/comprovante.pdf");
+});
+
+test("SQL do balanço é válido quando a baixa direta está autorizada", async () => {
+  const sqlite = new DatabaseSync(":memory:");
+  const colunas = [
+    "id", "aeronave_id", "cotista_id", "socio_id", "cliente_id", "holding_id", "codigo_cliente",
+    "data_emissao", "data_pagamento", "data_vencimento", "descricao_despesa", "descricao", "status",
+    "tipo_caixa", "fluxo", "escopo_financeiro", "grupo_categoria", "origem_tipo", "origem_id",
+    "idempotency_key", "reembolsavel", "valor_rateado_centavos", "valor_total_centavos",
+    "valor_pago_real_centavos", "percentual_uso", "percentual_sociedade", "lancamento_id",
+    "registrado_por", "movimento_id", "movimento_holding_id", "baixas_json",
+  ];
+  const sqls = [];
+  const db = {
+    prepare(sql) {
+      return {
+        bind() { return this; },
+        async all() {
+          if (sql.includes("pragma_table_info")) return { results: colunas.map((name) => ({ name })) };
+          sqls.push(sql);
+          try {
+            sqlite.prepare(`EXPLAIN ${sql}`);
+          } catch (error) {
+            if (/syntax error|incomplete input|unrecognized token/i.test(String(error))) throw error;
+          }
+          return { results: [] };
+        },
+        async first() { return { autorizado: true }; },
+      };
+    },
+  };
+  const app = new Hono();
+  app.use("*", async (c, next) => {
+    c.set("userId", "financeiro");
+    await next();
+  });
+  app.route("/", dashboardCotistaRoutes);
+
+  try {
+    const resposta = await app.request("/cotista/dashboard?aeronave_id=av", {}, { SHARE_DB: db });
+    assert.equal(resposta.status, 200);
+    assert.ok(sqls.some((sql) => sql.includes("AS baixa_direta")));
+  } finally {
+    sqlite.close();
+  }
 });
