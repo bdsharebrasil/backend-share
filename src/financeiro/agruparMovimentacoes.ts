@@ -1,0 +1,90 @@
+type LinhaMovimentacao = Record<string, unknown>
+
+type Voo = {
+  id: string
+  numero_voo: string
+  periodo: string | null
+  quantidade: number
+  despesas: LinhaMovimentacao[]
+}
+
+type Aeronave = {
+  id: string
+  aeronave_id: string | null
+  aeronave: string
+  quantidade: number
+  voos: Map<string, Voo>
+}
+
+type PastaCotista = {
+  id: string
+  nome: string
+  tipo_cotista: string
+  quantidade: number
+  aeronaves: Map<string, Aeronave>
+}
+
+export function agruparMovimentacoesFinanceiras(
+  rows: LinhaMovimentacao[],
+  classificarCotista: (nome: string) => string,
+) {
+  const pastas = new Map<string, PastaCotista>()
+
+  for (const row of rows) {
+    const numeroVooInformado = String(row.numero_voo || '').trim()
+    const numeroVoo = numeroVooInformado || 'Sem número de voo'
+    const dataMovimentacao = String(row.data || '').slice(0, 10)
+    const periodoChave = /^(\d{4})-(\d{2})/.exec(dataMovimentacao)
+    const periodo = periodoChave ? `${periodoChave[2]}/${periodoChave[1]}` : 'Período não informado'
+    const nome = String(row.cotista_nome || 'Cotista não informado').trim() || 'Cotista não informado'
+    const tipoCotista = classificarCotista(nome)
+    const pastaId = `${tipoCotista}:${nome.toLocaleLowerCase()}`
+    let pasta = pastas.get(pastaId)
+    if (!pasta) {
+      pasta = { id: pastaId, nome, tipo_cotista: tipoCotista, quantidade: 0, aeronaves: new Map() }
+      pastas.set(pastaId, pasta)
+    }
+
+    const aeronaveId = String(row.aeronave_id || '').trim() || null
+    const matricula = String(row.aeronave_matricula || row.aeronave || '').trim()
+    const nomeAeronave = matricula || 'Aeronave não informada'
+    const aeronaveKey = aeronaveId ? `id:${aeronaveId}` : `matricula:${nomeAeronave.toLocaleLowerCase()}`
+    let aeronave = pasta.aeronaves.get(aeronaveKey)
+    if (!aeronave) {
+      aeronave = {
+        id: `${pastaId}:${aeronaveKey}`,
+        aeronave_id: aeronaveId,
+        aeronave: nomeAeronave,
+        quantidade: 0,
+        voos: new Map(),
+      }
+      pasta.aeronaves.set(aeronaveKey, aeronave)
+    }
+
+    const vooKey = numeroVooInformado ? `voo:${numeroVooInformado}` : `sem-voo:${periodo}`
+    let voo = aeronave.voos.get(vooKey)
+    if (!voo) {
+      voo = {
+        id: `${aeronave.id}:${vooKey}`,
+        numero_voo: numeroVoo,
+        periodo: numeroVooInformado ? null : periodo,
+        quantidade: 0,
+        despesas: [],
+      }
+      aeronave.voos.set(vooKey, voo)
+    }
+
+    voo.despesas.push({ ...row, email: 'NÃO INFORMADO', valor: Number(row.valor || 0), data: row.data || null })
+    voo.quantidade += 1
+    aeronave.quantidade += 1
+    pasta.quantidade += 1
+  }
+
+  return [...pastas.values()].map((pasta) => ({
+    ...pasta,
+    aeronaves: [...pasta.aeronaves.values()].map((aeronave) => ({
+      ...aeronave,
+      voos: [...aeronave.voos.values()],
+    })),
+  }))
+}

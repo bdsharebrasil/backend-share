@@ -1,17 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFile } from "node:fs/promises";
+import { agruparMovimentacoesFinanceiras } from "../src/financeiro/agruparMovimentacoes.ts";
 
 const source = await readFile(new URL("../src/financeiroRoutes.ts", import.meta.url), "utf8");
+const grouping = await readFile(new URL("../src/financeiro/agruparMovimentacoes.ts", import.meta.url), "utf8");
 
 test("movimentações financeiras não misturam abastecimentos operacionais ainda não convertidos", () => {
   const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
   const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
   const route = source.slice(inicio, fim);
 
-  assert.match(route, /const numeroVooInformado = String\(row\.numero_voo \|\| ''\)/);
-  assert.match(route, /const vooKey = numeroVooInformado \? `voo:\$\{numeroVooInformado\}` : `sem-voo:\$\{periodo\}`/);
-  assert.doesNotMatch(route, /if \(!numeroVoo\) continue/);
+  assert.match(grouping, /const numeroVooInformado = String\(row\.numero_voo \|\| ''\)/);
+  assert.match(grouping, /const vooKey = numeroVooInformado \? `voo:\$\{numeroVooInformado\}` : `sem-voo:\$\{periodo\}`/);
+  assert.doesNotMatch(grouping, /if \(!numeroVoo\) continue/);
   assert.doesNotMatch(route, /'abastecimento' AS origem/);
   assert.doesNotMatch(route, /\.\.\.abastecimentos\.map/);
   assert.match(route, /const consultaAbastecimentosPendentes/);
@@ -38,7 +40,7 @@ test("movimentações retornam a categoria do cotista identificada pelo cadastro
 
   assert.match(route, /SELECT nome FROM hold_socios/);
   assert.match(route, /SELECT nome FROM holdings/);
-  assert.match(route, /tipo_cotista: tipoCotista/);
+  assert.match(grouping, /tipo_cotista: tipoCotista/);
 });
 
 test("movimentações exibem envios de despesa somente após conversão financeira", () => {
@@ -59,4 +61,23 @@ test("movimentações incluem URLs documentais das origens financeiras", () => {
   }
   assert.match(route, /e\.anexos_json/);
   assert.match(route, /normalizarDocumentosFinanceiros\(rows\)/);
+});
+
+test("movimentações separam aeronaves dentro da pasta do mesmo cotista", () => {
+  const pastas = agruparMovimentacoesFinanceiras([
+    { cotista_nome: "EBL", aeronave_id: "air-550", aeronave_matricula: "550", numero_voo: "V1", valor: 10 },
+    { cotista_nome: "EBL", aeronave_id: "air-550", aeronave_matricula: "550", numero_voo: "V2", valor: 20 },
+    { cotista_nome: "EBL", aeronave_id: "air-pa31", aeronave_matricula: "PT-EBL", numero_voo: "V1", valor: 30 },
+  ], () => "cliente");
+
+  assert.equal(pastas.length, 1);
+  assert.equal(pastas[0].quantidade, 3);
+  assert.deepEqual(pastas[0].aeronaves.map(({ aeronave_id, quantidade }) => [aeronave_id, quantidade]), [
+    ["air-550", 2],
+    ["air-pa31", 1],
+  ]);
+  assert.deepEqual(pastas[0].aeronaves.map(({ voos }) => voos.map(({ numero_voo }) => numero_voo)), [
+    ["V1", "V2"],
+    ["V1"],
+  ]);
 });
