@@ -49,9 +49,9 @@ test('HEX Mode-S é editável, validado e gravado em maiúsculas no cadastro', (
   assert.match(source, /UPDATE aeronave SET icao_hex = \?1 WHERE id = \?2/)
 })
 
-test('migrations HEX são aplicadas automaticamente no deploy', () => {
+test('migrations HEX existem, mas não são executadas automaticamente no deploy', () => {
   assert.match(icaoHexMigration, /ALTER TABLE aeronave ADD COLUMN icao_hex TEXT;/)
   assert.match(rastreioHexMigration, /SET icao_hex = 'E4A733'/)
   assert.match(rastreioHexMigration, /SET icao_hex = 'E49899'/)
-  assert.match(deploy, /wrangler d1\s+migrations\s+apply\b/)
+  assert.doesNotMatch(deploy, /wrangler d1\s+(?:execute|migrations\s+apply)\b/)
 })
