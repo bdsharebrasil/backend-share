@@ -16,6 +16,7 @@ function banco() {
       cotista_id TEXT, status TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, baixas_json TEXT NOT NULL DEFAULT '[]');
     CREATE TABLE reembolsos (id TEXT PRIMARY KEY, conta_receber_id TEXT, lancamento_cliente_id TEXT, lancamento_origem_id TEXT, status TEXT);
     CREATE TABLE recibos (id TEXT PRIMARY KEY, lancamento_id TEXT, status TEXT);
+    CREATE TABLE recibo_rateio (id TEXT PRIMARY KEY, recibo_id TEXT REFERENCES recibos(id), rateio_id TEXT REFERENCES rateio_despesas(id));
     CREATE TABLE custos_voos_emprestimo (id TEXT PRIMARY KEY, lancamento_id TEXT);
     CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, descricao TEXT);
     CREATE TABLE financeiro_vinculos (id TEXT PRIMARY KEY, origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT);
@@ -38,6 +39,7 @@ function banco() {
       ('r-outra', 'outra-despesa', 'cp-outra', NULL, 'estancia', 'EM_ABERTO', 5000, 0, '[]');
     INSERT INTO reembolsos VALUES ('reemb-1', 'conta-reembolso', 'cliente-saida', 'share-saida', 'PENDENTE');
     INSERT INTO recibos VALUES ('rec-1', 'cliente-saida', 'EMITIDO');
+    INSERT INTO recibo_rateio VALUES ('rr-1', 'rec-1', 'r-estancia');
     INSERT INTO financeiro_vinculos VALUES ('v1', 'REEMBOLSO', 'reemb-1', 'LANCAMENTO', 'share-entrada');
     INSERT INTO financeiro_baixa_revisoes VALUES ('receber:conta-reembolso', 1);
     INSERT INTO user_profiles VALUES ('gestor', 'ATIVO', 'user', NULL, NULL, 'Gestor');
@@ -69,7 +71,7 @@ test('exclusão em cascata apaga despesa de reembolso, saída e entrada do Caixa
     for (const [tabela, id] of [
       ['lancamentos', 'cliente-saida'], ['lancamentos', 'share-saida'], ['lancamentos', 'share-entrada'],
       ['contas_apagar', 'cp-share-saida'], ['contas_areceber', 'conta-reembolso'],
-      ['rateio_despesas', 'r-estancia'], ['rateio_despesas', 'r-outro'], ['rateio_despesas', 'r-saida'],
+      ['rateio_despesas', 'r-estancia'], ['rateio_despesas', 'r-outro'], ['rateio_despesas', 'r-saida'], ['recibo_rateio', 'rr-1'],
       ['reembolsos', 'reemb-1'], ['recibos', 'rec-1'], ['financeiro_vinculos', 'v1'],
     ]) assert.equal(existe(sql, tabela, id), false, `${tabela}:${id} deveria ter sido apagado`);
     assert.equal(sql.prepare("SELECT COUNT(*) n FROM financeiro_baixa_revisoes WHERE chave = 'receber:conta-reembolso'").get().n, 0);

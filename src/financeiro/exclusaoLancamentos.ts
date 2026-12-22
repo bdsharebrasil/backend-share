@@ -197,6 +197,9 @@ export async function excluirLancamentosEmCascata(
   const recibos = colunas.has('recibos')
     ? await idsDaConsulta(db, `SELECT id FROM recibos WHERE lancamento_id IN (${emLista(listaFinal)})`, listaFinal)
     : []
+  const reciboRateios = colunas.has('recibo_rateio')
+    ? await idsDaConsulta(db, `SELECT id FROM recibo_rateio WHERE recibo_id IN (${emLista(recibos)}) OR rateio_id IN (${emLista(rateios)})`, [...recibos, ...rateios])
+    : []
   const custosEmprestimo = colunas.has('custos_voos_emprestimo')
     ? await idsDaConsulta(db, `SELECT id FROM custos_voos_emprestimo WHERE lancamento_id IN (${emLista(listaFinal)})`, listaFinal)
     : []
@@ -204,7 +207,7 @@ export async function excluirLancamentosEmCascata(
     ? await idsDaConsulta(db, `SELECT id FROM envio_despesas WHERE id IN (${emLista(listaFinal)}) OR lancamento_id IN (${emLista(listaFinal)})`,
       [...listaFinal, ...listaFinal])
     : []
-  const universo = [...listaFinal, ...reembolsos, ...contasAPagarLista, ...contasReceberLista, ...rateios, ...recibos]
+  const universo = [...listaFinal, ...reembolsos, ...contasAPagarLista, ...contasReceberLista, ...rateios, ...recibos, ...reciboRateios]
   const vinculos = colunas.has('financeiro_vinculos')
     ? await idsDaConsulta(db, `SELECT id FROM financeiro_vinculos WHERE origem_id IN (${emLista(universo)}) OR destino_id IN (${emLista(universo)})`,
       [...universo, ...universo])
@@ -220,6 +223,7 @@ export async function excluirLancamentosEmCascata(
   if (chavesRevisao.length && colunas.has('financeiro_baixa_revisoes')) {
     statements.push(db.prepare(`DELETE FROM financeiro_baixa_revisoes WHERE chave IN (${emLista(chavesRevisao)})`).bind(...chavesRevisao))
   }
+  apagar('recibo_rateio', reciboRateios)
   apagar('rateio_despesas', rateios)
   apagar('contas_apagar', contasAPagarLista)
   apagar('contas_areceber', contasReceberLista)
