@@ -363,7 +363,7 @@ test('um cotista pode registrar pagamento integral da despesa 50/50 em sua próp
   const rateios = db.sqlite.prepare('SELECT id, valor_rateado_centavos, valor_pago_real_centavos, status FROM rateio_despesas ORDER BY id').all();
   assert.deepEqual(rateios.map(({ id, valor_rateado_centavos, valor_pago_real_centavos, status }) => [id, valor_rateado_centavos, valor_pago_real_centavos, status]), [
     ['ra', 500000, 1000000, 'PAGO_DIRETAMENTE'],
-    ['rb', 500000, null, 'EM_ABERTO'],
+    ['rb', 500000, null, 'PAGO'],
   ]);
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status, 'PAGO');
   const grupo = consolidarRateiosLancamentos(rateios.map((rateio) => ({

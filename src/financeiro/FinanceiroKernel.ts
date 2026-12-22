@@ -4862,6 +4862,12 @@ export async function settleCotista(
   const dataPagamentoGrupo = [...datasAtualizadas.values()].filter((data): data is string => Boolean(data)).sort().pop() ?? null
   const lancamentoTemRegistro = Boolean(schema.get('lancamentos')?.has('registrado_por'))
   const movimentoTemRegistro = Boolean(schema.get('movimentos_holding')?.has('registrado_por'))
+  const paiRateioId = lancamentoId ?? envioLancamentoId
+  if (paiRateioId && totalRateadoGrupo > 0 && totalPagoGrupo + novoTotalGrupo >= totalRateadoGrupo) {
+    statements.push(db.prepare(`UPDATE rateio_despesas SET status = CASE
+      WHEN COALESCE(pago_diretamente, 0) = 1 THEN 'PAGO_DIRETAMENTE' ELSE 'PAGO' END
+      WHERE lancamento_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'`).bind(paiRateioId))
+  }
   // O pagamento pode ficar registrado na cota do pagador; o pai é liquidado
   // quando a soma paga cobre o total do grupo, não apenas quando cada cota individual fecha.
   if (lancamentoId) statements.push(db.prepare(`UPDATE lancamentos SET status = CASE WHEN

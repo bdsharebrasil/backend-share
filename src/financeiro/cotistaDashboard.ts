@@ -284,9 +284,8 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
     const totalRateado = Number(grupo.valor_rateado_centavos ?? 0)
     const totalPago = Number(grupo.valor_pago_real_centavos ?? 0)
     const todosPagos = pendentes.length === 0 || (totalRateado > 0 && totalPago >= totalRateado);
-    grupo.status = pendentes.includes('EM_ATRASO')
-      ? 'EM_ATRASO'
-      : todosPagos ? 'PAGO' : pendentes.find(Boolean) || 'EM_ABERTO';
+    grupo.status = todosPagos ? 'PAGO'
+      : pendentes.includes('EM_ATRASO') ? 'EM_ATRASO' : pendentes.find(Boolean) || 'EM_ABERTO';
     // O primeiro rateio pode estar quitado enquanto outro segue aberto.
     grupo.data_pagamento = todosPagos
       ? rateiosAtuais.map((rateio) => String(rateio.data_pagamento || '')).filter(Boolean).sort().slice(-1)[0] || null

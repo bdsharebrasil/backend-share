@@ -202,6 +202,18 @@ test("dashboard Cotista consolida as linhas pelo lançamento pai e preserva os d
   assert.equal(rows[2].id, "solto", "lançamentos sem rateio permanecem inalterados");
 });
 
+test("dashboard marca o lançamento pago quando o total está quitado apesar de status atrasado obsoleto", () => {
+  const [grupo] = consolidarRateiosLancamentos([
+    { id: "r-1", lancamento_id: "pai", origem_rateio: "rateio_despesas", valor_rateado_centavos: 3374, valor_pago_real_centavos: 0, status: "EM_ABERTO" },
+    { id: "r-2", lancamento_id: "pai", origem_rateio: "rateio_despesas", valor_rateado_centavos: 2211, valor_pago_real_centavos: 6098, status: "EM_ABERTO" },
+    { id: "r-3", lancamento_id: "pai", origem_rateio: "rateio_despesas", valor_rateado_centavos: 513, valor_pago_real_centavos: 0, status: "EM_ATRASO" },
+  ]);
+
+  assert.equal(grupo.valor_rateado_centavos, 6098);
+  assert.equal(grupo.valor_pago_real_centavos, 6098);
+  assert.equal(grupo.status, "PAGO");
+});
+
 test("ações do lançamento consolidado reconhecem o ID-pai e atualizam o grupo de rateios", () => {
   assert.match(financeRoutes, /SELECT lancamento_id AS id, "rateio_despesas_pai" AS origem FROM rateio_despesas WHERE lancamento_id = \? LIMIT 1/);
   assert.match(financeRoutes, /const colunaId = atualizarGrupoRateio \? 'lancamento_id' : 'id'/);
