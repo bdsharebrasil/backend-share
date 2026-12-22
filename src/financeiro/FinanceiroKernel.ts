@@ -2552,6 +2552,95 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
   const now = new Date().toISOString()
   const original = asPositiveCents(row.valor_centavos)
   const divergencia = dadosDivergenciaBaixa(body, original)
+  const origemTipo = upper(row.origem_tipo)
+  const grupoEntrada = `${upper(row.grupo_categoria)} ${upper(row.categoria_nome)}`
+  const entradaReembolso = origemTipo === 'REEMBOLSO'
+    || origemTipo === 'RELATORIO_DESPESA_VIAGEM'
+    || grupoEntrada.includes('REEMBOLS')
+  const linhasRateio = Array.isArray(body.rateio_linhas)
+    ? (body.rateio_linhas as Row[]).filter((linha) => Number(linha.percentual) > 0)
+    : []
+  const statements: D1PreparedStatement[] = []
+  if (entradaReembolso) {
+    if (!linhasRateio.length) throw new FinanceError('Informe o rateio completo da entrada de reembolso.', 'rateio_obrigatorio')
+    if (!row.aeronave_id) throw new FinanceError('Aeronave obrigatória para criar o rateio.', 'aeronave_obrigatoria_para_rateio')
+    const somaPercentuais = linhasRateio.reduce((sum, linha) => sum + Number(linha.percentual), 0)
+    const somaValores = linhasRateio.reduce((sum, linha) => sum + Number(linha.valor_centavos), 0)
+    const cotistaIds = linhasRateio.map((linha) => text(linha.cotista_id))
+    if (cotistaIds.some((cotistaId) => !cotistaId) || new Set(cotistaIds).size !== cotistaIds.length
+      || linhasRateio.some((linha) => !Number.isFinite(Number(linha.percentual))
+        || Number(linha.percentual) <= 0 || Number(linha.percentual) > 100
+        || !Number.isSafeInteger(Number(linha.valor_centavos)) || Number(linha.valor_centavos) <= 0)
+      || Math.abs(somaPercentuais - 100) > 0.01 || somaValores !== original) {
+      throw new FinanceError('O rateio deve conter cotistas únicos, totalizar 100% e fechar exatamente o valor da obrigação.', 'rateio_nao_confere_com_movimento')
+    }
+
+    const lancamentoCliente = origemTipo === 'RELATORIO_DESPESA_VIAGEM'
+      ? await db.prepare(`SELECT * FROM lancamentos WHERE idempotency_key = ? AND tipo_caixa = 'CLIENTE' LIMIT 1`)
+        .bind(`RELATORIO_DESPESA_VIAGEM:${text(row.origem_id)}:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE`).first<Row>()
+      : await db.prepare(`SELECT cl.* FROM reembolsos re JOIN lancamentos cl ON cl.id = re.lancamento_cliente_id
+          WHERE re.conta_receber_id = ? LIMIT 1`).bind(contaId).first<Row>()
+    if (!lancamentoCliente) throw new FinanceError('Despesa do cliente vinculada ao reembolso não encontrada.', 'lancamento_cliente_rateio_nao_encontrado', 409)
+    const rateiosExistentes = (await db.prepare(`SELECT id FROM rateio_despesas
+      WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'`).bind(lancamentoCliente.id).all<Row>()).results || []
+    if (rateiosExistentes.length) throw new FinanceError('A despesa já possui rateio. Recarregue a obrigação antes de registrar a baixa.', 'rateio_ja_existente', 409)
+
+    const rateioSchema = schema.get('rateio_despesas')
+    const tipoRateio = normalizeRateioType(lancamentoCliente.tipo_rateio ?? row.tipo_rateio ?? 'EXTRA')
+    const dataEmissao = nullableText(lancamentoCliente.data_emissao ?? row.data_emissao) ?? paymentDate
+    const dataVencimento = nullableText(lancamentoCliente.data_vencimento ?? row.data_vencimento) ?? dataEmissao
+    for (const linha of linhasRateio) {
+      const cotistaId = text(linha.cotista_id)
+      const cotista = await db.prepare(`SELECT id, socio_id, percentual_sociedade FROM cotista_aeronave
+        WHERE id = ? AND aeronave_id = ? AND UPPER(COALESCE(status, 'ATIVO')) <> 'INATIVO' LIMIT 1`)
+        .bind(cotistaId, row.aeronave_id).first<Row>()
+      if (!cotista || (linha.socio_id && String(linha.socio_id) !== String(cotista.socio_id ?? ''))) {
+        throw new FinanceError('Cotista inválido para a aeronave desta obrigação.', 'cotista_rateio_invalido', 409)
+      }
+      const rateioId = id()
+      const valorRateado = Number(linha.valor_centavos)
+      const valoresRateio: Row = {
+        id: rateioId,
+        lancamento_id: lancamentoCliente.id,
+        aeronave_id: row.aeronave_id,
+        cotista_id: cotista.id,
+        data_emissao: dataEmissao,
+        data_vencimento: dataVencimento,
+        data_pagamento: paymentDate,
+        periodicidade: nullableText(lancamentoCliente.periodicidade ?? row.periodicidade),
+        categoria_id: nullableText(lancamentoCliente.categoria_cliente_id),
+        categoria_nome: nullableText(lancamentoCliente.categoria_nome ?? row.categoria_nome),
+        subcategoria_1: nullableText(lancamentoCliente.subcategoria_1),
+        subcategoria_2: nullableText(lancamentoCliente.subcategoria_2),
+        subcategoria_3: nullableText(lancamentoCliente.subcategoria_3),
+        subcategoria_4: nullableText(lancamentoCliente.subcategoria_4),
+        tipo_rateio: tipoRateio,
+        percentual_sociedade: Number(cotista.percentual_sociedade ?? 0),
+        percentual_uso: Number(linha.percentual),
+        valor_total_centavos: original,
+        valor_rateado_centavos: valorRateado,
+        valor_pago_real_centavos: valorRateado,
+        pago_diretamente: 0,
+        status: 'REEMBOLSADO',
+        descricao_despesa: text(lancamentoCliente.descricao ?? row.descricao ?? 'Reembolso de despesa'),
+        origem_tipo: origemTipo,
+        origem_id: nullableText(row.origem_id),
+        registrado_por: nullableText(body.registrado_por ?? body.registradoPor),
+        criado_por: userId,
+        atualizado_em: new Date().toISOString(),
+      }
+      statements.push(insertStatement(db, schema, 'rateio_despesas',
+        Object.fromEntries(Object.entries(valoresRateio).filter(([campo]) => rateioSchema?.has(campo))),
+        ['id', 'lancamento_id', 'cotista_id', 'aeronave_id', 'valor_rateado_centavos', 'valor_pago_real_centavos', 'status']))
+      statements.push(registrarParcela(db, 'rateio_despesas', {
+        id: id(), rateio_id: rateioId, conta_receber_id: contaId, tipo_pagador: 'NAO_INFORMADO',
+        pagador_cotista_id: null, valor_centavos: valorRateado, data_pagamento: paymentDate,
+        conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: forma,
+        status: 'CONFIRMADO', idempotency_key: `${idempotencyKey(body) ?? `recebimento-share:${lancamentoId}`}:${rateioId}`,
+        criado_por: userId,
+      }))
+    }
+  }
   const detalhesLancamento: Row = {
     ...camposBaixaShare(schema, body, original),
     status: 'RECEBIDO', data_pagamento: paymentDate, conta_bancaria_id: bank,
@@ -2566,6 +2655,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
   if (corrigirVinculoLegado) valoresConta.lancamentos_id = lancamentoId
   const camposConta = Object.fromEntries(Object.entries(valoresConta).filter(([campo]) => schema.get('contas_areceber')?.has(campo)))
   await db.batch([
+    ...statements,
     updateStatement(db, schema, 'lancamentos', detalhesLancamento, 'id = ?', [lancamentoId]),
     updateStatement(db, schema, 'contas_areceber', camposConta, 'id = ?', [contaId]),
     auditStatement(db, schema, 'lancamentos', lancamentoId, 'BAIXA_RECEBIMENTO_SHARE', userId, original, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, idempotencyKey(body)),

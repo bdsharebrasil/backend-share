@@ -10,13 +10,22 @@ function fixture() {
     CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, valor_centavos INTEGER,
       reembolsavel INTEGER DEFAULT 1, reembolso_quitado INTEGER DEFAULT 0, pago_diretamente INTEGER DEFAULT 0,
       data_pagamento TEXT, conta_bancaria_id TEXT, comprovante_url TEXT, forma_pagamento TEXT, atualizado_em TEXT,
-      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, cotista_aeronave_id TEXT, registrado_por TEXT);
+      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, cotista_aeronave_id TEXT, registrado_por TEXT,
+      aeronave_id TEXT, grupo_categoria TEXT, categoria_nome TEXT, descricao TEXT, tipo_rateio TEXT,
+      data_emissao TEXT, data_vencimento TEXT, categoria_cliente_id TEXT);
     CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT, movimentos_id TEXT, status TEXT, valor_centavos INTEGER,
       data_pagamento TEXT, banco_pagamento TEXT, comprovante_pagamento_url TEXT, atualizado_em TEXT);
     CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, valor_centavos INTEGER, status TEXT,
       origem_tipo TEXT, origem_id TEXT, cotista_id TEXT, idempotency_key TEXT, data_recebimento TEXT, data_pagamento TEXT,
       banco_recebimento TEXT, comprovante_recebimento_url TEXT, atualizado_em TEXT);
-    CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, status TEXT);
+    CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, cotista_id TEXT, aeronave_id TEXT,
+      data_emissao TEXT, data_vencimento TEXT, data_pagamento TEXT, periodicidade TEXT, categoria_id TEXT,
+      categoria_nome TEXT, subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT,
+      tipo_rateio TEXT, percentual_sociedade REAL, percentual_uso REAL, valor_total_centavos INTEGER,
+      valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, pago_diretamente INTEGER, pago_por TEXT,
+      status TEXT, descricao_despesa TEXT, origem_tipo TEXT, origem_id TEXT, registrado_por TEXT, criado_por TEXT,
+      atualizado_em TEXT, baixas_json TEXT NOT NULL DEFAULT '[]');
+    CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT, socio_id TEXT, percentual_sociedade REAL, status TEXT);
     CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, banco TEXT, numero_conta TEXT, tipo_caixa TEXT, ativo INTEGER);
     CREATE TABLE envio_despesas (id TEXT, descricao TEXT, criado_por TEXT, solicitacao_compra_id TEXT, lancamento_id TEXT, tipo TEXT, status TEXT);
     CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT,
@@ -27,7 +36,7 @@ function fixture() {
     INSERT INTO contas_bancarias VALUES ('share', 'SICRED', '', 'SHARE', 1), ('hold', 'BRADESCO', '', 'HOLDING', 1);
     INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos) VALUES ('despesa', 'SHARE', 'SAIDA', 'EM_ABERTO', 50000);
     INSERT INTO contas_areceber (id, status) VALUES ('recebimento-cliente', 'EM_ABERTO');
-    INSERT INTO rateio_despesas VALUES ('rateio-cliente', 'EM_ABERTO');
+    INSERT INTO rateio_despesas (id, status) VALUES ('rateio-cliente', 'EM_ABERTO');
     INSERT INTO relatorio_despesa_viagem VALUES ('rel-1', 'share/relatorio_despesa_viagem/antigo.pdf');
   `);
   const wrap = (query, params = []) => ({
@@ -86,15 +95,18 @@ test('não escolhe arbitrariamente entre contas duplicadas ou canceladas', async
 test('baixa de relatório corrige o vínculo legado da conta para a entrada Share pareada', async () => {
   const { sql, db } = fixture();
   sql.exec(`
-    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id)
-      VALUES ('cliente-saida', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE', 'cotista-1');
-    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id)
-      VALUES ('share-entrada', 'SHARE', 'ENTRADA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE', 'cotista-1');
+    INSERT INTO cotista_aeronave VALUES ('cotista-1', 'av-1', 'socio-1', 100, 'ATIVO');
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id, aeronave_id, grupo_categoria)
+      VALUES ('cliente-saida', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE', 'cotista-1', 'av-1', 'REEMBOLSOS');
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key, cotista_aeronave_id, aeronave_id, grupo_categoria)
+      VALUES ('share-entrada', 'SHARE', 'ENTRADA', 'EM_ABERTO', 240566, 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE', 'cotista-1', 'av-1', 'REEMBOLSOS');
     INSERT INTO contas_areceber (id, lancamentos_id, valor_centavos, status, origem_tipo, origem_id, cotista_id, idempotency_key)
       VALUES ('conta-relatorio', 'cliente-saida', 240566, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'cotista-1', 'RELATORIO_DESPESA_VIAGEM:rel-1:CONTA_RECEBER');
   `);
   try {
-    await settleShareRevenue(db, 'share-entrada', body, 'gestor');
+    await settleShareRevenue(db, 'share-entrada', { ...body, rateio_linhas: [
+      { cotista_id: 'cotista-1', socio_id: 'socio-1', percentual: 100, valor_centavos: 240566 },
+    ] }, 'gestor');
     const recebimento = sql.prepare("SELECT * FROM lancamentos WHERE id = 'share-entrada'").get();
     const conta = sql.prepare("SELECT * FROM contas_areceber WHERE id = 'conta-relatorio'").get();
     assert.equal(recebimento.status, 'RECEBIDO');
@@ -104,6 +116,58 @@ test('baixa de relatório corrige o vínculo legado da conta para a entrada Shar
     assert.equal(conta.lancamentos_id, 'share-entrada');
     assert.equal(conta.banco_recebimento, 'share');
     assert.equal(sql.prepare('SELECT count(*) AS total FROM auditoria_financeira').get().total, 1);
+  } finally { sql.close(); }
+});
+
+test('baixa de entrada de reembolso cria o rateio completo a partir das linhas informadas', async () => {
+  const { sql, db } = fixture();
+  sql.exec(`
+    INSERT INTO cotista_aeronave VALUES ('cotista-1', 'av-1', 'socio-1', 60, 'ATIVO'), ('cotista-2', 'av-1', 'socio-2', 40, 'ATIVO');
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, origem_id, idempotency_key,
+      aeronave_id, grupo_categoria, categoria_nome, descricao, tipo_rateio, data_emissao, data_vencimento)
+      VALUES ('cliente-saida', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 100000, 'RELATORIO_DESPESA_VIAGEM', 'rel-1',
+        'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_CLIENTE', 'av-1', 'DESPESAS REEMBOLSÁVEIS',
+        'Relatório de viagem', 'Despesa de viagem', 'EXTRA', '2026-11-01', '2026-11-24'),
+      ('share-entrada', 'SHARE', 'ENTRADA', 'EM_ABERTO', 100000, 'RELATORIO_DESPESA_VIAGEM', 'rel-1',
+        'RELATORIO_DESPESA_VIAGEM:rel-1:REEMBOLSO_CLIENTE:LANCAMENTO_SHARE', 'av-1', 'REEMBOLSOS ENTRADAS',
+        'REEMBOLSOS ENTRADAS', 'Relatório de viagem', 'EXTRA', '2026-11-01', '2026-11-24');
+    INSERT INTO contas_areceber (id, lancamentos_id, valor_centavos, status, origem_tipo, origem_id, cotista_id)
+      VALUES ('conta-relatorio', 'share-entrada', 100000, 'EM_ABERTO', 'RELATORIO_DESPESA_VIAGEM', 'rel-1', 'cotista-1');
+  `);
+  try {
+    const baixa = {
+      ...body,
+      idempotency_key: 'baixa-relatorio-rateio-1',
+      rateio_linhas: [
+        { cotista_id: 'cotista-1', socio_id: 'socio-1', percentual: 60, valor_centavos: 60000 },
+        { cotista_id: 'cotista-2', socio_id: 'socio-2', percentual: 40, valor_centavos: 40000 },
+      ],
+    };
+    await assert.rejects(settleShareRevenue(db, 'share-entrada', {
+      ...baixa, rateio_linhas: [{ cotista_id: 'cotista-1', percentual: 90, valor_centavos: 90000 }],
+    }, 'gestor'), { code: 'rateio_nao_confere_com_movimento' });
+    await assert.rejects(settleShareRevenue(db, 'share-entrada', {
+      ...baixa, rateio_linhas: [{ cotista_id: 'cotista-invalido', percentual: 100, valor_centavos: 100000 }],
+    }, 'gestor'), { code: 'cotista_rateio_invalido' });
+    sql.exec(`CREATE TRIGGER falha_rateio BEFORE INSERT ON rateio_despesas
+      BEGIN SELECT RAISE(ABORT, 'falha simulada no rateio'); END`);
+    await assert.rejects(settleShareRevenue(db, 'share-entrada', baixa, 'gestor'), /falha simulada no rateio/);
+    assert.equal(sql.prepare("SELECT status FROM contas_areceber WHERE id='conta-relatorio'").get().status, 'EM_ABERTO');
+    assert.equal(sql.prepare("SELECT status FROM lancamentos WHERE id='share-entrada'").get().status, 'EM_ABERTO');
+    assert.equal(sql.prepare("SELECT count(*) n FROM rateio_despesas WHERE lancamento_id='cliente-saida'").get().n, 0);
+    sql.exec('DROP TRIGGER falha_rateio');
+    await settleShareRevenue(db, 'share-entrada', baixa, 'gestor');
+    const rateios = sql.prepare(`SELECT cotista_id, percentual_uso, valor_rateado_centavos, valor_pago_real_centavos, status
+      FROM rateio_despesas WHERE lancamento_id = 'cliente-saida' ORDER BY cotista_id`).all();
+    assert.deepEqual(rateios.map((row) => ({ ...row })), [
+      { cotista_id: 'cotista-1', percentual_uso: 60, valor_rateado_centavos: 60000, valor_pago_real_centavos: 60000, status: 'REEMBOLSADO' },
+      { cotista_id: 'cotista-2', percentual_uso: 40, valor_rateado_centavos: 40000, valor_pago_real_centavos: 40000, status: 'REEMBOLSADO' },
+    ]);
+    assert.equal(sql.prepare(`SELECT count(*) n FROM rateio_despesas WHERE lancamento_id = 'cliente-saida' AND json_array_length(baixas_json) = 1`).get().n, 2);
+    assert.equal(sql.prepare("SELECT status FROM contas_areceber WHERE id='conta-relatorio'").get().status, 'RECEBIDO');
+    assert.equal(sql.prepare("SELECT status FROM lancamentos WHERE id='share-entrada'").get().status, 'RECEBIDO');
+    assert.equal((await settleShareRevenue(db, 'share-entrada', baixa, 'gestor')).idempotent, true);
+    assert.equal(sql.prepare("SELECT count(*) n FROM rateio_despesas WHERE lancamento_id='cliente-saida'").get().n, 2);
   } finally { sql.close(); }
 });
 
@@ -136,9 +200,6 @@ test('tarifa de boleto é entrada exclusiva Share: criação, retry e baixa sem 
  sql.exec(`CREATE TABLE categoria_movimentacao_share(id TEXT PRIMARY KEY,nome TEXT,tipo TEXT,grupo_categoria TEXT,reembolsavel INTEGER,categoria_cliente_id TEXT);
  INSERT INTO categoria_movimentacao_share VALUES('tarifa','TARIFA DE BOLETO','entrada','OUTRAS ENTRADAS',0,NULL),('receita','ADM','entrada','RECEITAS',0,NULL);
  ALTER TABLE lancamentos ADD COLUMN categoria_share_id TEXT;
- ALTER TABLE lancamentos ADD COLUMN categoria_nome TEXT;
- ALTER TABLE lancamentos ADD COLUMN grupo_categoria TEXT;
- ALTER TABLE lancamentos ADD COLUMN descricao TEXT;
  ALTER TABLE lancamentos ADD COLUMN fornecedor_nome TEXT;
  ALTER TABLE lancamentos ADD COLUMN escopo_financeiro TEXT;
  ALTER TABLE contas_areceber ADD COLUMN categoria_id TEXT;
