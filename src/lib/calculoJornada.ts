@@ -1,6 +1,8 @@
 import { instanteUtc, numeroMinutos } from './jornadaTempo'
 
 export const LIMITES_SISTEMA_JORNADA = { dia: 540, semana: 2640, mes: 10560, posCorte: 30 } as const
+/** Barreira de integridade de dados; não é o limite legal da jornada. */
+export const MAX_JORNADA_INTEGRIDADE_MINUTOS = 24 * 60
 export type FonteCalculoJornada = {
   horario_apresentacao?: string | null
   horario_corte?: string | null
@@ -17,19 +19,26 @@ export function minutosIntervalo(inicio: string | null | undefined, fim: string 
   const a = instanteUtc(inicio); const b = instanteUtc(fim)
   return a !== null && b !== null && b >= a ? Math.round((b - a) / 60_000) : null
 }
-export function calcularMinutosJornada(jornada: FonteCalculoJornada, fimPrevisto?: string | null, agora = new Date().toISOString()): number | null {
-  // O valor salvo é a fonte do histórico. Uma simulação explícita recalcula.
-  if (jornada.status === 'encerrada' && !fimPrevisto) {
-    const salvo = numeroMinutos(jornada.minutos_jornada)
-    if (salvo !== null) return salvo
-  }
+function fimJornada(jornada: FonteCalculoJornada, fimPrevisto?: string | null): string | null {
   const pernas = [...(jornada.pernas || [])].sort((a, b) => (a.numero || 0) - (b.numero || 0))
   const ultima = pernas[pernas.length - 1]
-  const corte = pernas.length ? ultima?.horario_corte : jornada.horario_corte
-  const fim = fimPrevisto || corte || (jornada.status !== 'encerrada' ? agora : null)
+  return fimPrevisto || (pernas.length ? ultima?.horario_corte : jornada.horario_corte) || null
+}
+export function jornadaExcedeIntegridade(jornada: FonteCalculoJornada, fimPrevisto?: string | null): boolean {
+  const intervalo = minutosIntervalo(jornada.horario_apresentacao, fimJornada(jornada, fimPrevisto))
+  return intervalo !== null && intervalo + posCorteJornada(jornada) > MAX_JORNADA_INTEGRIDADE_MINUTOS
+}
+export function calcularMinutosJornada(jornada: FonteCalculoJornada, fimPrevisto?: string | null, agora = new Date().toISOString()): number | null {
+  const fim = fimPrevisto || fimJornada(jornada) || (jornada.status !== 'encerrada' ? agora : null)
   // AC não substitui apresentação. POU não substitui COR no histórico.
   const intervalo = minutosIntervalo(jornada.horario_apresentacao, fim)
-  return intervalo === null ? null : intervalo + posCorteJornada(jornada)
+  if (intervalo !== null) {
+    const total = intervalo + posCorteJornada(jornada)
+    return total <= MAX_JORNADA_INTEGRIDADE_MINUTOS ? total : null
+  }
+  // Legados sem timestamps completos continuam legíveis, mas não são recalculados.
+  if (jornada.status === 'encerrada' && !fimPrevisto) return numeroMinutos(jornada.minutos_jornada)
+  return null
 }
 export function referenciaJornada(jornada: FonteCalculoJornada, fimPrevisto?: string | null, agora = new Date().toISOString()): string {
   const pernas = jornada.pernas || []
@@ -75,7 +84,9 @@ export function somarAcumuladosRegistrados(registros: RegistroAcumulacao[], data
     const corte = instanteUtc(registro.horario_corte)
     const fim = corte !== null ? corte + posCorteJornada(registro) * 60_000 : null
     if (fim !== null && fim > ref) continue
-    const minutos = numeroMinutos(registro.minutos_jornada)
+    // Recalcula quando os timestamps existem; evita propagar um valor histórico
+    // absurdo gravado em minutos_jornada.
+    const minutos = calcularMinutosJornada(registro)
     if (minutos === null) { incompletos++; continue }
     if (fim === null) incompletos++
     if (naSemana) semana += minutos

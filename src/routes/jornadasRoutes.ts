@@ -5,7 +5,7 @@ import { validateWorkerSchema } from '../lib/schema'
 import { uuid } from '../lib/strings'
 import { sincronizarDiarioDaPerna, type ResultadoDiarioAutomatico } from '../lib/diarioAutomatico'
 import { getAuthenticatedUserId } from '../lib/auth'
-import { calcularMinutosJornada, LIMITES_SISTEMA_JORNADA, referenciaJornada, somarAcumuladosRegistrados } from '../lib/calculoJornada'
+import { calcularMinutosJornada, jornadaExcedeIntegridade, LIMITES_SISTEMA_JORNADA, referenciaJornada, somarAcumuladosRegistrados } from '../lib/calculoJornada'
 import { instanteUtc, limiteDiarioConfigurado } from '../lib/jornadaTempo'
 import type { Env } from '../types/env'
 
@@ -538,8 +538,12 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
     const alvos = (irmas.results || []).length ? irmas.results : [atual]
     const avaliacoes = await Promise.all(alvos.map(async (item: any) => {
       const pernasItem = await db.prepare('SELECT horario_ac, horario_corte FROM pernas_jornada_voo WHERE jornada_id = ?1 ORDER BY numero').bind(item.jornada_principal_id || item.id).all<any>()
-      return { item, limites: await avaliarLimitesJornada(c, { ...item, horario_apresentacao: apresentacao, pernas: pernasItem.results || [] }, corteFinal) }
+      const fonte = { ...item, horario_apresentacao: apresentacao, pernas: pernasItem.results || [], horario_corte: corteFinal }
+      return { item, impossivel: jornadaExcedeIntegridade(fonte, corteFinal), limites: await avaliarLimitesJornada(c, fonte, corteFinal) }
     }))
+    const impossivel = avaliacoes.find(({ impossivel }) => impossivel)
+    if (impossivel) return c.json({ error: 'jornada_impossivel', tripulante_id: impossivel.item.tripulante_id,
+      detail: 'A jornada entre apresentação e corte excede 24 horas. Verifique e corrija os timestamps; confirmar_excedente não libera uma jornada fisicamente impossível.' }, 409)
     const excedido = avaliacoes.find(({ limites }) => limites.nivel_alerta === 'excedido')
     if (excedido && body.confirmar_excedente !== true) {
       return c.json({ error: 'limite_jornada_excedido', tripulante_id: excedido.item.tripulante_id, limites: excedido.limites,

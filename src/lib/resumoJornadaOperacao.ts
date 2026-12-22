@@ -1,4 +1,5 @@
 import { instanteUtc, numeroMinutos, limiteDiarioConfigurado } from './jornadaTempo'
+import { calcularMinutosJornada, jornadaExcedeIntegridade } from './calculoJornada'
 export { instanteUtc, numeroMinutos } from './jornadaTempo'
 
 /** Relatório somente de leitura. Não substitui o motor de limites de jornadasRoutes. */
@@ -88,14 +89,19 @@ export function resumirJornada(jornada: JornadaBanco, pernas: PernaBanco[], limi
   const encerrada = jornada.status === 'encerrada';
   const fimCandidato = corte !== null && posCorte !== null ? corte + posCorte * MINUTO : null;
   const intervaloValido = apresentacao !== null && fimCandidato !== null && fimCandidato >= apresentacao && (corte === null || corte >= apresentacao);
-  const encerramento = encerrada && intervaloValido ? fimCandidato : null;
-  const registrado = encerrada ? numeroMinutos(jornada.minutos_jornada) : null;
+  const fonte = { ...jornada, pernas: ordenadas };
+  const impossivel = jornadaExcedeIntegridade(fonte);
+  const encerramento = encerrada && intervaloValido && !impossivel ? fimCandidato : null;
+  // Timestamps são a fonte atual quando completos. O valor persistido só é
+  // fallback para legados sem timestamps suficientes.
+  const registrado = encerrada && !impossivel ? (calcularMinutosJornada(fonte) ?? numeroMinutos(jornada.minutos_jornada)) : null;
   const avisos: string[] = [];
   if (!encerrada) avisos.push('Jornada ainda não encerrada.');
   if (apresentacao === null) avisos.push('Apresentação ausente ou inválida.');
   if (corte === null) avisos.push('Corte final ausente ou inválido.');
   if (posCorte === null) avisos.push('Tempo pós-corte não informado.');
   if (apresentacao !== null && fimCandidato !== null && !intervaloValido) avisos.push('Datas fora de ordem; não foi aplicado ajuste automático de dia.');
+  if (impossivel) avisos.push('Duração incompatível: apresentação e corte estão separados por mais de 24 horas. Corrija os horários antes de considerar esta jornada.');
   if (registrado === null) avisos.push('Tempo computado não registrado no banco.');
   return {
     id: jornada.id, tripulante_id: jornada.tripulante_id || '', numero_jornada: Number(jornada.numero_jornada),
