@@ -610,6 +610,26 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
 financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
   try {
     const db = c.env.SHARE_DB
+    const schema = await loadSchema(db)
+    const colunaOpcional = (tabela: string, alias: string, alternativas: readonly string[]) =>
+      selecionarColunaOpcional(schema, tabela, alias, alternativas, '__movimentacoes_coluna').replace(/ AS __movimentacoes_coluna$/, '')
+    const holdingMovementColumnName = holdingMovementColumn(schema)
+    const mhNumeroVoo = colunaOpcional('movimentos_holding', 'mh', ['numero_voo'])
+    const rhNumeroVoo = colunaOpcional('rateio_hold', 'rh', ['numero_voo'])
+    const mhData = colunaOpcional('movimentos_holding', 'mh', ['data_emissao', 'data', 'criado_em'])
+    const rhData = colunaOpcional('rateio_hold', 'rh', ['data_emissao', 'data', 'criado_em'])
+    const mhNumeroDoc = colunaOpcional('movimentos_holding', 'mh', ['numero_nf', 'numero_recibo', 'numero_doc', 'documento_numero'])
+    const rhNumeroDoc = colunaOpcional('rateio_hold', 'rh', ['numero_nf', 'numero_recibo', 'numero_doc', 'documento_numero'])
+    const mhUrlDoc = colunaOpcional('movimentos_holding', 'mh', ['url_nf', 'url_recibo', 'url_doc', 'documento_url'])
+    const rhUrlDoc = colunaOpcional('rateio_hold', 'rh', ['url_nf', 'url_recibo', 'url_doc', 'documento_url'])
+    const mhDescricao = colunaOpcional('movimentos_holding', 'mh', ['descricao', 'descricao_despesa', 'observacoes'])
+    const rhDescricao = colunaOpcional('rateio_hold', 'rh', ['descricao_despesa', 'descricao'])
+    const mhValor = colunaOpcional('movimentos_holding', 'mh', ['valor_centavos', 'valor'])
+    const rhValor = colunaOpcional('rateio_hold', 'rh', ['valor_rateado_centavos', 'valor_centavos', 'valor'])
+    const mhFornecedor = colunaOpcional('movimentos_holding', 'mh', ['fornecedor_nome', 'fornecedor'])
+    const mhEmail = colunaOpcional('movimentos_holding', 'mh', ['email_enviado_em'])
+    const rhEmail = colunaOpcional('rateio_hold', 'rh', ['email_enviado_em'])
+    const mhAnexos = colunaOpcional('movimentos_holding', 'mh', ['anexos_json'])
     const consultaAbastecimentosPendentes = `SELECT a.id, a.numero_voo, a.data, a.numero_nf, a.nota_url, a.numero_comanda, a.local, a.trecho, a.litros, a.valor_total, a.status, ar.matricula_registro, f.nome_fornecedor AS fornecedor_nome, COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, a.cliente_id, a.socio_id, 'Cotista não informado') AS cotista_nome FROM abastecimentos a LEFT JOIN aeronave ar ON ar.id = a.aeronave_id LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id LEFT JOIN cliente cl ON cl.id = a.cliente_id LEFT JOIN hold_socios hs ON hs.id = a.socio_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = a.aeronave_id AND (ca.cliente_id = a.cliente_id OR ca.socio_id = a.socio_id) WHERE lower(trim(COALESCE(a.status, ''))) = 'gerado pré voo' AND (NULLIF(trim(COALESCE(a.numero_nf, '')), '') IS NULL OR NULLIF(trim(COALESCE(a.nota_url, '')), '') IS NULL) ORDER BY date(a.data) ASC, a.id ASC LIMIT 1000`
     if (c.req.query('somente') === 'abastecimentos_pendentes') {
       const abastecimentosPendentes = await listar(db, consultaAbastecimentosPendentes)
@@ -656,24 +676,24 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
  AND EXISTS(SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO')
  AND NOT EXISTS(SELECT 1 FROM envio_despesas e WHERE e.lancamento_id=l.id OR e.id=l.origem_id)
  ORDER BY date(l.data_emissao) DESC,l.id DESC`),
-      listar(db, `SELECT mh.id, COALESCE(rh.numero_voo, mh.numero_voo) AS numero_voo,
-        COALESCE(rh.data_emissao, mh.data_emissao, mh.criado_em) AS data,
-        COALESCE(rh.numero_nf, rh.numero_recibo, rh.numero_doc, rh.documento_numero, mh.numero_nf, mh.numero_recibo, mh.numero_doc) AS numero_doc,
-        COALESCE(rh.url_nf, rh.url_recibo, rh.url_doc, mh.url_nf, mh.url_recibo, mh.url_doc) AS url_doc,
-        COALESCE(rh.descricao_despesa, mh.descricao) AS descricao,
-        COALESCE(rh.valor_rateado_centavos, mh.valor_centavos) / 100.0 AS valor,
+      listar(db, `SELECT mh.id, COALESCE(${rhNumeroVoo}, ${mhNumeroVoo}) AS numero_voo,
+        COALESCE(${rhData}, ${mhData}) AS data,
+        COALESCE(${rhNumeroDoc}, ${mhNumeroDoc}) AS numero_doc,
+        COALESCE(${rhUrlDoc}, ${mhUrlDoc}) AS url_doc,
+        COALESCE(${rhDescricao}, ${mhDescricao}) AS descricao,
+        COALESCE(${rhValor}, ${mhValor}) / 100.0 AS valor,
         COALESCE(rh.status, mh.status) AS status, 'HOLDING' AS tipo_caixa, 'movimento_holding' AS origem,
         COALESCE(rh.aeronave_id, mh.aeronave_id) AS aeronave_id, ar.matricula_registro AS aeronave_matricula,
-        mh.fornecedor_nome, hs.nome AS cotista_nome, hs.id AS socio_id,
-        CASE WHEN COALESCE(rh.email_enviado_em, mh.email_enviado_em) IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email,
-        mh.anexos_json
+        ${mhFornecedor} AS fornecedor_nome, hs.nome AS cotista_nome, hs.id AS socio_id,
+        CASE WHEN COALESCE(${rhEmail}, ${mhEmail}) IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email,
+        ${mhAnexos} AS anexos_json
       FROM movimentos_holding mh
-      LEFT JOIN rateio_hold rh ON rh.movimento_id = mh.id AND UPPER(COALESCE(rh.status, '')) <> 'CANCELADO'
+      LEFT JOIN rateio_hold rh ON rh.${holdingMovementColumnName} = mh.id AND UPPER(COALESCE(rh.status, '')) <> 'CANCELADO'
       LEFT JOIN hold_socios hs ON hs.id = COALESCE(rh.socio_id, mh.socio_id)
       LEFT JOIN aeronave ar ON ar.id = COALESCE(rh.aeronave_id, mh.aeronave_id)
-      WHERE COALESCE(mh.escopo_financeiro, 'FINANCEIRO') = 'FINANCEIRO'
+      WHERE COALESCE(${colunaOpcional('movimentos_holding', 'mh', ['escopo_financeiro'])}, 'FINANCEIRO') = 'FINANCEIRO'
         AND UPPER(COALESCE(mh.status, '')) <> 'CANCELADO'
-      ORDER BY date(COALESCE(rh.data_emissao, mh.data_emissao, mh.criado_em)) ASC, mh.id ASC, rh.id ASC`),
+      ORDER BY date(COALESCE(${rhData}, ${mhData})) ASC, mh.id ASC, rh.id ASC`),
       listar(db, `SELECT nome FROM hold_socios WHERE NULLIF(trim(nome), '') IS NOT NULL`),
       listar(db, `SELECT nome FROM holdings WHERE NULLIF(trim(nome), '') IS NOT NULL`),
     ])
