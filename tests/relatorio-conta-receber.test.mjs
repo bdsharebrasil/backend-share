@@ -106,6 +106,20 @@ test("ao comunicar, atualiza vencimento e vínculo sem sobrescrever recebimentos
   assert.equal(result.statement.values.at(-1), "conta-paga");
 });
 
+test("vincula recebível existente à entrada Share pareada mesmo antes da comunicação", async () => {
+  const result = await ensureRelatorioContaAReceber(fakeDb([
+    { id: "conta-aberta", status: "EM_ABERTO", valor_centavos: 25600 },
+  ]), {
+    ...baseInput,
+    values: { ...baseInput.values, valor_centavos: 25600, lancamentos_id: "entrada-share-256" },
+  });
+  assert.equal(result.status, "existing");
+  assert.match(result.statement.sql, /lancamentos_id = \?/);
+  assert.doesNotMatch(result.statement.sql, /data_vencimento = \?/);
+  assert.ok(result.statement.values.includes("entrada-share-256"));
+  assert.equal(result.statement.values.at(-1), "conta-aberta");
+});
+
 test("reconhece registros legados pelo relatório, devedor e chave antiga", async () => {
   const db = fakeDb([{ id: "conta-legada", status: "EM_ABERTO", valor_centavos: 7500 }]);
   const result = await ensureRelatorioContaAReceber(db, baseInput);

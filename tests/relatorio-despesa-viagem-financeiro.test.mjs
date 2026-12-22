@@ -197,6 +197,28 @@ test("relatório de R$ 147,50 registra R$ 100,00 pagos diretamente e mantém R$ 
   assert.equal(recebivel.valor_centavos, 4750);
 });
 
+test("REL-WAT-004/26 cobra somente R$ 256 após excluir R$ 334 pagos pelo cliente", async () => {
+  const relatorio = report({
+    numero_relatorio: "REL-WAT-004/26 PR-MDL",
+    despesas: [
+      { valor: 66, pago_por: "tripulante_1" },
+      { valor: 68, pago_por: "tripulante_1" },
+      { valor: 5, pago_por: "tripulante_1" },
+      { valor: 117, pago_por: "tripulante_1" },
+      { valor: 334, pago_por: "Cliente" },
+    ],
+  });
+  const resumo = resumoFinanceiroRelatorio(relatorio);
+  assert.equal(resumo.custoCentavos, 59000);
+  assert.equal(resumo.pagoPeloCotistaCentavos, 33400);
+  assert.equal(resumo.aPagarCentavos, 25600);
+
+  const db = fakeDb();
+  await sincronizarRelatorioViagemFinanceiro(db, relatorio, "usuario-1");
+  const recebivel = insertedRows(db, "contas_areceber")[0];
+  assert.equal(recebivel.valor_centavos, 25600);
+});
+
 test("repetir a sincronização atualiza custo e rateios sem trocar suas identidades", async () => {
   const db = fakeDb("CLIENTE", {
     costId: "custo-pai-existente",

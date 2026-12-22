@@ -84,9 +84,13 @@ export async function ensureRelatorioContaAReceber(
       idempotency_key: canonicalKey,
     }
 
+    // O vínculo aponta para a entrada SHARE pareada, nunca para o custo bruto do cliente.
+    for (const column of ['lancamentos_id', 'movimentos_id']) {
+      if (columns.has(column) && values[column] != null) updates[column] = values[column]
+    }
     if (input.communicated) {
-      for (const column of ['data_vencimento', 'lancamentos_id', 'movimentos_id']) {
-        if (columns.has(column) && Object.prototype.hasOwnProperty.call(values, column)) updates[column] = values[column]
+      if (columns.has('data_vencimento') && Object.prototype.hasOwnProperty.call(values, 'data_vencimento')) {
+        updates.data_vencimento = values.data_vencimento
       }
     }
     if (!hasPayments) {
