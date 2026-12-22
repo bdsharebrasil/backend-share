@@ -91,3 +91,9 @@ test("listagem de NF e recibo usa o status atual da conta a receber", () => {
   assert.match(notas, /COALESCE\(cr\.status, r\.status\) AS status/);
   assert.match(notas, /LEFT JOIN contas_areceber cr ON cr\.id = r\.contas_areceber_id/);
 });
+
+test("opções de NF retornam cotista_id, consumido pelo formulário de emissão", () => {
+  const opcoes = notas.split("notasSaidaRoutes.get('/notas-saida/opcoes'")[1].split("notasSaidaRoutes.get('/notas-saida'")[0];
+  assert.match(opcoes, /ca\.id AS cotista_id/);
+  assert.doesNotMatch(opcoes, /ca\.id AS cotista_aeronave_id/);
+});
