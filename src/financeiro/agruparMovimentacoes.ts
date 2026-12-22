@@ -24,6 +24,29 @@ type PastaCotista = {
   aeronaves: Map<string, Aeronave>
 }
 
+function texto(valor: unknown) {
+  return String(valor ?? '').trim()
+}
+
+function dataLinha(row: LinhaMovimentacao) {
+  return texto(row.data || row.data_emissao || row.data_despesa || row.criado_em).slice(0, 10)
+}
+
+function compararTextoNatural(a: unknown, b: unknown) {
+  return texto(a).localeCompare(texto(b), 'pt-BR', { numeric: true, sensitivity: 'base' })
+}
+
+function ordenarVoo(voo: Voo) {
+  voo.despesas.sort((a, b) => dataLinha(a).localeCompare(dataLinha(b)) || compararTextoNatural(a.numero_doc, b.numero_doc) || compararTextoNatural(a.id, b.id))
+  return voo
+}
+
+function compararVoos(a: Voo, b: Voo) {
+  const dataA = dataLinha(a.despesas[0] ?? {})
+  const dataB = dataLinha(b.despesas[0] ?? {})
+  return dataA.localeCompare(dataB) || compararTextoNatural(a.periodo, b.periodo) || compararTextoNatural(a.numero_voo, b.numero_voo)
+}
+
 export function agruparMovimentacoesFinanceiras(
   rows: LinhaMovimentacao[],
   classificarCotista: (nome: string) => string,
@@ -33,7 +56,7 @@ export function agruparMovimentacoesFinanceiras(
   for (const row of rows) {
     const numeroVooInformado = String(row.numero_voo || '').trim()
     const numeroVoo = numeroVooInformado || 'Sem número de voo'
-    const dataMovimentacao = String(row.data || '').slice(0, 10)
+    const dataMovimentacao = dataLinha(row)
     const periodoChave = /^(\d{4})-(\d{2})/.exec(dataMovimentacao)
     const periodo = periodoChave ? `${periodoChave[2]}/${periodoChave[1]}` : 'Período não informado'
     const nome = String(row.cotista_nome || 'Cotista não informado').trim() || 'Cotista não informado'
@@ -46,7 +69,7 @@ export function agruparMovimentacoesFinanceiras(
     }
 
     const aeronaveId = String(row.aeronave_id || '').trim() || null
-    const matricula = String(row.aeronave_matricula || row.aeronave || '').trim()
+    const matricula = texto(row.aeronave_matricula || row.aeronave)
     const nomeAeronave = matricula || 'Aeronave não informada'
     const aeronaveKey = aeronaveId ? `id:${aeronaveId}` : `matricula:${nomeAeronave.toLocaleLowerCase()}`
     let aeronave = pasta.aeronaves.get(aeronaveKey)
@@ -74,7 +97,7 @@ export function agruparMovimentacoesFinanceiras(
       aeronave.voos.set(vooKey, voo)
     }
 
-    voo.despesas.push({ ...row, email: 'NÃO INFORMADO', valor: Number(row.valor || 0), data: row.data || null })
+    voo.despesas.push({ ...row, email: 'NÃO INFORMADO', valor: Number(row.valor || 0), data: row.data || row.data_emissao || null })
     voo.quantidade += 1
     aeronave.quantidade += 1
     pasta.quantidade += 1
@@ -83,8 +106,8 @@ export function agruparMovimentacoesFinanceiras(
   return [...pastas.values()].map((pasta) => {
     const aeronaves = [...pasta.aeronaves.values()].map((aeronave) => ({
       ...aeronave,
-      voos: [...aeronave.voos.values()],
-    }))
+      voos: [...aeronave.voos.values()].map(ordenarVoo).sort(compararVoos),
+    })).sort((a, b) => compararTextoNatural(a.aeronave, b.aeronave))
     return {
       ...pasta,
       aeronaves,

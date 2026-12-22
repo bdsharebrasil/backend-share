@@ -615,7 +615,7 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
       const abastecimentosPendentes = await listar(db, consultaAbastecimentosPendentes)
       return c.json({ abastecimentos_pendentes: abastecimentosPendentes })
     }
-    const [recibos, reembolsos, relatorios, abastecimentosPendentes, enviosCliente, notasCliente, sociosHold, holdings] = await Promise.all([
+    const [recibos, reembolsos, relatorios, abastecimentosPendentes, enviosCliente, notasCliente, movimentosHolding, sociosHold, holdings] = await Promise.all([
       listar(db, `SELECT r.id, NULL AS numero_voo, r.data_emissao AS data, COALESCE(r.numero_documento_anexo, r.numero_recibo) AS numero_doc, r.descricao, r.valor, r.status, r.tipo_caixa, r.url_recibo, (SELECT json_group_array(json_object('nome', COALESCE(ra.nome_arquivo, 'Documento anexado'), 'url', '/api/financeiro/recibos/anexos/' || ra.id || '/arquivo')) FROM recibo_anexos ra WHERE ra.recibo_id = r.id) AS anexos_json, 'recibo' AS origem, COALESCE(cl.razao_social, hs.nome, r.nome_pagador, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM recibos r LEFT JOIN cliente cl ON cl.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN hold_socios hs ON hs.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN lancamentos l ON l.id = (SELECT l2.id FROM lancamentos l2 WHERE l2.origem_id = r.id AND l2.escopo_financeiro = 'FINANCEIRO' ORDER BY l2.criado_em DESC LIMIT 1) LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_emissao) DESC, r.id DESC LIMIT 1000`),
       listar(db, `SELECT r.id, NULL AS numero_voo, r.criado_em AS data, NULL AS numero_doc, l.comprovante_url, 'Reembolso' AS descricao, r.valor_centavos, r.status, 'CLIENTE' AS tipo_caixa, 'reembolso' AS origem, COALESCE(cl.razao_social, hs.nome, r.cotista_id, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM reembolsos r LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id LEFT JOIN lancamentos l ON l.id = r.lancamento_origem_id LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.id = r.lancamento_origem_id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.criado_em) DESC, r.id DESC LIMIT 1000`),
       listar(db, `SELECT r.id, r.numero_voo, r.data_inicio AS data, r.numero_relatorio AS numero_doc, CASE WHEN NULLIF(trim(COALESCE(r.pdf_path, '')), '') IS NOT NULL OR NULLIF(trim(COALESCE(r.pdf_url, '')), '') IS NOT NULL THEN COALESCE(NULLIF(trim(r.pdf_url), ''), '/api/financeiro/relatorios-despesa-viagem/' || r.id || '/pdf') END AS relatorio_pdf_url, 'Relatório de despesa de viagem' AS descricao, r.total_valor AS valor, r.status, 'CLIENTE' AS tipo_caixa, 'relatorio_despesa_viagem' AS origem, CASE WHEN r.socio_id IS NOT NULL THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente) ELSE COALESCE(NULLIF(cl.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), ca.codigo_cliente) END AS cotista_nome, r.aeronave_id, a.matricula_registro AS aeronave_matricula FROM relatorio_despesa_viagem r LEFT JOIN cliente cl ON cl.id = r.cliente_id LEFT JOIN holdings h ON h.id = r.cliente_id LEFT JOIN aeronave a ON a.id = r.aeronave_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = r.aeronave_id AND ((r.socio_id IS NOT NULL AND ca.socio_id = r.socio_id) OR (r.cliente_id IS NOT NULL AND (ca.cliente_id = r.cliente_id OR ca.id = r.cliente_id))) LEFT JOIN hold_socios hs ON hs.id = COALESCE(r.socio_id, ca.socio_id) LEFT JOIN holdings hs_holding ON hs_holding.id = hs.holding_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_inicio) DESC, r.id DESC LIMIT 1000`),
@@ -656,6 +656,24 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
  AND EXISTS(SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO')
  AND NOT EXISTS(SELECT 1 FROM envio_despesas e WHERE e.lancamento_id=l.id OR e.id=l.origem_id)
  ORDER BY date(l.data_emissao) DESC,l.id DESC`),
+      listar(db, `SELECT mh.id, COALESCE(rh.numero_voo, mh.numero_voo) AS numero_voo,
+        COALESCE(rh.data_emissao, mh.data_emissao, mh.criado_em) AS data,
+        COALESCE(rh.numero_nf, rh.numero_recibo, rh.numero_doc, rh.documento_numero, mh.numero_nf, mh.numero_recibo, mh.numero_doc) AS numero_doc,
+        COALESCE(rh.url_nf, rh.url_recibo, rh.url_doc, mh.url_nf, mh.url_recibo, mh.url_doc) AS url_doc,
+        COALESCE(rh.descricao_despesa, mh.descricao) AS descricao,
+        COALESCE(rh.valor_rateado_centavos, mh.valor_centavos) / 100.0 AS valor,
+        COALESCE(rh.status, mh.status) AS status, 'HOLDING' AS tipo_caixa, 'movimento_holding' AS origem,
+        COALESCE(rh.aeronave_id, mh.aeronave_id) AS aeronave_id, ar.matricula_registro AS aeronave_matricula,
+        mh.fornecedor_nome, hs.nome AS cotista_nome, hs.id AS socio_id,
+        CASE WHEN COALESCE(rh.email_enviado_em, mh.email_enviado_em) IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email,
+        mh.anexos_json
+      FROM movimentos_holding mh
+      LEFT JOIN rateio_hold rh ON rh.movimento_id = mh.id AND UPPER(COALESCE(rh.status, '')) <> 'CANCELADO'
+      LEFT JOIN hold_socios hs ON hs.id = COALESCE(rh.socio_id, mh.socio_id)
+      LEFT JOIN aeronave ar ON ar.id = COALESCE(rh.aeronave_id, mh.aeronave_id)
+      WHERE COALESCE(mh.escopo_financeiro, 'FINANCEIRO') = 'FINANCEIRO'
+        AND UPPER(COALESCE(mh.status, '')) <> 'CANCELADO'
+      ORDER BY date(COALESCE(rh.data_emissao, mh.data_emissao, mh.criado_em)) ASC, mh.id ASC, rh.id ASC`),
       listar(db, `SELECT nome FROM hold_socios WHERE NULLIF(trim(nome), '') IS NOT NULL`),
       listar(db, `SELECT nome FROM holdings WHERE NULLIF(trim(nome), '') IS NOT NULL`),
     ])
@@ -669,6 +687,7 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
       ...relatorios.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
       ...enviosCliente.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
       ...notasCliente.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
+      ...movimentosHolding.map((row): Record<string, unknown> => ({ ...row, valor: Number(row.valor || 0) })),
     ]
     const pastas = agruparMovimentacoesFinanceiras(normalizarDocumentosFinanceiros(rows), classificarCotista)
     return c.json({ pastas, abastecimentos_pendentes: abastecimentosPendentes })
