@@ -190,6 +190,31 @@ export function buildDocumentFields(value: unknown, cotistaId?: string | null): 
   }
 }
 
+/** Campos que devem permanecer idênticos nos lançamentos espelho de um reembolso. */
+function camposLancamentoDerivado(origem: Row | null | undefined, command: Row, userId: string | null): Row {
+  const documentos = buildDocumentFields(command.anexos_json)
+  const valor = (campo: string) => origem?.[campo] ?? command[campo] ?? documentos[campo] ?? null
+  return {
+    fornecedores_favoritos_id: valor('fornecedores_favoritos_id') ?? valor('fornecedor_id'),
+    fornecedor_nome: valor('fornecedor_nome') ?? valor('fornecedor'),
+    categoria_share_id: valor('categoria_share_id'),
+    numero_nf: valor('numero_nf'),
+    numero_recibo: valor('numero_recibo'),
+    numero_boleto: valor('numero_boleto'),
+    numero_doc: valor('numero_doc'),
+    numero_demonstrativo: valor('numero_demonstrativo'),
+    url_nf: valor('url_nf'),
+    url_recibo: valor('url_recibo'),
+    url_boleto: valor('url_boleto'),
+    url_doc: valor('url_doc'),
+    url_demonstrativo: valor('url_demonstrativo'),
+    escopo_financeiro: valor('escopo_financeiro'),
+    tipo_rateio: valor('tipo_rateio'),
+    valor_efetivo_baixa_centavos: valor('valor_efetivo_baixa_centavos'),
+    registrado_por: valor('registrado_por') ?? userId,
+  }
+}
+
 async function buscarFornecedor(db: Database, fornecedorId: unknown): Promise<{ id: string; nome_completo: string | null } | null> {
   const idFornecedor = nullableText(fornecedorId)
   return idFornecedor
@@ -2117,6 +2142,7 @@ export async function createReimbursement(
       'lancamento_origem_obrigatorio',
     )
   }
+  const origem = await db.prepare('SELECT * FROM lancamentos WHERE id = ? LIMIT 1').bind(originalId).first<Row>()
 
   const existing = await db
     .prepare(
@@ -2205,6 +2231,7 @@ async function prepararReembolso(
   const reutilizarRateio = correcao && !Number(correcao.original.valor_pago_real_centavos)
   const rateioIds = rateioBase.map(() => reutilizarRateio ? String(correcao.original.id) : id())
   const shareCategory = await resolveShareLancamentoCategory(db, command.categoria_id)
+  const camposDerivados = camposLancamentoDerivado(origem, command, userId)
   const recebido = correcao?.recebimento
   const statusReembolso = recebido ? 'REEMBOLSADO' : 'PENDENTE'
   const dadosRecebimento = recebido ? {
@@ -2238,6 +2265,7 @@ async function prepararReembolso(
       'lancamentos',
       {
         id: shareLancamentoId,
+        ...camposDerivados,
         escopo_financeiro: escopo,
         aeronave_id: context.aeronaveId,
         cotista_aeronave_id: context.cotistaAeronaveId,
@@ -2247,9 +2275,6 @@ async function prepararReembolso(
         categoria_nome: shareCategory.categoria_nome,
         grupo_categoria: shareCategory.grupo_categoria,
         periodicidade: nullableText(command.periodicidade),
-        fornecedores_favoritos_id: nullableText(command.fornecedor_id),
-        fornecedor_nome: nullableText(command.fornecedor_nome ?? command.fornecedor),
-        ...buildDocumentFields(command.anexos_json),
         subcategoria_1: nullableText(command.subcategoria_1),
         subcategoria_2: nullableText(command.subcategoria_2),
         subcategoria_3: nullableText(command.subcategoria_3),
@@ -2274,21 +2299,18 @@ async function prepararReembolso(
       'lancamentos',
       {
         id: clientLancamentoId,
+        ...camposDerivados,
         aeronave_id: context.aeronaveId,
         cotista_aeronave_id: context.cotistaAeronaveId,
         descricao: command.descricao || 'Reembolso de despesa',
         // lancamentos.categoria_share_id referencia a categoria Share; a categoria
         // do cliente fica em categoria_cliente_id.
-        categoria_share_id: null,
         categoria_cliente_id: nullableText(command.categoria_cliente_id),
         categoria_nome: nullableText(
           command.categoria_cliente_nome ?? command.categoria_nome ?? 'REEMBOLSO',
         ),
         grupo_categoria: 'CAIXA CLIENTE',
         periodicidade: nullableText(command.periodicidade),
-        fornecedores_favoritos_id: nullableText(command.fornecedor_id),
-        fornecedor_nome: nullableText(command.fornecedor_nome ?? command.fornecedor),
-        ...buildDocumentFields(command.anexos_json),
         subcategoria_1: nullableText(command.subcategoria_1),
         subcategoria_2: nullableText(command.subcategoria_2),
         subcategoria_3: nullableText(command.subcategoria_3),
@@ -3827,6 +3849,16 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
   const cotistaId = text(receipt.cotista_aeronave_id)
   const fornecedorId = nullableText(body.fornecedor_id ?? body.fornecedores_favoritos_id ?? receipt.share_fornecedor_id)
   const fornecedor = await buscarFornecedor(db, fornecedorId) ?? await resolverFornecedor(db, fornecedorId, body.fornecedor_nome ?? body.fornecedor)
+  const origem = await db.prepare('SELECT * FROM lancamentos WHERE id = ? LIMIT 1').bind(receipt.share_lancamento_id).first<Row>()
+  const camposDerivados = camposLancamentoDerivado(origem, {
+    ...body,
+    fornecedor_id: fornecedor?.id,
+    fornecedor_nome: fornecedor?.nome_completo,
+    categoria_share_id: receipt.share_categoria_id,
+    numero_recibo: receipt.numero_recibo,
+    url_recibo: receipt.url_recibo,
+    ...receiptDocumentNumberFields(receipt.categoria_movimentacao_id, receipt.numero_documento_anexo),
+  }, userId)
   const abastecimentosId = await linkedAbastecimentoId(db, receiptId)
   const vooEmprestado = abastecimentosId && schema.get('abastecimentos')?.has('voo_emprestado')
     ? Number((await db.prepare('SELECT voo_emprestado FROM abastecimentos WHERE id = ? LIMIT 1').bind(abastecimentosId).first<{ voo_emprestado: number | null }>())?.voo_emprestado) === 1
@@ -3855,16 +3887,13 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
       status: 'AGUARDANDO_REEMBOLSO', idempotency_key: `programar-recibo-reembolso:${receiptId}`, criado_por: userId,
     }, ['id', 'lancamento_origem_id', 'valor_centavos']),
     insertStatement(db, schema, 'lancamentos', {
-      id: clientLancamentoId, aeronave_id: receipt.aeronave_id, cotista_aeronave_id: cotistaLancamentoId,
+      id: clientLancamentoId, ...camposDerivados, aeronave_id: receipt.aeronave_id, cotista_aeronave_id: cotistaLancamentoId,
       abastecimentos_id: abastecimentosId,
       descricao: receipt.descricao || 'Reembolso de despesa', grupo_categoria: 'CAIXA CLIENTE',
       fluxo: 'SAIDA', tipo_caixa: 'CLIENTE', valor_centavos: amount,
       data_emissao: data, data_vencimento: vencimento, status: 'EM_ABERTO',
       numero_voo: nullableText(body.numero_voo) || nullableText(receipt.numero_voo),
-      escopo_financeiro: 'FINANCEIRO', pago_diretamente: 0, reembolsavel: 0, reembolso_quitado: 0,
-      fornecedores_favoritos_id: fornecedor?.id ?? null,
-      fornecedor_nome: nullableText(fornecedor?.nome_completo),
-      ...receiptDocumentNumberFields(receipt.categoria_movimentacao_id, receipt.numero_documento_anexo),
+      pago_diretamente: 0, reembolsavel: 0, reembolso_quitado: 0,
       subcategoria_1: nullableText(body.subcategoria_1 ?? receipt.share_subcategoria_1),
       subcategoria_2: nullableText(body.subcategoria_2 ?? receipt.share_subcategoria_2),
       subcategoria_3: nullableText(body.subcategoria_3 ?? receipt.share_subcategoria_3),
@@ -3878,13 +3907,12 @@ export async function programarReciboReembolso(db: Database, receiptId: string, 
       idempotency_key: `recibo-reembolso-cliente:${receiptId}`, criado_por: userId,
     }, ['id', 'descricao', 'fluxo', 'valor_centavos']),
     insertStatement(db, schema, 'lancamentos', {
-      id: entradaShareId, aeronave_id: receipt.aeronave_id, cotista_aeronave_id: cotistaId,
+      id: entradaShareId, ...camposDerivados, aeronave_id: receipt.aeronave_id, cotista_aeronave_id: cotistaId,
       descricao: receipt.descricao || 'Reembolso de despesa',
       categoria_share_id: receipt.share_categoria_id, categoria_nome: 'REEMBOLSOS ENTRADAS',
       grupo_categoria: 'REEMBOLSO', fluxo: 'ENTRADA', tipo_caixa: 'SHARE',
       valor_centavos: amount, data_emissao: data, data_vencimento: vencimento,
-      status: 'EM_ABERTO', escopo_financeiro: 'CAIXA_SHARE',
-      numero_recibo: nullableText(receipt.numero_recibo), url_recibo: nullableText(receipt.url_recibo),
+      status: 'EM_ABERTO',
       origem_tipo: 'REEMBOLSO', origem_id: reimbursementId,
       idempotency_key: `recibo-reembolso-entrada:${receiptId}`, criado_por: userId,
     }, ['id', 'fluxo', 'tipo_caixa', 'valor_centavos']),
