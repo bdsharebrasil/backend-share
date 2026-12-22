@@ -281,7 +281,9 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
     const statusRateios = rateiosAtuais.map((rateio) => String(rateio.status ?? '').toUpperCase())
     const liquidados = ['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO'];
     const pendentes = statusRateios.filter((status) => !liquidados.includes(status));
-    const todosPagos = pendentes.length === 0;
+    const totalRateado = Number(grupo.valor_rateado_centavos ?? 0)
+    const totalPago = Number(grupo.valor_pago_real_centavos ?? 0)
+    const todosPagos = pendentes.length === 0 || (totalRateado > 0 && totalPago >= totalRateado);
     grupo.status = pendentes.includes('EM_ATRASO')
       ? 'EM_ATRASO'
       : todosPagos ? 'PAGO' : pendentes.find(Boolean) || 'EM_ABERTO';
@@ -339,4 +341,3 @@ export function buildLancamentoSemRateioPredicate(schema: Map<string, Set<string
            AND (${relacionamentosRateio.join('\n             OR ')})
       )${excluirEntradaReembolso}${excluirCobrancaRelatorio}${excluirCaixaShare}`
 }
-

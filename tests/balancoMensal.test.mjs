@@ -103,6 +103,14 @@ test('um paga tudo: A recebe 500 de B; zero do não pagador permanece zero',()=>
  const r=run([linha('1','a',50000,100000,'a'),linha('2','b',50000,0,'a')])
  assert.deepEqual(r.saldos.map(s=>s.saldoCentavos),[50000,-50000]);assert.deepEqual(r.compensacoes,[{deId:'b',paraId:'a',valorCentavos:50000}])
 })
+test('pagamento integral registrado numa linha de rateio gera crédito pelo excedente sobre a cota própria',()=>{
+ const r=run([linha('1','a',50000,100000,'a'),linha('2','b',50000,0,'a')],[
+  {id:'p-total',rateioId:'1',pagadorId:'a',tipoPagador:'COTISTA',valor:100000,data:'2026-10-04',status:'CONFIRMADO'},
+ ])
+ assert.deepEqual(r.saldos.map(s=>s.saldoCentavos),[50000,-50000])
+ assert.deepEqual(r.compensacoes,[{deId:'b',paraId:'a',valorCentavos:50000}])
+ assert.deepEqual(r.despesas[0].cobertura,[{pagadorId:'a',beneficiarioId:'a',valorCentavos:50000},{pagadorId:'a',beneficiarioId:'b',valorCentavos:50000}])
+})
 test('cada um paga sua parte: nenhum ajuste',()=>{
  const r=run([linha('1','a',50000,50000,'a'),linha('2','b',50000,50000,'b')]);assert.deepEqual(r.compensacoes,[])
  assert.equal(r.diferencaCustoPagamentoCentavos,0)

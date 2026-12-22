@@ -95,6 +95,11 @@ export function calcularBalancoMensal(
       const pagadoresEventos = eventos
         .filter(p => (p.tipoPagador || (p.pagadorId ? 'COTISTA' : '')).toUpperCase() === 'COTISTA')
         .map(p => p.pagadorId)
+      const eventosNoCorte = eventos.filter(p => Boolean(p.data) && p.data.slice(0, 10) <= fim)
+      const totalEventosNoCorte = eventosNoCorte.reduce((s, p) => s + centavos(p.valor), 0)
+      const pagadoresNoCorte = eventosNoCorte.map(p => p.pagadorId)
+      const umCotistaPagouTudo = totalEventosNoCorte >= custoGrupo && pagadoresNoCorte.length > 0
+        && pagadoresNoCorte.every(id => id && id === pagadoresNoCorte[0])
       // O ledger é um detalhamento, não evidência suficiente para sobrepor o
       // estado vigente do rateio. Só usá-lo quando fecha o total atual e não
       // contradiz o pagador hoje registrado; pagamentos antigos/estornados ou
@@ -109,7 +114,7 @@ export function calcularBalancoMensal(
           // Um único evento que reconcilia com a despesa inteira pode ser a
           // baixa integral legada lançada em um rateio; parcelas menores não.
           registrar(pagamento.pagadorId, centavos(pagamento.valor), r,
-            eventos.length === 1 && valorAtual >= custoGrupo)
+            (eventos.length === 1 && valorAtual >= custoGrupo) || umCotistaPagouTudo)
         }
         continue
       }

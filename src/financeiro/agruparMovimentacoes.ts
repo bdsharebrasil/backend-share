@@ -54,11 +54,15 @@ export function agruparMovimentacoesFinanceiras(
   const pastas = new Map<string, PastaCotista>()
 
   for (const row of rows) {
-    const numeroVooInformado = String(row.numero_voo || '').trim()
+    const numeroOriginal = String(row.numero_voo || '').trim()
+    const mesNoNumero = numeroOriginal.match(/^(?:(\d{4})-(\d{2})|([01]?\d)\/(\d{4}))$/)
+    const numeroVooInformado = mesNoNumero ? '' : numeroOriginal
     const numeroVoo = numeroVooInformado || 'Sem número de voo'
     const dataMovimentacao = dataLinha(row)
     const periodoChave = /^(\d{4})-(\d{2})/.exec(dataMovimentacao)
-    const periodo = periodoChave ? `${periodoChave[2]}/${periodoChave[1]}` : 'Período não informado'
+    const periodo = mesNoNumero
+      ? `${mesNoNumero[2] ?? String(mesNoNumero[3]).padStart(2, '0')}/${mesNoNumero[1] ?? mesNoNumero[4]}`
+      : periodoChave ? `${periodoChave[2]}/${periodoChave[1]}` : 'Período não informado'
     const nome = String(row.cotista_nome || 'Cotista não informado').trim() || 'Cotista não informado'
     const tipoCotista = classificarCotista(nome)
     const pastaId = `${tipoCotista}:${nome.toLocaleLowerCase()}`

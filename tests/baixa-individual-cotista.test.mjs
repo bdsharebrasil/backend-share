@@ -132,7 +132,7 @@ function bancoReembolso(comLancamento = true) {
   const colunas = {
     lancamentos: ['cotista_aeronave_id', 'categoria_share_id', 'categoria_cliente_id', 'categoria_nome',
       'periodicidade', 'fornecedores_favoritos_id', 'fornecedor_nome', 'subcategoria_1', 'subcategoria_2', 'subcategoria_3',
-      'subcategoria_4', 'data_vencimento', 'colaborador_id', 'criado_por', 'pago_por', 'tipo_rateio', 'observacoes',
+      'subcategoria_4', 'data_vencimento', 'colaborador_id', 'criado_por', 'pago_por', 'tipo_rateio', 'observacoes', 'valor_efetivo_baixa_centavos',
       'numero_nf', 'numero_recibo', 'numero_boleto', 'numero_doc', 'numero_demonstrativo',
       'url_nf', 'url_recibo', 'url_boleto', 'url_doc', 'url_demonstrativo', 'anexos_json'],
     contas_apagar: ['descricao', 'aeronave_id', 'categoria_id', 'categoria_nome', 'fornecedor_id', 'origem_tipo', 'criado_por'],
@@ -351,10 +351,27 @@ test('baixa-card desfaz metadados, rateios e pagamentos se qualquer statement fa
 test('pagamento parcial preserva saldo, rejeita excesso e respeita seleção de rateio', async () => {
   const db=banco();await settleCotista(db,'ra',baixa('a',200000),'usuario');
   assert.equal(db.sqlite.prepare("SELECT status FROM rateio_despesas WHERE id='ra'").get().status,'EM_ABERTO');
-  await assert.rejects(settleCotista(db,'ra',baixa('a',400000),'usuario'),e=>e.code==='rateio_excedido');
+  await assert.rejects(settleCotista(db,'ra',baixa('a',900000),'usuario'),e=>e.code==='despesa_excedida');
   await assert.rejects(settleCotista(db,'ra',baixa('b'),'usuario'),e=>e.code==='rateio_fora_da_conta');
   await settleCotista(db,'ra',baixa('a',300000),'usuario');
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status,'EM_ABERTO');
+});
+
+test('um cotista pode registrar pagamento integral da despesa 50/50 em sua própria linha de rateio', async () => {
+  const db = banco();
+  await settleCotista(db, 'l', baixa('a', 1000000), 'usuario');
+  const rateios = db.sqlite.prepare('SELECT id, valor_rateado_centavos, valor_pago_real_centavos, status FROM rateio_despesas ORDER BY id').all();
+  assert.deepEqual(rateios.map(({ id, valor_rateado_centavos, valor_pago_real_centavos, status }) => [id, valor_rateado_centavos, valor_pago_real_centavos, status]), [
+    ['ra', 500000, 1000000, 'PAGO_DIRETAMENTE'],
+    ['rb', 500000, null, 'EM_ABERTO'],
+  ]);
+  assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status, 'PAGO');
+  const grupo = consolidarRateiosLancamentos(rateios.map((rateio) => ({
+    ...rateio, origem_rateio: 'rateio_despesas', lancamento_id: 'l', participante_id: rateio.id === 'ra' ? 'a' : 'b',
+    valor_pago_real_centavos: rateio.valor_pago_real_centavos ?? 0,
+  })))[0];
+  assert.equal(grupo.status, 'PAGO');
+  assert.equal(grupo.valor_pago_real_centavos, 1000000);
 });
 
 test('envio sem lançamento só conclui após os dois cotistas, inclusive saldo nulo', async () => {

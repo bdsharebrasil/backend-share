@@ -624,6 +624,9 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
     const rhUrlDoc = colunaOpcional('rateio_hold', 'rh', ['url_nf', 'url_recibo', 'url_doc', 'documento_url'])
     const mhDescricao = colunaOpcional('movimentos_holding', 'mh', ['descricao', 'descricao_despesa', 'observacoes'])
     const rhDescricao = colunaOpcional('rateio_hold', 'rh', ['descricao_despesa', 'descricao'])
+    const mhCategoria = colunaOpcional('movimentos_holding', 'mh', ['categoria_nome'])
+    const rhCategoria = colunaOpcional('rateio_hold', 'rh', ['categoria_nome'])
+    const envioCategoria = colunaOpcional('envio_despesas', 'e', ['categoria_nome'])
     const mhValor = colunaOpcional('movimentos_holding', 'mh', ['valor_centavos', 'valor'])
     const rhValor = colunaOpcional('rateio_hold', 'rh', ['valor_rateado_centavos', 'valor_centavos', 'valor'])
     const mhFornecedor = colunaOpcional('movimentos_holding', 'mh', ['fornecedor_nome', 'fornecedor'])
@@ -636,51 +639,58 @@ financeiroRoutes.get('/dashboard/financeiro/movimentacoes', async (c) => {
       return c.json({ abastecimentos_pendentes: abastecimentosPendentes })
     }
     const [recibos, reembolsos, relatorios, abastecimentosPendentes, enviosCliente, notasCliente, movimentosHolding, sociosHold, holdings] = await Promise.all([
-      listar(db, `SELECT r.id, NULL AS numero_voo, r.data_emissao AS data, COALESCE(r.numero_documento_anexo, r.numero_recibo) AS numero_doc, r.descricao, r.valor, r.status, r.tipo_caixa, r.url_recibo, (SELECT json_group_array(json_object('nome', COALESCE(ra.nome_arquivo, 'Documento anexado'), 'url', '/api/financeiro/recibos/anexos/' || ra.id || '/arquivo')) FROM recibo_anexos ra WHERE ra.recibo_id = r.id) AS anexos_json, 'recibo' AS origem, COALESCE(cl.razao_social, hs.nome, r.nome_pagador, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM recibos r LEFT JOIN cliente cl ON cl.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN hold_socios hs ON hs.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN lancamentos l ON l.id = (SELECT l2.id FROM lancamentos l2 WHERE l2.origem_id = r.id AND l2.escopo_financeiro = 'FINANCEIRO' ORDER BY l2.criado_em DESC LIMIT 1) LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_emissao) DESC, r.id DESC LIMIT 1000`),
-      listar(db, `SELECT r.id, NULL AS numero_voo, r.criado_em AS data, NULL AS numero_doc, l.comprovante_url, 'Reembolso' AS descricao, r.valor_centavos, r.status, 'CLIENTE' AS tipo_caixa, 'reembolso' AS origem, COALESCE(cl.razao_social, hs.nome, r.cotista_id, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM reembolsos r LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id LEFT JOIN lancamentos l ON l.id = r.lancamento_origem_id LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.id = r.lancamento_origem_id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.criado_em) DESC, r.id DESC LIMIT 1000`),
-      listar(db, `SELECT r.id, r.numero_voo, r.data_inicio AS data, r.numero_relatorio AS numero_doc, CASE WHEN NULLIF(trim(COALESCE(r.pdf_path, '')), '') IS NOT NULL OR NULLIF(trim(COALESCE(r.pdf_url, '')), '') IS NOT NULL THEN COALESCE(NULLIF(trim(r.pdf_url), ''), '/api/financeiro/relatorios-despesa-viagem/' || r.id || '/pdf') END AS relatorio_pdf_url, 'Relatório de despesa de viagem' AS descricao, r.total_valor AS valor, r.status, 'CLIENTE' AS tipo_caixa, 'relatorio_despesa_viagem' AS origem, CASE WHEN r.socio_id IS NOT NULL THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente) ELSE COALESCE(NULLIF(cl.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), ca.codigo_cliente) END AS cotista_nome, r.aeronave_id, a.matricula_registro AS aeronave_matricula FROM relatorio_despesa_viagem r LEFT JOIN cliente cl ON cl.id = r.cliente_id LEFT JOIN holdings h ON h.id = r.cliente_id LEFT JOIN aeronave a ON a.id = r.aeronave_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = r.aeronave_id AND ((r.socio_id IS NOT NULL AND ca.socio_id = r.socio_id) OR (r.cliente_id IS NOT NULL AND (ca.cliente_id = r.cliente_id OR ca.id = r.cliente_id))) LEFT JOIN hold_socios hs ON hs.id = COALESCE(r.socio_id, ca.socio_id) LEFT JOIN holdings hs_holding ON hs_holding.id = hs.holding_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_inicio) DESC, r.id DESC LIMIT 1000`),
+      listar(db, `SELECT r.id, NULL AS numero_voo, r.data_emissao AS data, COALESCE(r.numero_documento_anexo, r.numero_recibo) AS numero_doc, r.descricao, r.valor, r.status, r.tipo_caixa, r.url_recibo, (SELECT json_group_array(json_object('nome', COALESCE(ra.nome_arquivo, 'Documento anexado'), 'url', '/api/financeiro/recibos/anexos/' || ra.id || '/arquivo')) FROM recibo_anexos ra WHERE ra.recibo_id = r.id) AS anexos_json, 'recibo' AS origem, l.categoria_nome AS categoria_nome, COALESCE(cl.razao_social, hs.nome, r.nome_pagador, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM recibos r LEFT JOIN cliente cl ON cl.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN hold_socios hs ON hs.id = r.pagador_id AND r.pagador_tipo = 'cotista_aeronave' LEFT JOIN lancamentos l ON l.id = (SELECT l2.id FROM lancamentos l2 WHERE l2.origem_id = r.id AND l2.escopo_financeiro = 'FINANCEIRO' ORDER BY l2.criado_em DESC LIMIT 1) LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_emissao) DESC, r.id DESC LIMIT 1000`),
+      listar(db, `SELECT r.id, NULL AS numero_voo, r.criado_em AS data, NULL AS numero_doc, l.comprovante_url, 'Reembolso' AS descricao, r.valor_centavos, r.status, 'CLIENTE' AS tipo_caixa, 'reembolso' AS origem, l.categoria_nome AS categoria_nome, COALESCE(cl.razao_social, hs.nome, r.cotista_id, 'Cotista não informado') AS cotista_nome, l.aeronave_id, a.matricula_registro AS aeronave_matricula FROM reembolsos r LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id LEFT JOIN cliente cl ON cl.id = ca.cliente_id LEFT JOIN hold_socios hs ON hs.id = ca.socio_id LEFT JOIN lancamentos l ON l.id = r.lancamento_origem_id LEFT JOIN aeronave a ON a.id = l.aeronave_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.id = r.lancamento_origem_id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.criado_em) DESC, r.id DESC LIMIT 1000`),
+      listar(db, `SELECT r.id, r.numero_voo, r.data_inicio AS data, r.numero_relatorio AS numero_doc, CASE WHEN NULLIF(trim(COALESCE(r.pdf_path, '')), '') IS NOT NULL OR NULLIF(trim(COALESCE(r.pdf_url, '')), '') IS NOT NULL THEN COALESCE(NULLIF(trim(r.pdf_url), ''), '/api/financeiro/relatorios-despesa-viagem/' || r.id || '/pdf') END AS relatorio_pdf_url, 'Relatório de despesa de viagem' AS descricao, r.total_valor AS valor, r.status, 'CLIENTE' AS tipo_caixa, 'relatorio_despesa_viagem' AS origem, (SELECT lx.categoria_nome FROM lancamentos lx WHERE lx.origem_id = r.id AND lx.escopo_financeiro = 'FINANCEIRO' ORDER BY lx.criado_em DESC LIMIT 1) AS categoria_nome, CASE WHEN r.socio_id IS NOT NULL THEN COALESCE(NULLIF(hs.nome, ''), ca.codigo_cliente) ELSE COALESCE(NULLIF(cl.razao_social, ''), NULLIF(h.nome, ''), NULLIF(hs_holding.nome, ''), ca.codigo_cliente) END AS cotista_nome, r.aeronave_id, a.matricula_registro AS aeronave_matricula FROM relatorio_despesa_viagem r LEFT JOIN cliente cl ON cl.id = r.cliente_id LEFT JOIN holdings h ON h.id = r.cliente_id LEFT JOIN aeronave a ON a.id = r.aeronave_id LEFT JOIN cotista_aeronave ca ON ca.aeronave_id = r.aeronave_id AND ((r.socio_id IS NOT NULL AND ca.socio_id = r.socio_id) OR (r.cliente_id IS NOT NULL AND (ca.cliente_id = r.cliente_id OR ca.id = r.cliente_id))) LEFT JOIN hold_socios hs ON hs.id = COALESCE(r.socio_id, ca.socio_id) LEFT JOIN holdings hs_holding ON hs_holding.id = hs.holding_id WHERE EXISTS (SELECT 1 FROM lancamentos l WHERE l.origem_id = r.id AND l.escopo_financeiro = 'FINANCEIRO') ORDER BY date(r.data_inicio) DESC, r.id DESC LIMIT 1000`),
       listar(db, consultaAbastecimentosPendentes),
-      listarTodos(db, `SELECT e.id, e.numero_voo, COALESCE(e.data_despesa,e.criado_em) AS data,
-      (SELECT COALESCE(NULLIF(rd.numero_nf,''),NULLIF(rd.numero_recibo,''),NULLIF(rd.numero_doc,''),NULLIF(rd.documento_numero,'')) FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' ORDER BY rd.id LIMIT 1) AS numero_doc,
-      (SELECT rd.url_nf FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' AND NULLIF(trim(rd.url_nf),'') IS NOT NULL ORDER BY rd.id LIMIT 1) AS url_nf,
-      (SELECT rd.url_recibo FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' AND NULLIF(trim(rd.url_recibo),'') IS NOT NULL ORDER BY rd.id LIMIT 1) AS url_recibo,
-      (SELECT rd.url_boleto FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' AND NULLIF(trim(rd.url_boleto),'') IS NOT NULL ORDER BY rd.id LIMIT 1) AS url_boleto,
-      (SELECT rd.url_demonstrativo FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' AND NULLIF(trim(rd.url_demonstrativo),'') IS NOT NULL ORDER BY rd.id LIMIT 1) AS url_demonstrativo,
-      (SELECT rd.url_doc FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO' AND NULLIF(trim(rd.url_doc),'') IS NOT NULL ORDER BY rd.id LIMIT 1) AS url_doc,
-      e.anexos_json,e.descricao,e.valor,e.status,'CLIENTE' AS tipo_caixa,'envio_despesa' AS origem,e.aeronave_id,ar.matricula_registro,
-      COALESCE(ff.nome_completo,e.fornecedor) AS fornecedor_nome,
-      COALESCE((SELECT group_concat(DISTINCT COALESCE(c2.razao_social,hs.nome,ca2.codigo_cliente))
-        FROM cotista_aeronave ca2 LEFT JOIN cliente c2 ON c2.id=ca2.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca2.socio_id
-        WHERE ca2.aeronave_id=e.aeronave_id AND (ca2.id=e.cotista_id OR
-          ca2.id IN (SELECT rd.cotista_id FROM rateio_despesas rd WHERE rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rd.status<>'CANCELADO')
-          OR ca2.id IN (SELECT json_extract(j.value,'$.cotista_id') FROM json_each(CASE WHEN json_valid(e.rateio_linhas_json) THEN e.rateio_linhas_json ELSE '[]' END) j)
-          OR ca2.id IN (SELECT value FROM json_each(CASE WHEN json_valid(e.cotista_ids) THEN e.cotista_ids ELSE '[]' END)))),cl.razao_social,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,
-      CASE WHEN e.email_enviado=1 THEN 'enviado' ELSE NULL END AS status_email
-    FROM envio_despesas e
-    LEFT JOIN aeronave ar ON ar.id=e.aeronave_id
-    LEFT JOIN cotista_aeronave ca ON ca.id=e.cotista_id
-    LEFT JOIN cliente cl ON cl.id=ca.cliente_id
-    LEFT JOIN fornecedores_favoritos ff ON ff.id=e.fornecedor_id
-    WHERE UPPER(COALESCE(e.tipo_caixa,e.tipo,''))='CLIENTE'
-      AND COALESCE(e.escopo_financeiro,'FINANCEIRO')='FINANCEIRO'
-      AND UPPER(COALESCE(e.status,'')) IN ('CONVERTIDO','CONCLUIDO')
-      AND NOT EXISTS(SELECT 1 FROM lancamentos l WHERE (l.id=e.lancamento_id OR (l.origem_tipo='ENVIO_DESPESA' AND l.origem_id=e.id)) AND l.abastecimentos_id IS NOT NULL)
-      AND NOT EXISTS(SELECT 1 FROM financeiro_vinculos fv WHERE fv.destino_id=e.id AND fv.destino_tipo='ENVIO_DESPESA' AND fv.origem_tipo IN ('RECIBO','RELATORIO_DESPESA_VIAGEM','ABASTECIMENTO','REEMBOLSO'))
-    ORDER BY date(COALESCE(e.data_despesa,e.criado_em)) DESC,e.id DESC,e.rowid DESC`),
-      listarTodos(db, `SELECT l.id,l.numero_voo,l.data_emissao AS data,COALESCE(l.numero_nf,l.numero_doc,l.numero_recibo) AS numero_doc,l.url_nf,l.url_recibo,l.url_boleto,l.url_demonstrativo,l.url_doc,l.comprovante_url,l.descricao,
- l.valor_centavos/100.0 AS valor,l.status,'CLIENTE' AS tipo_caixa,'nf_saida_cliente' AS origem,l.aeronave_id,ar.matricula_registro,
- l.fornecedor_nome,COALESCE((SELECT group_concat(DISTINCT COALESCE(cl.razao_social,hs.nome,ca.codigo_cliente)) FROM rateio_despesas rd JOIN cotista_aeronave ca ON ca.id=rd.cotista_id LEFT JOIN cliente cl ON cl.id=ca.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca.socio_id WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO'),'Cotista não informado') AS cotista_nome,
- CASE WHEN l.email_enviado_em IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email
- FROM lancamentos l LEFT JOIN aeronave ar ON ar.id=l.aeronave_id
- WHERE l.tipo_caixa='CLIENTE' AND l.fluxo='SAIDA' AND l.origem_tipo='NF_SAIDA' AND COALESCE(l.escopo_financeiro,'FINANCEIRO')='FINANCEIRO' AND l.status NOT IN ('CANCELADO','ESTORNO')
- AND EXISTS(SELECT 1 FROM rateio_despesas rd WHERE rd.lancamento_id=l.id AND rd.status<>'CANCELADO')
- AND NOT EXISTS(SELECT 1 FROM envio_despesas e WHERE e.lancamento_id=l.id OR e.id=l.origem_id)
- ORDER BY date(l.data_emissao) DESC,l.id DESC`),
+      listarTodos(db, `SELECT COALESCE(rd.id,e.id) AS id, e.numero_voo, COALESCE(e.data_despesa,e.criado_em) AS data,
+      COALESCE(NULLIF(rd.numero_nf,''),NULLIF(rd.numero_recibo,''),NULLIF(rd.numero_doc,''),NULLIF(rd.documento_numero,''),(SELECT COALESCE(NULLIF(rdx.numero_nf,''),NULLIF(rdx.numero_recibo,''),NULLIF(rdx.numero_doc,''),NULLIF(rdx.documento_numero,'')) FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' ORDER BY rdx.id LIMIT 1)) AS numero_doc,
+      COALESCE(rd.url_nf,(SELECT rdx.url_nf FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' AND NULLIF(trim(rdx.url_nf),'') IS NOT NULL ORDER BY rdx.id LIMIT 1)) AS url_nf,
+      COALESCE(rd.url_recibo,(SELECT rdx.url_recibo FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' AND NULLIF(trim(rdx.url_recibo),'') IS NOT NULL ORDER BY rdx.id LIMIT 1)) AS url_recibo,
+      COALESCE(rd.url_boleto,(SELECT rdx.url_boleto FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' AND NULLIF(trim(rdx.url_boleto),'') IS NOT NULL ORDER BY rdx.id LIMIT 1)) AS url_boleto,
+      COALESCE(rd.url_demonstrativo,(SELECT rdx.url_demonstrativo FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' AND NULLIF(trim(rdx.url_demonstrativo),'') IS NOT NULL ORDER BY rdx.id LIMIT 1)) AS url_demonstrativo,
+      COALESCE(rd.url_doc,(SELECT rdx.url_doc FROM rateio_despesas rdx WHERE rdx.lancamento_id=COALESCE(e.lancamento_id,e.id) AND rdx.status<>'CANCELADO' AND NULLIF(trim(rdx.url_doc),'') IS NOT NULL ORDER BY rdx.id LIMIT 1)) AS url_doc,
+      e.anexos_json,e.descricao,COALESCE(rd.valor_rateado_centavos/100.0,e.valor) AS valor,e.status,'CLIENTE' AS tipo_caixa,'envio_despesa' AS origem,
+      COALESCE(rd.aeronave_id,e.aeronave_id) AS aeronave_id,ar.matricula_registro AS aeronave_matricula,
+      COALESCE(ff.nome_completo,e.fornecedor) AS fornecedor_nome,COALESCE(rd.categoria_nome,${envioCategoria}) AS categoria_nome,
+      COALESCE(cl2.razao_social,hs2.nome,ca2.codigo_cliente,cl.razao_social,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,
+      rd.cotista_id AS cotista_id,CASE WHEN e.email_enviado=1 THEN 'enviado' ELSE NULL END AS status_email
+      FROM envio_despesas e
+      LEFT JOIN rateio_despesas rd ON rd.lancamento_id=COALESCE(e.lancamento_id,e.id) AND UPPER(COALESCE(rd.status,''))<>'CANCELADO'
+      LEFT JOIN aeronave ar ON ar.id=COALESCE(rd.aeronave_id,e.aeronave_id)
+      LEFT JOIN cotista_aeronave ca ON ca.id=e.cotista_id
+      LEFT JOIN cliente cl ON cl.id=ca.cliente_id
+      LEFT JOIN cotista_aeronave ca2 ON ca2.id=rd.cotista_id
+      LEFT JOIN cliente cl2 ON cl2.id=ca2.cliente_id
+      LEFT JOIN hold_socios hs2 ON hs2.id=ca2.socio_id
+      LEFT JOIN fornecedores_favoritos ff ON ff.id=e.fornecedor_id
+      WHERE UPPER(COALESCE(e.tipo_caixa,e.tipo,''))='CLIENTE'
+        AND COALESCE(e.escopo_financeiro,'FINANCEIRO')='FINANCEIRO'
+        AND UPPER(COALESCE(e.status,'')) IN ('CONVERTIDO','CONCLUIDO')
+        AND NOT EXISTS(SELECT 1 FROM lancamentos l WHERE (l.id=e.lancamento_id OR (l.origem_tipo='ENVIO_DESPESA' AND l.origem_id=e.id)) AND l.abastecimentos_id IS NOT NULL)
+        AND NOT EXISTS(SELECT 1 FROM financeiro_vinculos fv WHERE fv.destino_id=e.id AND fv.destino_tipo='ENVIO_DESPESA' AND fv.origem_tipo IN ('RECIBO','RELATORIO_DESPESA_VIAGEM','ABASTECIMENTO','REEMBOLSO'))
+      ORDER BY date(COALESCE(e.data_despesa,e.criado_em)) DESC,e.id DESC,e.rowid DESC,rd.id`),
+      listarTodos(db, `SELECT rd.id AS id,l.id AS lancamento_id,l.numero_voo,l.data_emissao AS data,
+      COALESCE(rd.numero_nf,rd.numero_doc,rd.numero_recibo,rd.documento_numero,l.numero_nf,l.numero_doc,l.numero_recibo) AS numero_doc,
+      COALESCE(rd.url_nf,l.url_nf) AS url_nf,COALESCE(rd.url_recibo,l.url_recibo) AS url_recibo,
+      COALESCE(rd.url_boleto,l.url_boleto) AS url_boleto,COALESCE(rd.url_demonstrativo,l.url_demonstrativo) AS url_demonstrativo,
+      COALESCE(rd.url_doc,l.url_doc,l.comprovante_url) AS url_doc,l.descricao,rd.valor_rateado_centavos/100.0 AS valor,
+      rd.status,'CLIENTE' AS tipo_caixa,'nf_saida_cliente' AS origem,COALESCE(rd.aeronave_id,l.aeronave_id) AS aeronave_id,
+      ar.matricula_registro AS aeronave_matricula,l.fornecedor_nome,rd.categoria_nome AS categoria_nome,
+      COALESCE(cl.razao_social,hs.nome,ca.codigo_cliente,'Cotista não informado') AS cotista_nome,rd.cotista_id AS cotista_id,
+      CASE WHEN l.email_enviado_em IS NOT NULL THEN 'enviado' ELSE NULL END AS status_email
+      FROM lancamentos l JOIN rateio_despesas rd ON rd.lancamento_id=l.id AND UPPER(COALESCE(rd.status,''))<>'CANCELADO'
+      LEFT JOIN cotista_aeronave ca ON ca.id=rd.cotista_id LEFT JOIN cliente cl ON cl.id=ca.cliente_id
+      LEFT JOIN hold_socios hs ON hs.id=ca.socio_id LEFT JOIN aeronave ar ON ar.id=COALESCE(rd.aeronave_id,l.aeronave_id)
+      WHERE l.tipo_caixa='CLIENTE' AND l.fluxo='SAIDA' AND l.origem_tipo='NF_SAIDA' AND COALESCE(l.escopo_financeiro,'FINANCEIRO')='FINANCEIRO' AND l.status NOT IN ('CANCELADO','ESTORNO')
+      AND NOT EXISTS(SELECT 1 FROM envio_despesas e WHERE e.lancamento_id=l.id OR e.id=l.origem_id)
+      ORDER BY date(l.data_emissao) DESC,l.id DESC,rd.id`),
       listar(db, `SELECT mh.id, COALESCE(${rhNumeroVoo}, ${mhNumeroVoo}) AS numero_voo,
         COALESCE(${rhData}, ${mhData}) AS data,
         COALESCE(${rhNumeroDoc}, ${mhNumeroDoc}) AS numero_doc,
         COALESCE(${rhUrlDoc}, ${mhUrlDoc}) AS url_doc,
         COALESCE(${rhDescricao}, ${mhDescricao}) AS descricao,
+        COALESCE(${rhCategoria}, ${mhCategoria}) AS categoria_nome,
         COALESCE(${rhValor}, ${mhValor}) / 100.0 AS valor,
         COALESCE(rh.status, mh.status) AS status, 'HOLDING' AS tipo_caixa, 'movimento_holding' AS origem,
         COALESCE(rh.aeronave_id, mh.aeronave_id) AS aeronave_id, ar.matricula_registro AS aeronave_matricula,

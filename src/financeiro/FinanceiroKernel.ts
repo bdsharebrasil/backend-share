@@ -2142,7 +2142,6 @@ export async function createReimbursement(
       'lancamento_origem_obrigatorio',
     )
   }
-  const origem = await db.prepare('SELECT * FROM lancamentos WHERE id = ? LIMIT 1').bind(originalId).first<Row>()
 
   const existing = await db
     .prepare(
@@ -2164,6 +2163,7 @@ async function prepararReembolso(
   db: Database, schema: SchemaCache, command: Row, userId: string | null,
   originalId: string, escopo: EscopoFinanceiro, correcao?: RateioReclassificado,
 ) {
+  const origem = await db.prepare('SELECT * FROM lancamentos WHERE id = ? LIMIT 1').bind(originalId).first<Row>()
   const amount = asPositiveCents(command.valor_centavos)
   const rawLines = allocationLines(command)
   const totalDespesa = optionalCents(command.valor_total_despesa_centavos)
@@ -2785,8 +2785,6 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       const rid = text(allocation.rateio_id)
       const cents = asPositiveCents(allocation.valor_centavos)
       if (!allowed.has(rid)) throw new FinanceError('Rateio não pertence à conta a receber', 'rateio_fora_da_conta')
-      const next = (existingByRateio.get(rid) || 0) + (distributed.get(rid) || 0) + cents
-      if (next > (allowed.get(rid) || 0)) throw new FinanceError('Pagamento excede o valor esperado do rateio', 'rateio_excedido')
       distributed.set(rid, (distributed.get(rid) || 0) + cents)
       statements.push(registrarParcela(db, tabelaRateio, { id: id(), rateio_id: rid, conta_receber_id: receivableId, tipo_pagador: payment.tipo_pagador, pagador_cotista_id: payment.pagador_cotista_id || null, pagador_holding_id: payment.pagador_holding_id || null, valor_centavos: cents, data_pagamento: date, conta_bancaria_id: bank, comprovante_url: nullableText(payment.comprovante_url), forma_pagamento: nullableText(payment.forma_pagamento), observacoes: nullableText(payment.observacoes), status: 'CONFIRMADO', idempotency_key: `${paymentKey}:${rid}`, criado_por: userId }))
     }
@@ -2839,7 +2837,9 @@ export async function settleReceivable(db: Database, receivableId: string, body:
     }, 'id = ?', [rid]))
   }
   if (shareId) {
-    const allPaid = (rateios.results || []).every(r => (existingByRateio.get(String(r.id)) || 0) + (distributed.get(String(r.id)) || 0) >= Number(r.valor_rateado_centavos))
+    const totalDevido = (rateios.results || []).reduce((sum, r) => sum + Number(r.valor_rateado_centavos || 0), 0)
+    const totalPago = (rateios.results || []).reduce((sum, r) => sum + (existingByRateio.get(String(r.id)) || 0) + (distributed.get(String(r.id)) || 0), 0)
+    const allPaid = totalPago >= totalDevido
     if (novoStatusConta === 'RECEBIDO' || isShareRevenue) statements.push(updateStatement(db, schema, 'lancamentos', {
       ...(novoStatusConta === 'RECEBIDO' ? {
         status: reimbursement ? 'REEMBOLSADO' : 'RECEBIDO',
@@ -2871,7 +2871,9 @@ export async function settleReceivable(db: Database, receivableId: string, body:
     }
   }
   if (movimentoHoldingId) {
-    const allPaid = (rateios.results || []).every(r => (existingByRateio.get(String(r.id)) || 0) + (distributed.get(String(r.id)) || 0) >= Number(r.valor_rateado_centavos))
+    const totalDevido = (rateios.results || []).reduce((sum, r) => sum + Number(r.valor_rateado_centavos || 0), 0)
+    const totalPago = (rateios.results || []).reduce((sum, r) => sum + (existingByRateio.get(String(r.id)) || 0) + (distributed.get(String(r.id)) || 0), 0)
+    const allPaid = totalPago >= totalDevido
     const movementColumns = schema.get('movimentos_holding')
     statements.push(updateStatement(db, schema, 'movimentos_holding', {
       status: allPaid ? 'PAGO' : 'EM_ABERTO',
@@ -4746,17 +4748,24 @@ export async function settleCotista(
   }
   const rows = context.rateios as Row[]
   const schema = await loadSchema(db)
+  let totalRateadoGrupo = rows.reduce((sum, row) => sum + Number(row.valor_rateado_centavos || 0), 0)
+  let totalPagoGrupo = rows.reduce((sum, row) => sum + Number(row.valor_pago_real_centavos || 0), 0)
   // A baixa individual também precisa validar o grupo completo, não somente
   // o saldo da parcela selecionada. Impede pagar duas vezes uma despesa cujo
   // rateio legado atribuiu 100% do valor a cada participante.
-  if ((lancamentoId || movimentoId) && !cardContext) {
+  if (lancamentoId || movimentoId) {
     const pai = movimentoId
       ? await db.prepare('SELECT valor_centavos FROM movimentos_holding WHERE id = ?').bind(movimentoId).first<Row>()
       : await db.prepare('SELECT valor_centavos FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
     const coluna = movimentoId ? holdingMovementColumn(schema) : 'lancamento_id'
-    const totalRateado = await db.prepare(`SELECT SUM(valor_rateado_centavos) AS total, COUNT(*) AS quantidade
-      FROM ${tabela} WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO'`).bind(movimentoId ?? lancamentoId).first<Row>()
-    if (pai && Number(totalRateado?.quantidade || 0) > 0 && Number(totalRateado?.total) !== Number(pai.valor_centavos)) {
+    const totalRateado = await db.prepare(`SELECT SUM(valor_rateado_centavos) AS total, COUNT(*) AS quantidade,
+      SUM(COALESCE(valor_pago_real_centavos, 0)) AS pago FROM ${tabela}
+      WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO'`).bind(movimentoId ?? lancamentoId).first<Row>()
+    if (Number(totalRateado?.quantidade || 0) > 0) {
+      totalRateadoGrupo = Number(totalRateado?.total || 0)
+      totalPagoGrupo = Number(totalRateado?.pago || 0)
+    }
+    if (!cardContext && pai && Number(totalRateado?.quantidade || 0) > 0 && Number(totalRateado?.total) !== Number(pai.valor_centavos)) {
       throw new FinanceError('A soma das parcelas diverge do valor da despesa. Concilie o rateio antes de registrar a baixa.', 'rateio_total_divergente', 409)
     }
   }
@@ -4766,6 +4775,7 @@ export async function settleCotista(
   }
   const paymentKeys = new Set<string>()
   const novosPagamentos: Array<{ pagamento: RealPayment; chave: string; rateios: Array<{ rateio_id: string; valor_centavos: number }> }> = []
+  let novoTotalGrupo = 0
   for (const p of payments) {
     const requestKey = nullableText(p.idempotency_key)
     if (!requestKey) throw new FinanceError('Identificador do pagamento obrigatório', 'idempotency_key_obrigatoria')
@@ -4800,6 +4810,10 @@ export async function settleCotista(
       }
       continue
     }
+    novoTotalGrupo += amount
+    if (totalPagoGrupo + novoTotalGrupo > totalRateadoGrupo) {
+      throw new FinanceError('Pagamento excede o valor total da despesa', 'despesa_excedida')
+    }
     novosPagamentos.push({ pagamento: p, chave: requestKey, rateios })
   }
   if (!novosPagamentos.length) {
@@ -4824,7 +4838,6 @@ export async function settleCotista(
       const r = rows.find(r => r.id === a.rateio_id)!
       if (['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO'].includes(upper(r.status))) throw new FinanceError('Rateio já liquidado ou cancelado', 'rateio_ja_liquidado', 409)
       const next = (valoresAtualizados.get(String(r.id)) || 0) + a.valor_centavos
-      if (next > Number(r.valor_rateado_centavos)) throw new FinanceError('Pagamento excede o saldo do rateio', 'rateio_excedido')
       valoresAtualizados.set(String(r.id), next)
       datasAtualizadas.set(String(r.id), String(p.data_pagamento))
       if (!rateiosComAnterior.has(String(r.id))) {
@@ -4839,7 +4852,7 @@ export async function settleCotista(
         status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${r.id}`, criado_por: userId,
       }))
       statements.push(updateStatement(db, schema, tabela, {
-        valor_pago_real_centavos: next, status: next === Number(r.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
+        valor_pago_real_centavos: next, status: next >= Number(r.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
         data_pagamento: p.data_pagamento,
         ...(schema.get(tabela)?.has('url_doc') && p.comprovante_url && !r.url_doc ? { url_doc: p.comprovante_url } : {}),
         pago_por: p.pagador_cotista_id, pago_diretamente: 1, registrado_por: registradoPor, atualizado_em: new Date().toISOString(),
@@ -4849,30 +4862,33 @@ export async function settleCotista(
   const dataPagamentoGrupo = [...datasAtualizadas.values()].filter((data): data is string => Boolean(data)).sort().pop() ?? null
   const lancamentoTemRegistro = Boolean(schema.get('lancamentos')?.has('registrado_por'))
   const movimentoTemRegistro = Boolean(schema.get('movimentos_holding')?.has('registrado_por'))
-  // Parent is paid only when EVERY active allocation is settled (including allocations outside the selection).
-  if (lancamentoId) statements.push(db.prepare(`UPDATE lancamentos SET status = CASE WHEN NOT EXISTS (
-      SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'
-        AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0)) THEN 'PAGO' ELSE 'EM_ABERTO' END,
-    data_pagamento = CASE WHEN NOT EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO' AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0)) THEN ? ELSE NULL END,
+  // O pagamento pode ficar registrado na cota do pagador; o pai é liquidado
+  // quando a soma paga cobre o total do grupo, não apenas quando cada cota individual fecha.
+  if (lancamentoId) statements.push(db.prepare(`UPDATE lancamentos SET status = CASE WHEN
+      (SELECT COALESCE(SUM(valor_pago_real_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') >=
+      (SELECT COALESCE(SUM(valor_rateado_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')
+      AND EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') THEN 'PAGO' ELSE 'EM_ABERTO' END,
+    data_pagamento = CASE WHEN (SELECT COALESCE(SUM(valor_pago_real_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') >=
+      (SELECT COALESCE(SUM(valor_rateado_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')
+      AND EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') THEN ? ELSE NULL END,
     pago_diretamente = 1${lancamentoTemRegistro ? ', registrado_por = ?' : ''}, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(
-      lancamentoId, lancamentoId, dataPagamentoGrupo, ...(lancamentoTemRegistro ? [registradoPor] : []), lancamentoId))
+      lancamentoId, lancamentoId, lancamentoId, lancamentoId, lancamentoId, lancamentoId, dataPagamentoGrupo, ...(lancamentoTemRegistro ? [registradoPor] : []), lancamentoId))
   if (envioLancamentoId) statements.push(db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
     WHERE ${envioId ? 'id = ?' : 'lancamento_id = ?'} AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')
       AND EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')
-      AND NOT EXISTS (SELECT 1 FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'
-        AND COALESCE(valor_pago_real_centavos, 0) < COALESCE(valor_rateado_centavos, 0))`)
-      .bind(envioId ?? envioLancamentoId, envioLancamentoId, envioLancamentoId))
+      AND (SELECT COALESCE(SUM(valor_pago_real_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') >=
+        (SELECT COALESCE(SUM(valor_rateado_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')`)
+      .bind(envioId ?? envioLancamentoId, envioLancamentoId, envioLancamentoId, envioLancamentoId))
   if (movimentoId) {
     const column = holdingMovementColumn(schema)
     const quitado = `SELECT id FROM movimentos_holding WHERE id = ? AND status = 'PAGO' AND pago_diretamente = 1`
     statements.push(
       db.prepare(`UPDATE movimentos_holding SET status = 'PAGO', data_pagamento = ?, pago_diretamente = 1,
         conta_bancaria_id = NULL${movimentoTemRegistro ? ', registrado_por = ?' : ''}, atualizado_em = CURRENT_TIMESTAMP
-        WHERE id = ? AND NOT EXISTS (SELECT 1 FROM rateio_hold WHERE ${column} = ?
-          AND UPPER(COALESCE(status, '')) <> 'CANCELADO'
-          AND COALESCE(valor_rateado_centavos, 0) > 0
-          AND (COALESCE(pago_diretamente, 0) <> 1 OR valor_rateado_centavos > COALESCE(valor_pago_real_centavos, 0)))`)
-        .bind(dataPagamentoGrupo, ...(movimentoTemRegistro ? [registradoPor] : []), movimentoId, movimentoId),
+        WHERE id = ? AND EXISTS (SELECT 1 FROM rateio_hold WHERE ${column} = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO')
+          AND (SELECT COALESCE(SUM(valor_pago_real_centavos), 0) FROM rateio_hold WHERE ${column} = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO') >=
+              (SELECT COALESCE(SUM(valor_rateado_centavos), 0) FROM rateio_hold WHERE ${column} = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO')`)
+        .bind(dataPagamentoGrupo, ...(movimentoTemRegistro ? [registradoPor] : []), movimentoId, movimentoId, movimentoId, movimentoId),
       db.prepare(`UPDATE contas_apagar SET status = 'PAGO', data_pagamento = ?, banco_pagamento = NULL, atualizado_em = CURRENT_TIMESTAMP
         WHERE movimentos_id IN (${quitado}) AND UPPER(COALESCE(status, '')) NOT IN ('PAGO', 'CANCELADO')`)
         .bind(dataPagamentoGrupo, movimentoId),

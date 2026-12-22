@@ -11,7 +11,8 @@ test("movimentações financeiras não misturam abastecimentos operacionais aind
   const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
   const route = source.slice(inicio, fim);
 
-  assert.match(grouping, /const numeroVooInformado = String\(row\.numero_voo \|\| ''\)/);
+  assert.match(grouping, /const numeroOriginal = String\(row\.numero_voo \|\| ''\)/);
+  assert.match(grouping, /const mesNoNumero = numeroOriginal\.match/);
   assert.match(grouping, /const vooKey = numeroVooInformado \? `voo:\$\{numeroVooInformado\}` : `sem-voo:\$\{periodo\}`/);
   assert.doesNotMatch(grouping, /if \(!numeroVoo\) continue/);
   assert.doesNotMatch(route, /'abastecimento' AS origem/);
@@ -81,4 +82,28 @@ test("movimentações separam aeronaves dentro da pasta do mesmo cotista", () =>
     ["V1", "V2"],
     ["V1"],
   ]);
+});
+
+test("competência mensal em numero_voo é normalizada e não duplica o mês", () => {
+  const pastas = agruparMovimentacoesFinanceiras([
+    { cotista_nome: "ESTANCIA BAHIA LTDA", aeronave_id: "pt-ojg", aeronave_matricula: "PT-OJG", numero_voo: "10/2026", data: "2026-10-15", valor: 10, categoria_nome: "Taxas" },
+    { cotista_nome: "ESTANCIA BAHIA LTDA", aeronave_id: "pt-ojg", aeronave_matricula: "PT-OJG", numero_voo: "2026-10", data: "2026-10-01", valor: 20, categoria_nome: "Taxas" },
+  ], () => "cliente");
+
+  assert.equal(pastas[0].aeronaves[0].voos.length, 1);
+  assert.equal(pastas[0].aeronaves[0].voos[0].periodo, "10/2026");
+  assert.equal(pastas[0].aeronaves[0].voos[0].despesas.length, 2);
+  assert.deepEqual(pastas[0].aeronaves[0].voos[0].despesas.map((despesa) => despesa.categoria_nome), ["Taxas", "Taxas"]);
+});
+
+test("consulta de movimentações retorna categoria e aeronave por rateio/cotista", () => {
+  const inicio = source.indexOf("financeiroRoutes.get('/dashboard/financeiro/movimentacoes'");
+  const fim = source.indexOf("financeiroRoutes.post('/lancamentos/despesa'", inicio);
+  const route = source.slice(inicio, fim);
+
+  assert.match(route, /LEFT JOIN rateio_despesas rd ON rd\.lancamento_id=COALESCE\(e\.lancamento_id,e\.id\)/);
+  assert.match(route, /COALESCE\(rd\.categoria_nome,\$\{envioCategoria\}\) AS categoria_nome/);
+  assert.match(route, /COALESCE\(cl2\.razao_social,hs2\.nome,ca2\.codigo_cliente/);
+  assert.match(route, /rd\.valor_rateado_centavos\/100\.0 AS valor/);
+  assert.match(route, /COALESCE\(\$\{rhCategoria\}, \$\{mhCategoria\}\) AS categoria_nome/);
 });
