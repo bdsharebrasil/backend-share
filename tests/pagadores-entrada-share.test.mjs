@@ -2,6 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { DatabaseSync } from 'node:sqlite';
+import { usuarioPodeAcessarCaixaShare } from '../src/financeiro/access.ts';
+
+test('Caixa Share aceita os perfis autorizados a registrar baixas de entrada', async () => {
+ const papeisPermitidos=['financeiro','financeiro_master','financeiromaster','admin','administrador','gestor_master','gestormaster'];
+ for (const papel of papeisPermitidos) {
+  const db={prepare(sql){return {bind(userId){return {async first(){return userId==='user-1'&&sql.includes(`'${papel}'`)?{ok:1}:null}}}}}};
+  assert.equal(await usuarioPodeAcessarCaixaShare(db,'user-1'),true,papel);
+ }
+});
+
 test('busca nominal inclui clientes e sócios mesmo sem cotista cadastrado e exige acesso Caixa Share',async()=>{
  const source=await readFile(new URL('../src/financeiroRoutes.ts',import.meta.url),'utf8');
  const trecho=source.split("financeiroRoutes.get('/share/pagadores-entrada'")[1].split("financeiroRoutes.get('/lancamentos/opcoes'")[0];
