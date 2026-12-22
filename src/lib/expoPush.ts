@@ -21,6 +21,16 @@ type ExpoTicket = {
   details?: { error?: string }
 }
 
+async function pushTokensTableExists(db: D1Database): Promise<boolean> {
+  const row = await db.prepare(`
+    SELECT 1 AS presente
+    FROM sqlite_master
+    WHERE type = 'table' AND name = 'notificacoes_push_tokens'
+    LIMIT 1
+  `).first<{ presente: number }>()
+  return Boolean(row?.presente)
+}
+
 export function isValidExpoPushToken(value: unknown): value is string {
   return typeof value === 'string' && value.length <= MAX_TOKEN_LENGTH && EXPO_TOKEN_RE.test(value.trim())
 }
@@ -35,6 +45,7 @@ export async function upsertPushToken(
   userId: string,
   input: { token: string; plataforma: PushPlatform; appId: string; deviceId?: string | null },
 ): Promise<void> {
+  if (!await pushTokensTableExists(db)) return
   await db.prepare(`
     INSERT INTO notificacoes_push_tokens
       (id, user_id, token, plataforma, app_id, device_id, ativo, ultimo_uso_em, criado_em, atualizado_em)
@@ -51,6 +62,7 @@ export async function upsertPushToken(
 }
 
 export async function deactivatePushToken(db: D1Database, userId: string, token: string): Promise<void> {
+  if (!await pushTokensTableExists(db)) return
   await db.prepare('UPDATE notificacoes_push_tokens SET ativo = 0, atualizado_em = CURRENT_TIMESTAMP WHERE user_id = ? AND token = ?')
     .bind(userId, token).run()
 }
@@ -85,6 +97,7 @@ async function sendBatch(db: D1Database, tokens: StoredPushToken[], message: Pus
 export async function sendPushToUsers(db: D1Database, userIds: string[], message: PushMessage): Promise<void> {
   const uniqueUserIds = [...new Set(userIds.filter(Boolean))]
   if (!uniqueUserIds.length) return
+  if (!await pushTokensTableExists(db)) return
   const placeholders = uniqueUserIds.map(() => '?').join(',')
   const result = await db.prepare(`SELECT id, token FROM notificacoes_push_tokens WHERE ativo = 1 AND user_id IN (${placeholders})`)
     .bind(...uniqueUserIds).all<StoredPushToken>()
