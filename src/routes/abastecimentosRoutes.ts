@@ -2,6 +2,7 @@ import { Context, Hono } from 'hono'
 import { extractSupabaseUserId, requireShareInternal } from '../lib/auth'
 import { validateWorkerSchema } from '../lib/schema'
 import { getShareBrasilObject, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from '../lib/storage'
+import { encontrarAbastecimentoDuplicado } from '../abastecimentos/duplicidade'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -160,7 +161,21 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
     WHERE ${conditions.join(' AND ')}
     ORDER BY date(a.data) DESC, a.id DESC`
   const result = await db.prepare(query).bind(...binds).all()
-  return c.json({ abastecimentos: result.results, resumo_mensal: [] })
+  const duplicacoes = await db.prepare(`
+    WITH grupos AS (
+      SELECT substr(a.data, 1, 7) AS mes, a.cliente_id, a.socio_id,
+        COALESCE(NULLIF(TRIM(a.numero_nf), ''), '') AS numero_nf,
+        COALESCE(NULLIF(TRIM(a.numero_comanda), ''), '') AS numero_comanda,
+        a.litros, a.valor_total, COUNT(*) AS quantidade
+      FROM abastecimentos a
+      GROUP BY mes, a.cliente_id, a.socio_id, numero_nf, numero_comanda, a.litros, a.valor_total
+      HAVING COUNT(*) > 1
+    )
+    SELECT mes, SUM(quantidade) AS registros_duplicados,
+      SUM(quantidade - 1) AS excedentes_duplicados, COUNT(*) AS grupos_duplicados
+    FROM grupos GROUP BY mes ORDER BY mes DESC
+  `).all()
+  return c.json({ abastecimentos: result.results, resumo_mensal: duplicacoes.results || [] })
 })
 
 abastecimentosRoutes.post('/api/interno/abastecimentos', async c => {
@@ -175,7 +190,17 @@ abastecimentosRoutes.post('/api/interno/abastecimentos', async c => {
   const id = crypto.randomUUID()
   const desconto = numero(body.desconto)
   const valorTotal = Math.max(0, numero(body.valor_total) || litros * valorUnitario - desconto)
-  await db.prepare(`INSERT INTO abastecimentos (id, cliente_id, socio_id, aeronave_id, data, tipo_combustivel, trecho, local, numero_comanda, numero_nf, litros, valor_unitario, valor_total, desconto, fornecedor_id, status, observacao, criado_por, lancamento_diario_id, voo_emprestado, numero_voo, prazo_envio_cliente, rateio_entre_cotistas) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, texto(body.cliente_id), texto(body.socio_id), body.aeronave_id, body.data, texto(body.tipo_combustivel), texto(body.trecho), local, texto(body.numero_comanda), texto(body.numero_nf), litros, valorUnitario, valorTotal, desconto, texto(body.fornecedor_id), texto(body.status) || 'pendente', texto(body.observacao), extractSupabaseUserId(c), texto(body.lancamento_diario_id), booleano(body.voo_emprestado) ? 1 : 0, texto(body.numero_voo), texto(body.prazo_envio_cliente), booleano(body.rateio_entre_cotistas) ? 1 : 0).run()
+  const duplicata = await encontrarAbastecimentoDuplicado(db, { cliente_id: body.cliente_id, socio_id: body.socio_id, data: body.data, numero_nf: body.numero_nf, numero_comanda: body.numero_comanda, litros, valor_total: valorTotal })
+  if (duplicata) return c.json({ error: 'abastecimento_duplicado', code: 'abastecimento_duplicado', duplicata_id: duplicata.id }, 409)
+  try {
+    await db.prepare(`INSERT INTO abastecimentos (id, cliente_id, socio_id, aeronave_id, data, tipo_combustivel, trecho, local, numero_comanda, numero_nf, litros, valor_unitario, valor_total, desconto, fornecedor_id, status, observacao, criado_por, lancamento_diario_id, voo_emprestado, numero_voo, prazo_envio_cliente, rateio_entre_cotistas) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(id, texto(body.cliente_id), texto(body.socio_id), body.aeronave_id, body.data, texto(body.tipo_combustivel), texto(body.trecho), local, texto(body.numero_comanda), texto(body.numero_nf), litros, valorUnitario, valorTotal, desconto, texto(body.fornecedor_id), texto(body.status) || 'pendente', texto(body.observacao), extractSupabaseUserId(c), texto(body.lancamento_diario_id), booleano(body.voo_emprestado) ? 1 : 0, texto(body.numero_voo), texto(body.prazo_envio_cliente), booleano(body.rateio_entre_cotistas) ? 1 : 0).run()
+  } catch (error) {
+    if (String((error as Error)?.message || '').includes('ABASTECIMENTO_DUPLICADO')) {
+      const atual = await encontrarAbastecimentoDuplicado(db, { cliente_id: body.cliente_id, socio_id: body.socio_id, data: body.data, numero_nf: body.numero_nf, numero_comanda: body.numero_comanda, litros, valor_total: valorTotal })
+      return c.json({ error: 'abastecimento_duplicado', code: 'abastecimento_duplicado', duplicata_id: atual?.id || null }, 409)
+    }
+    throw error
+  }
   return c.json({ id, success: true }, 201)
 })
 
