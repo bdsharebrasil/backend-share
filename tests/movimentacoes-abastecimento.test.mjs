@@ -72,6 +72,7 @@ test("movimentações separam aeronaves dentro da pasta do mesmo cotista", () =>
 
   assert.equal(pastas.length, 1);
   assert.equal(pastas[0].quantidade, 3);
+  assert.equal(pastas[0].voos.length, 3, "mantém a lista de voos esperada pelas telas existentes");
   assert.deepEqual(pastas[0].aeronaves.map(({ aeronave_id, quantidade }) => [aeronave_id, quantidade]), [
     ["air-550", 2],
     ["air-pa31", 1],

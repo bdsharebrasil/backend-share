@@ -80,11 +80,15 @@ export function agruparMovimentacoesFinanceiras(
     pasta.quantidade += 1
   }
 
-  return [...pastas.values()].map((pasta) => ({
-    ...pasta,
-    aeronaves: [...pasta.aeronaves.values()].map((aeronave) => ({
+  return [...pastas.values()].map((pasta) => {
+    const aeronaves = [...pasta.aeronaves.values()].map((aeronave) => ({
       ...aeronave,
       voos: [...aeronave.voos.values()],
-    })),
-  }))
+    }))
+    return {
+      ...pasta,
+      aeronaves,
+      voos: aeronaves.flatMap((aeronave) => aeronave.voos),
+    }
+  })
 }
