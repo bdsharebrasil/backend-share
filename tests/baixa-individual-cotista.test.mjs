@@ -221,12 +221,14 @@ test('aceita débito automático no pagamento ao fornecedor e no recebimento do 
 
 test('mantém a despesa original quando a reclassificação falha ou o usuário não acessa o caixa Share', async () => {
   const db = bancoReembolso();
+  const dbSemAcesso = bancoReembolso();
+  dbSemAcesso.sqlite.prepare("DELETE FROM usuarios_funcoes WHERE user_id = 'usuario'").run();
   const app = new Hono();
   app.use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); });
   app.route('/api/financeiro', financeiroRoutes);
   const resposta = await app.request('/api/financeiro/cotista/lancamentos/l/baixa-share', {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(baixaFornecedor),
-  }, { SHARE_DB: db });
+  }, { SHARE_DB: dbSemAcesso });
   assert.equal(resposta.status, 403);
   await assert.rejects(reclassificarPagamentoDiretoShare(db, 'l', { ...baixaFornecedor, conta_bancaria_id: 'holding' }, 'usuario'),
     { code: 'conta_bancaria_share_invalida' });

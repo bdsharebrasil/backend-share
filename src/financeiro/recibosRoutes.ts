@@ -454,7 +454,7 @@ recibosRoutes.get('/recibos/opcoes', async (c) => {
       FROM holdings h JOIN hold_socios hs ON hs.holding_id = h.id
       JOIN cotista_aeronave ca ON ca.socio_id = hs.id
      WHERE h.ativo = 1 GROUP BY h.id, h.nome, ca.aeronave_id ORDER BY h.nome, ca.aeronave_id`),
-    read("SELECT id, nome_completo, nome_exibicao, cpf, 'user_profiles' AS origem FROM user_profiles ORDER BY nome_completo"),
+    read("SELECT id, nome_completo, nome_exibicao, cpf, tipo_user, 'user_profiles' AS origem FROM user_profiles ORDER BY nome_completo"),
     read("SELECT id, nome_completo, cpf, 'tripulacao_freelancer' AS origem FROM tripulacao_freelancer WHERE lower(COALESCE(status, 'ativo')) = 'ativo' ORDER BY nome_completo"),
     read('SELECT id, matricula_registro, fabricante, modelo FROM aeronave ORDER BY matricula_registro'),
     read(`SELECT ca.id, ca.aeronave_id, ca.cliente_id, ca.socio_id, ca.codigo_cliente, ca.percentual_sociedade,
