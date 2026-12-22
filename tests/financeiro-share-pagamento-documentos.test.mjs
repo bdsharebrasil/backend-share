@@ -119,6 +119,27 @@ test('baixa de relatório corrige o vínculo legado da conta para a entrada Shar
   } finally { sql.close(); }
 });
 
+test('recibo de receita Share sem rateio baixa direto com cotista e grava o usuário autenticado', async () => {
+  const { sql, db } = fixture();
+  sql.exec(`
+    UPDATE lancamentos SET tipo_caixa = 'SHARE', fluxo = 'RECEITA', status = 'EM_ABERTO', valor_centavos = 50000,
+      reembolsavel = 0, origem_tipo = 'RECIBO_SAIDA', origem_id = 'recibo-1', grupo_categoria = 'RECEITAS OPERACIONAIS',
+      categoria_nome = 'ADM SHARE - RECIBO' WHERE id = 'despesa';
+    UPDATE contas_areceber SET lancamentos_id = 'despesa', valor_centavos = 50000, status = 'EM_ABERTO',
+      origem_tipo = 'RECIBO_SAIDA', origem_id = 'recibo-1', cotista_id = 'cotista-1' WHERE id = 'recebimento-cliente';
+  `);
+  try {
+    await settleShareRevenue(db, 'despesa', { ...body, registrado_por: 'Nome informado pelo navegador' }, 'gestor');
+    const lancamento = sql.prepare("SELECT * FROM lancamentos WHERE id = 'despesa'").get();
+    const conta = sql.prepare("SELECT * FROM contas_areceber WHERE id = 'recebimento-cliente'").get();
+    assert.equal(lancamento.status, 'RECEBIDO');
+    assert.equal(lancamento.registrado_por, 'Gestor Financeiro');
+    assert.equal(conta.status, 'RECEBIDO');
+    assert.equal(sql.prepare("SELECT count(*) n FROM rateio_despesas WHERE lancamento_id = 'despesa'").get().n, 0);
+    assert.equal(sql.prepare('SELECT count(*) n FROM auditoria_financeira WHERE usuario_id = ?').get('gestor').n, 1);
+  } finally { sql.close(); }
+});
+
 test('baixa de entrada de reembolso cria o rateio completo a partir das linhas informadas', async () => {
   const { sql, db } = fixture();
   sql.exec(`
@@ -138,6 +159,7 @@ test('baixa de entrada de reembolso cria o rateio completo a partir das linhas i
     const baixa = {
       ...body,
       idempotency_key: 'baixa-relatorio-rateio-1',
+      registrado_por: 'Nome informado pelo navegador',
       rateio_linhas: [
         { cotista_id: 'cotista-1', socio_id: 'socio-1', percentual: 60, valor_centavos: 60000 },
         { cotista_id: 'cotista-2', socio_id: 'socio-2', percentual: 40, valor_centavos: 40000 },
@@ -157,11 +179,11 @@ test('baixa de entrada de reembolso cria o rateio completo a partir das linhas i
     assert.equal(sql.prepare("SELECT count(*) n FROM rateio_despesas WHERE lancamento_id='cliente-saida'").get().n, 0);
     sql.exec('DROP TRIGGER falha_rateio');
     await settleShareRevenue(db, 'share-entrada', baixa, 'gestor');
-    const rateios = sql.prepare(`SELECT cotista_id, percentual_uso, valor_rateado_centavos, valor_pago_real_centavos, status
+    const rateios = sql.prepare(`SELECT cotista_id, percentual_uso, valor_rateado_centavos, valor_pago_real_centavos, status, registrado_por
       FROM rateio_despesas WHERE lancamento_id = 'cliente-saida' ORDER BY cotista_id`).all();
     assert.deepEqual(rateios.map((row) => ({ ...row })), [
-      { cotista_id: 'cotista-1', percentual_uso: 60, valor_rateado_centavos: 60000, valor_pago_real_centavos: 60000, status: 'REEMBOLSADO' },
-      { cotista_id: 'cotista-2', percentual_uso: 40, valor_rateado_centavos: 40000, valor_pago_real_centavos: 40000, status: 'REEMBOLSADO' },
+      { cotista_id: 'cotista-1', percentual_uso: 60, valor_rateado_centavos: 60000, valor_pago_real_centavos: 60000, status: 'REEMBOLSADO', registrado_por: 'Gestor Financeiro' },
+      { cotista_id: 'cotista-2', percentual_uso: 40, valor_rateado_centavos: 40000, valor_pago_real_centavos: 40000, status: 'REEMBOLSADO', registrado_por: 'Gestor Financeiro' },
     ]);
     assert.equal(sql.prepare(`SELECT count(*) n FROM rateio_despesas WHERE lancamento_id = 'cliente-saida' AND json_array_length(baixas_json) = 1`).get().n, 2);
     assert.equal(sql.prepare("SELECT status FROM contas_areceber WHERE id='conta-relatorio'").get().status, 'RECEBIDO');

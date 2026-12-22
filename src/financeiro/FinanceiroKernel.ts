@@ -2504,7 +2504,7 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
 /** Liquida uma entrada própria da Share e a conta a receber vinculada, sem rateio de cotistas. */
 export async function settleShareRevenue(db: Database, lancamentoId: string, body: Row, userId: string | null): Promise<Row> {
   const schema = await loadSchema(db)
-  const registradoPor = await nomeResponsavelFinanceiro(db, userId)
+  const registradoPor = (await nomeResponsavelFinanceiro(db, userId)) ?? nullableText(userId)
   const row = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
   if (!row) throw new FinanceError('Lançamento não encontrado', 'lancamento_nao_encontrado', 404)
   if (upper(row.tipo_caixa) !== 'SHARE' || !['ENTRADA', 'RECEITA'].includes(upper(row.fluxo))) {
@@ -2625,7 +2625,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
         descricao_despesa: text(lancamentoCliente.descricao ?? row.descricao ?? 'Reembolso de despesa'),
         origem_tipo: origemTipo,
         origem_id: nullableText(row.origem_id),
-        registrado_por: nullableText(body.registrado_por ?? body.registradoPor),
+        registrado_por: registradoPor,
         criado_por: userId,
         atualizado_em: new Date().toISOString(),
       }
