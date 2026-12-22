@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { Hono } from 'hono';
 import { financeiroRoutes } from '../src/financeiroRoutes.ts';
-import { contextoBaixaCotista, pagamentosContextoBaixa, reclassificarPagamentoDiretoShare, settleCotista } from '../src/financeiro/FinanceiroKernel.ts';
+import { contextoBaixaCotista, pagamentosContextoBaixa, reclassificarPagamentoDiretoShare, settleCotista, settleReceivable } from '../src/financeiro/FinanceiroKernel.ts';
 import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from '../src/financeiro/cotistaDashboard.ts';
 
 function banco(comLancamento = true) {
@@ -517,4 +517,36 @@ test('impede baixa de grupo com soma dos rateios superior à despesa vinculada',
   await assert.rejects(settleCotista(db,'ra',baixa('a'),'usuario'), {code:'rateio_total_divergente'});
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n,0);
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status,'EM_ABERTO');
+});
+
+test('baixa da conta a receber de reembolso aplica o rateio editado no cartão (50/50, um cotista paga tudo, outro fica zerado)', async () => {
+  const db = bancoReembolso();
+  await settleCotista(db, 'l', baixa('a'), 'usuario');
+  const r = await reclassificarPagamentoDiretoShare(db, 'l', baixaFornecedor, 'usuario');
+  const conta = db.sqlite.prepare('SELECT id FROM contas_areceber').get().id;
+  const resultado = await settleReceivable(db, conta, {
+    pagamentos: [{
+      idempotency_key: 'recebimento-rateio-editado', tipo_pagador: 'COTISTA', pagador_cotista_id: 'b',
+      valor_centavos: 500000, data_pagamento: '2026-12-01', conta_bancaria_id: 'share', forma_pagamento: 'PIX',
+      comprovante_url: '/reembolso.pdf',
+      rateios: [{ rateio_id: 'rb', valor_centavos: 250000 }, { rateio_id: 'novo-a', valor_centavos: 250000 }],
+    }],
+    tipo_rateio: 'VARIAVEL_POR_USO',
+    rateio_linhas: [
+      { rateio_id: 'rb', cotista_id: 'b', percentual: 50, valor_pago_real_centavos: 250000, pago_por: 'b' },
+      { rateio_id: 'novo-a', cotista_id: 'a', percentual: 50, valor_pago_real_centavos: 250000, pago_por: 'b' },
+    ],
+  }, 'usuario');
+  assert.ok(resultado);
+  const rb = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE id = 'rb'").get();
+  assert.equal(rb.percentual_uso, 50);
+  assert.equal(rb.valor_rateado_centavos, 250000);
+  assert.equal(rb.status, 'REEMBOLSADO');
+  const novo = db.sqlite.prepare("SELECT * FROM rateio_despesas WHERE cotista_id = 'a' AND lancamento_id = ?").get(r.lancamentoClienteId);
+  assert.ok(novo, 'novo rateio do cotista a');
+  assert.equal(novo.percentual_uso, 50);
+  assert.equal(novo.valor_rateado_centavos, 250000);
+  assert.equal(novo.valor_pago_real_centavos, 250000);
+  assert.equal(novo.pago_por, 'b');
+  assert.equal(db.sqlite.prepare('SELECT tipo_rateio FROM lancamentos WHERE id = ?').get(r.lancamentoClienteId).tipo_rateio, 'VARIAVEL_POR_USO');
 });

@@ -2501,6 +2501,131 @@ export async function settleShareExpense(db: Database, lancamentoId: string, bod
   return { ...(await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()), idempotent: false }
 }
 
+type LinhaRateioRecebimento = {
+  cotistaId: string
+  percentualSociedade: number
+  percentual: number
+  valorRateado: number
+  valorPago: number
+  pagarAgora: boolean
+  tipoPagador: 'COTISTA' | 'HOLDING'
+  pagadorId: string | null
+  dataPagamento: string
+  formaPagamento: string | null
+  comprovanteUrl: string | null
+}
+
+// Substitui as parcelas confirmadas de um rateio ao regravar a baixa, mantendo
+// o histórico no baixas_json em vez de somar o pagamento duas vezes.
+function estornarParcelasRateio(db: Database, rateioId: string, quando: string) {
+  return db.prepare(`UPDATE rateio_despesas
+    SET baixas_json = (
+      SELECT json_group_array(json(CASE WHEN json_extract(parcela.value, '$.status') = 'CONFIRMADO'
+        THEN json_set(parcela.value, '$.status', 'ESTORNADO',
+          '$.observacoes', 'Substituída pela nova baixa da entrada de reembolso', '$.estornado_em', ?)
+        ELSE parcela.value END))
+      FROM json_each(rateio_despesas.baixas_json) AS parcela)
+    WHERE id = ? AND json_valid(COALESCE(baixas_json, '[]')) AND json_array_length(COALESCE(baixas_json, '[]')) > 0`)
+    .bind(quando, rateioId)
+}
+
+/**
+ * Normaliza as linhas do rateio informadas no cartão de baixa da entrada de
+ * reembolso. O percentual (percentual_uso) é a fonte de verdade da divisão; o
+ * valor rateado é recalculado quando não fecha o total da obrigação. O valor
+ * pago e o pagador são aceitos por linha, permitindo que um cotista pague a
+ * parte do outro (a linha dele fica com percentual e valor pago zerado).
+ */
+async function prepararLinhasRateioRecebimento(
+  db: Database,
+  linhas: Row[],
+  dados: {
+    total: number
+    aeronaveId: string
+    pagadorPadrao: string | null
+    data: string
+    forma: string | null
+    comprovante: string | null
+  },
+): Promise<LinhaRateioRecebimento[]> {
+  const cotistaIds = linhas.map((linha) => text(linha.cotista_id ?? linha.cotistaId))
+  if (cotistaIds.some((cotistaId) => !cotistaId) || new Set(cotistaIds).size !== cotistaIds.length) {
+    throw new FinanceError('O rateio deve conter cotistas únicos e identificados.', 'rateio_nao_confere_com_movimento')
+  }
+  const percentuais = linhas.map((linha) => Number(linha.percentual ?? linha.percentual_uso ?? 0))
+  if (percentuais.some((percentual) => !Number.isFinite(percentual) || percentual < 0 || percentual > 100)) {
+    throw new FinanceError('Percentual do rateio inválido.', 'rateio_nao_confere_com_movimento')
+  }
+  if (Math.abs(percentuais.reduce((soma, percentual) => soma + percentual, 0) - 100) > 0.01) {
+    throw new FinanceError('O rateio deve totalizar 100% entre os cotistas.', 'rateio_nao_confere_com_movimento')
+  }
+  const informados = linhas.map((linha) => {
+    const valor = linha.valor_centavos ?? linha.valorCentavos
+    return valor === undefined || valor === null || valor === '' ? null : Number(valor)
+  })
+  if (informados.some((valor) => valor !== null && (!Number.isSafeInteger(valor) || valor < 0))) {
+    throw new FinanceError('Valor rateado inválido.', 'rateio_nao_confere_com_movimento')
+  }
+  const somaInformada = informados.reduce<number>((soma, valor) => soma + (valor ?? 0), 0)
+  const valores = informados.some((valor) => valor === null) || somaInformada !== dados.total
+    ? allocateCentsByPercentages(dados.total, percentuais)
+    : (informados as number[])
+
+  const resultado: LinhaRateioRecebimento[] = []
+  for (let indice = 0; indice < linhas.length; indice += 1) {
+    const linha = linhas[indice]
+    const cotistaId = cotistaIds[indice]
+    const cotista = await db.prepare(`SELECT id, socio_id, percentual_sociedade FROM cotista_aeronave
+      WHERE id = ? AND aeronave_id = ? AND UPPER(COALESCE(status, 'ATIVO')) <> 'INATIVO' LIMIT 1`)
+      .bind(cotistaId, dados.aeronaveId).first<Row>()
+    if (!cotista || (linha.socio_id && String(linha.socio_id) !== String(cotista.socio_id ?? ''))) {
+      throw new FinanceError('Cotista inválido para a aeronave desta obrigação.', 'cotista_rateio_invalido')
+    }
+    const pagoInformado = linha.valor_pago_real_centavos ?? linha.valorPagoRealCentavos
+    const valorPago = pagoInformado === undefined || pagoInformado === null || pagoInformado === ''
+      ? valores[indice]
+      : asNonNegativeCents(pagoInformado)
+    const tipoInformado = upper(linha.tipo_pagador ?? linha.tipoPagador)
+    const holdingPagadorId = nullableText(linha.pagador_holding_id ?? linha.pagadorHoldingId)
+    let tipoPagador: 'COTISTA' | 'HOLDING' = tipoInformado === 'HOLDING' ? 'HOLDING' : 'COTISTA'
+    let pagadorId = tipoPagador === 'HOLDING'
+      ? holdingPagadorId
+      : nullableText(linha.pagador_cotista_id ?? linha.pagadorCotistaId ?? linha.pago_por ?? linha.pago_por_id ?? linha.pagoPorId)
+        || dados.pagadorPadrao || cotistaId
+    if (pagadorId) {
+      const tabela = tipoPagador === 'HOLDING' ? 'holdings' : 'cotista_aeronave'
+      const pagador = await db.prepare(`SELECT id FROM ${tabela} WHERE id = ? LIMIT 1`).bind(pagadorId).first<Row>()
+      if (!pagador) {
+        tipoPagador = 'COTISTA'
+        pagadorId = dados.pagadorPadrao || cotistaId
+      }
+    }
+    const dataPagamento = nullableText(linha.data_pagamento ?? linha.dataPagamento) ?? dados.data
+    if (!validSettlementDate(dataPagamento)) {
+      throw new FinanceError('Data do recebimento inválida no rateio.', 'data_pagamento_invalida')
+    }
+    resultado.push({
+      cotistaId,
+      percentualSociedade: Number(cotista.percentual_sociedade ?? 0),
+      percentual: percentuais[indice],
+      valorRateado: valores[indice],
+      valorPago,
+      pagarAgora: linha.pagar_agora !== false && linha.pagarAgora !== false,
+      tipoPagador,
+      pagadorId: pagadorId ?? null,
+      dataPagamento,
+      formaPagamento: nullableText(linha.forma_pagamento ?? linha.formaPagamento) ?? dados.forma,
+      comprovanteUrl: nullableText(linha.comprovante_url ?? linha.comprovanteUrl) ?? dados.comprovante,
+    })
+  }
+  return resultado
+}
+
+function filtrarColunas(schema: SchemaCache, tabela: string, valores: Row): Row {
+  const colunas = schema.get(tabela)
+  return Object.fromEntries(Object.entries(valores).filter(([campo, valor]) => valor !== undefined && colunas?.has(campo)))
+}
+
 /** Liquida uma entrada própria da Share e a conta a receber vinculada, sem rateio de cotistas. */
 export async function settleShareRevenue(db: Database, lancamentoId: string, body: Row, userId: string | null): Promise<Row> {
   const schema = await loadSchema(db)
@@ -2558,22 +2683,14 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
     || origemTipo === 'RELATORIO_DESPESA_VIAGEM'
     || grupoEntrada.includes('REEMBOLS')
   const linhasRateio = Array.isArray(body.rateio_linhas)
-    ? (body.rateio_linhas as Row[]).filter((linha) => Number(linha.percentual) > 0)
+    ? (body.rateio_linhas as Row[]).filter((linha) => linha && typeof linha === 'object'
+        && (Number(linha.percentual ?? linha.percentual_uso) > 0 || Number(linha.valor_centavos) > 0))
     : []
   const statements: D1PreparedStatement[] = []
+  let descricaoEditada: string | null = null
   if (entradaReembolso) {
     if (!linhasRateio.length) throw new FinanceError('Informe o rateio completo da entrada de reembolso.', 'rateio_obrigatorio')
     if (!row.aeronave_id) throw new FinanceError('Aeronave obrigatória para criar o rateio.', 'aeronave_obrigatoria_para_rateio')
-    const somaPercentuais = linhasRateio.reduce((sum, linha) => sum + Number(linha.percentual), 0)
-    const somaValores = linhasRateio.reduce((sum, linha) => sum + Number(linha.valor_centavos), 0)
-    const cotistaIds = linhasRateio.map((linha) => text(linha.cotista_id))
-    if (cotistaIds.some((cotistaId) => !cotistaId) || new Set(cotistaIds).size !== cotistaIds.length
-      || linhasRateio.some((linha) => !Number.isFinite(Number(linha.percentual))
-        || Number(linha.percentual) <= 0 || Number(linha.percentual) > 100
-        || !Number.isSafeInteger(Number(linha.valor_centavos)) || Number(linha.valor_centavos) <= 0)
-      || Math.abs(somaPercentuais - 100) > 0.01 || somaValores !== original) {
-      throw new FinanceError('O rateio deve conter cotistas únicos, totalizar 100% e fechar exatamente o valor da obrigação.', 'rateio_nao_confere_com_movimento')
-    }
 
     const lancamentoCliente = origemTipo === 'RELATORIO_DESPESA_VIAGEM'
       ? await db.prepare(`SELECT * FROM lancamentos WHERE idempotency_key = ? AND tipo_caixa = 'CLIENTE' LIMIT 1`)
@@ -2581,32 +2698,49 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
       : await db.prepare(`SELECT cl.* FROM reembolsos re JOIN lancamentos cl ON cl.id = re.lancamento_cliente_id
           WHERE re.conta_receber_id = ? LIMIT 1`).bind(contaId).first<Row>()
     if (!lancamentoCliente) throw new FinanceError('Despesa do cliente vinculada ao reembolso não encontrada.', 'lancamento_cliente_rateio_nao_encontrado', 409)
-    const rateiosExistentes = (await db.prepare(`SELECT id FROM rateio_despesas
-      WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO'`).bind(lancamentoCliente.id).all<Row>()).results || []
-    if (rateiosExistentes.length) throw new FinanceError('A despesa já possui rateio. Recarregue a obrigação antes de registrar a baixa.', 'rateio_ja_existente', 409)
 
-    const rateioSchema = schema.get('rateio_despesas')
-    const tipoRateio = normalizeRateioType(lancamentoCliente.tipo_rateio ?? row.tipo_rateio ?? 'EXTRA')
-    const dataEmissao = nullableText(lancamentoCliente.data_emissao ?? row.data_emissao) ?? paymentDate
-    const dataVencimento = nullableText(lancamentoCliente.data_vencimento ?? row.data_vencimento) ?? dataEmissao
-    for (const linha of linhasRateio) {
-      const cotistaId = text(linha.cotista_id)
-      const cotista = await db.prepare(`SELECT id, socio_id, percentual_sociedade FROM cotista_aeronave
-        WHERE id = ? AND aeronave_id = ? AND UPPER(COALESCE(status, 'ATIVO')) <> 'INATIVO' LIMIT 1`)
-        .bind(cotistaId, row.aeronave_id).first<Row>()
-      if (!cotista || (linha.socio_id && String(linha.socio_id) !== String(cotista.socio_id ?? ''))) {
-        throw new FinanceError('Cotista inválido para a aeronave desta obrigação.', 'cotista_rateio_invalido', 409)
-      }
-      const rateioId = id()
-      const valorRateado = Number(linha.valor_centavos)
-      const valoresRateio: Row = {
-        id: rateioId,
+    const contaOriginal = await db.prepare('SELECT cotista_id FROM contas_areceber WHERE id = ?').bind(contaId).first<Row>()
+    const linhas = await prepararLinhasRateioRecebimento(db, linhasRateio, {
+      total: original,
+      aeronaveId: text(row.aeronave_id),
+      pagadorPadrao: nullableText(contaOriginal?.cotista_id) ?? nullableText(row.cotista_aeronave_id),
+      data: paymentDate,
+      forma,
+      comprovante,
+    })
+    const tipoRateioInformado = body.tipo_rateio ?? body.tipoRateio
+    const tipoRateio = normalizeRateioType(tipoRateioInformado ?? lancamentoCliente.tipo_rateio ?? row.tipo_rateio ?? 'EXTRA')
+    descricaoEditada = nullableText(body.descricao)
+    const dataEmissaoInformada = nullableText(body.data_emissao ?? body.dataEmissao)
+    const dataVencimentoInformada = nullableText(body.data_vencimento ?? body.dataVencimento)
+    for (const data of [dataEmissaoInformada, dataVencimentoInformada]) {
+      if (data && !validSettlementDate(data)) throw new FinanceError('Data do lançamento inválida', 'data_invalida')
+    }
+    const dataEmissao = dataEmissaoInformada ?? nullableText(lancamentoCliente.data_emissao ?? row.data_emissao) ?? paymentDate
+    const dataVencimento = dataVencimentoInformada ?? nullableText(lancamentoCliente.data_vencimento ?? row.data_vencimento) ?? dataEmissao
+
+    // A baixa substitui o que existia: linhas reaproveitadas são atualizadas,
+    // linhas ausentes são canceladas e parcelas antigas ficam como estorno.
+    const existentes = (await db.prepare(`SELECT id, cotista_id FROM rateio_despesas
+      WHERE lancamento_id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO' ORDER BY rowid`)
+      .bind(lancamentoCliente.id).all<Row>()).results || []
+    const totalPago = linhas.reduce((soma, linha) => soma + linha.valorPago, 0)
+    const coberto = totalPago >= original
+    const mantidos = new Set<string>()
+    const chaveIdempotencia = idempotencyKey(body) ?? `recebimento-share:${lancamentoId}`
+
+    for (const linha of linhas) {
+      const existente = existentes.find((rateio) => text(rateio.cotista_id) === linha.cotistaId)
+      if (existente) mantidos.add(String(existente.id))
+      const rateioId = existente ? String(existente.id) : id()
+      const status = linha.valorPago >= linha.valorRateado || coberto ? 'REEMBOLSADO' : 'AGUARDANDO_REEMBOLSO'
+      const valores: Row = {
         lancamento_id: lancamentoCliente.id,
         aeronave_id: row.aeronave_id,
-        cotista_id: cotista.id,
+        cotista_id: linha.cotistaId,
         data_emissao: dataEmissao,
         data_vencimento: dataVencimento,
-        data_pagamento: paymentDate,
+        data_pagamento: linha.pagarAgora ? linha.dataPagamento : null,
         periodicidade: nullableText(lancamentoCliente.periodicidade ?? row.periodicidade),
         categoria_id: nullableText(lancamentoCliente.categoria_cliente_id),
         categoria_nome: nullableText(lancamentoCliente.categoria_nome ?? row.categoria_nome),
@@ -2615,30 +2749,62 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
         subcategoria_3: nullableText(lancamentoCliente.subcategoria_3),
         subcategoria_4: nullableText(lancamentoCliente.subcategoria_4),
         tipo_rateio: tipoRateio,
-        percentual_sociedade: Number(cotista.percentual_sociedade ?? 0),
-        percentual_uso: Number(linha.percentual),
+        percentual_sociedade: linha.percentualSociedade,
+        percentual_uso: linha.percentual,
         valor_total_centavos: original,
-        valor_rateado_centavos: valorRateado,
-        valor_pago_real_centavos: valorRateado,
+        valor_rateado_centavos: linha.valorRateado,
+        valor_pago_real_centavos: linha.valorPago,
         pago_diretamente: 0,
-        status: 'REEMBOLSADO',
-        descricao_despesa: text(lancamentoCliente.descricao ?? row.descricao ?? 'Reembolso de despesa'),
+        pago_por: linha.pagadorId,
+        status,
+        descricao_despesa: descricaoEditada ?? text(lancamentoCliente.descricao ?? row.descricao ?? 'Reembolso de despesa'),
         origem_tipo: origemTipo,
         origem_id: nullableText(row.origem_id),
         registrado_por: registradoPor,
         criado_por: userId,
-        atualizado_em: new Date().toISOString(),
+        atualizado_em: now,
       }
-      statements.push(insertStatement(db, schema, 'rateio_despesas',
-        Object.fromEntries(Object.entries(valoresRateio).filter(([campo]) => rateioSchema?.has(campo))),
-        ['id', 'lancamento_id', 'cotista_id', 'aeronave_id', 'valor_rateado_centavos', 'valor_pago_real_centavos', 'status']))
-      statements.push(registrarParcela(db, 'rateio_despesas', {
-        id: id(), rateio_id: rateioId, conta_receber_id: contaId, tipo_pagador: 'NAO_INFORMADO',
-        pagador_cotista_id: null, valor_centavos: valorRateado, data_pagamento: paymentDate,
-        conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: forma,
-        status: 'CONFIRMADO', idempotency_key: `${idempotencyKey(body) ?? `recebimento-share:${lancamentoId}`}:${rateioId}`,
-        criado_por: userId,
-      }))
+      const campos = filtrarColunas(schema, 'rateio_despesas', valores)
+      if (existente) {
+        statements.push(estornarParcelasRateio(db, rateioId, now))
+        statements.push(updateStatement(db, schema, 'rateio_despesas', campos, 'id = ?', [rateioId]))
+      } else {
+        statements.push(insertStatement(db, schema, 'rateio_despesas', { id: rateioId, ...campos },
+          ['id', 'lancamento_id', 'cotista_id', 'aeronave_id', 'valor_rateado_centavos', 'valor_pago_real_centavos', 'status']))
+      }
+      if (linha.pagarAgora && linha.valorPago > 0) {
+        statements.push(registrarParcela(db, 'rateio_despesas', {
+          id: id(), rateio_id: rateioId, conta_receber_id: contaId,
+          tipo_pagador: linha.pagadorId ? linha.tipoPagador : 'NAO_INFORMADO',
+          pagador_cotista_id: linha.pagadorId && linha.tipoPagador === 'COTISTA' ? linha.pagadorId : null,
+          pagador_holding_id: linha.pagadorId && linha.tipoPagador === 'HOLDING' ? linha.pagadorId : null,
+          valor_centavos: linha.valorPago, data_pagamento: linha.dataPagamento,
+          conta_bancaria_id: bank, comprovante_url: linha.comprovanteUrl, forma_pagamento: linha.formaPagamento,
+          status: 'CONFIRMADO', idempotency_key: `${chaveIdempotencia}:${rateioId}`,
+          criado_por: userId,
+        }))
+      }
+    }
+    for (const existente of existentes) {
+      if (mantidos.has(String(existente.id))) continue
+      statements.push(estornarParcelasRateio(db, String(existente.id), now))
+      statements.push(updateStatement(db, schema, 'rateio_despesas', { status: 'CANCELADO', atualizado_em: now }, 'id = ?', [String(existente.id)]))
+    }
+
+    // Metadados editados no cartão são aplicados ao lançamento do cliente.
+    const metadadosCliente = filtrarColunas(schema, 'lancamentos', {
+      ...(descricaoEditada ? { descricao: descricaoEditada } : {}),
+      ...(dataEmissaoInformada ? { data_emissao: dataEmissaoInformada } : {}),
+      ...(dataVencimentoInformada ? { data_vencimento: dataVencimentoInformada } : {}),
+      ...(tipoRateioInformado ? { tipo_rateio: tipoRateio } : {}),
+      ...(coberto ? {
+        status: 'PAGO',
+        data_pagamento: paymentDate,
+        pago_por: linhas.find((linha) => linha.pagadorId)?.pagadorId ?? null,
+      } : {}),
+    })
+    if (Object.keys(metadadosCliente).length) {
+      statements.push(updateStatement(db, schema, 'lancamentos', metadadosCliente, 'id = ?', [lancamentoCliente.id]))
     }
   }
   const detalhesLancamento: Row = {
@@ -2648,11 +2814,18 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
     ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}),
   }
   if (schema.get('lancamentos')?.has('pago_por')) detalhesLancamento.pago_por = pagoPor
+  if (descricaoEditada) detalhesLancamento.descricao = descricaoEditada
+  const dataEmissaoEntrada = nullableText(body.data_emissao ?? body.dataEmissao)
+  const dataVencimentoEntrada = nullableText(body.data_vencimento ?? body.dataVencimento)
+  if (dataEmissaoEntrada) detalhesLancamento.data_emissao = dataEmissaoEntrada
+  if (dataVencimentoEntrada) detalhesLancamento.data_vencimento = dataVencimentoEntrada
+  Object.assign(detalhesLancamento, filtrarColunas(schema, 'lancamentos', detalhesLancamento))
   const valoresConta: Row = {
     status: 'RECEBIDO', data_recebimento: paymentDate, data_pagamento: paymentDate,
     banco_recebimento: bank, comprovante_recebimento_url: comprovante, atualizado_em: now,
   }
   if (corrigirVinculoLegado) valoresConta.lancamentos_id = lancamentoId
+  if (descricaoEditada && schema.get('contas_areceber')?.has('descricao')) valoresConta.descricao = descricaoEditada
   const camposConta = Object.fromEntries(Object.entries(valoresConta).filter(([campo]) => schema.get('contas_areceber')?.has(campo)))
   await db.batch([
     ...statements,
@@ -2801,6 +2974,110 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   }
   if (!rateios.results.length) throw new FinanceError('Obrigação sem rateio vinculado. Regularize a emissão antes de registrar o pagamento.', 'rateio_nao_vinculado', 409)
   if (documentoSaida && rateios.results.reduce((sum, r) => sum + Number(r.valor_rateado_centavos), 0) !== total) throw new FinanceError('Total dos rateios diferente do valor da conta. Regularize antes de receber.', 'rateio_total_divergente', 409)
+  // O cartão de baixa permite editar o rateio; os ajustes valem para a própria baixa.
+  const ajustesRateio = !movimentoHoldingId && Array.isArray(body.rateio_linhas)
+    ? (body.rateio_linhas as Row[]).filter((linha) => linha && typeof linha === 'object')
+    : []
+  const idRateioInformado = new Map<string, string>()
+  if (ajustesRateio.length) {
+    const pagosConfirmados = new Set(((await db.prepare(`SELECT DISTINCT rateio_id FROM ${parcelas}
+      WHERE conta_receber_id = ? AND status = 'CONFIRMADO'`).bind(receivableId).all<Row>()).results || []).map((parcela) => String(parcela.rateio_id)))
+    const tipoInformado = body.tipo_rateio ?? body.tipoRateio
+    const tipoRateio = tipoInformado ? normalizeRateioType(tipoInformado) : null
+    const linhaDoRateio = (rateio: Row) => ajustesRateio.find((linha) => {
+      const idLinha = nullableText(linha.rateio_id ?? linha.id)
+      const cotistaLinha = nullableText(linha.cotista_id ?? linha.cotistaId)
+      return (idLinha && idLinha === String(rateio.id)) || (cotistaLinha && cotistaLinha === nullableText(rateio.cotista_id))
+    })
+    const totalRateado = (rateios.results || []).reduce((sum, r) => sum + Number(r.valor_rateado_centavos || 0), 0)
+    const percentuais = (rateios.results || []).map((r) => {
+      const linha = linhaDoRateio(r)
+      if (linha) return Number(linha.percentual ?? linha.percentual_uso ?? 0)
+      return Number(r.percentual_uso) || (totalRateado > 0 ? round3((Number(r.valor_rateado_centavos || 0) / totalRateado) * 100) : 0)
+    })
+    if (percentuais.some((p) => !Number.isFinite(p) || p < 0)) {
+      throw new FinanceError('Percentual do rateio inválido.', 'rateio_nao_confere_com_movimento')
+    }
+    // Novos cotistas do cartão ganham um rateio próprio no lançamento do cliente.
+    const existentes = (rateios.results || []) as Row[]
+    const modelo = existentes[0]
+    const novos: { linha: Row; cotistaId: string; percentual: number; novoId: string; modeloCampos: Row | null }[] = []
+    for (const linha of ajustesRateio) {
+      const cotistaId = nullableText(linha.cotista_id ?? linha.cotistaId)
+      const percentual = Number(linha.percentual ?? linha.percentual_uso ?? 0)
+      if (!cotistaId || percentual <= 0 || existentes.some((r) => nullableText(r.cotista_id) === cotistaId)) continue
+      novos.push({ linha, cotistaId, percentual, novoId: id(), modeloCampos: modelo ? { ...modelo } : null })
+    }
+    if (novos.length && (!modelo || !rateioLancamentoId)) throw new FinanceError('Regularize o rateio da despesa antes de incluir novos cotistas.', 'rateio_nao_vinculado', 409)
+    if (Math.abs(percentuais.reduce((s, v) => s + v, 0) + novos.reduce((s, n) => s + n.percentual, 0) - 100) > 0.01) {
+      throw new FinanceError('A soma dos percentuais do rateio deve ser 100%.', 'rateio_nao_confere_com_movimento')
+    }
+    const planos = [
+      ...existentes.map((rateio, i) => ({ rateio: rateio as Row | null, linha: (linhaDoRateio(rateio) ?? null) as Row | null, percentual: percentuais[i], novoId: null as string | null })),
+      ...novos.map((n) => ({ rateio: null as Row | null, linha: n.linha as Row | null, percentual: n.percentual, novoId: n.novoId as string | null })),
+    ]
+    const valoresRateio = planos.length ? allocateCentsByPercentages(total, planos.map((pl) => pl.percentual)) : []
+    for (let i = 0; i < planos.length; i += 1) {
+      const { rateio, linha, percentual, novoId } = planos[i]
+      const valorNovo = valoresRateio[i]
+      const pagoPor = linha ? nullableText(linha.pago_por ?? linha.pagoPorId) : null
+      if (rateio) {
+        idRateioInformado.set(String(rateio.id), String(rateio.id))
+        if (rateio.cotista_id) idRateioInformado.set(`novo-${rateio.cotista_id}`, String(rateio.id))
+        const mudou = valorNovo !== Number(rateio.valor_rateado_centavos) || percentual !== Number(rateio.percentual_uso ?? NaN)
+        if (!mudou && !tipoRateio) continue
+        if (pagosConfirmados.has(String(rateio.id)) || Number(rateio.valor_pago_real_centavos || 0) > 0) continue
+        statements.push(updateStatement(db, schema, 'rateio_despesas', filtrarColunas(schema, 'rateio_despesas', {
+          percentual_uso: percentual,
+          valor_rateado_centavos: valorNovo,
+          valor_total_centavos: total,
+          ...(tipoRateio ? { tipo_rateio: tipoRateio } : {}),
+          ...(pagoPor ? { pago_por: pagoPor } : {}),
+          atualizado_em: new Date().toISOString(),
+        }), 'id = ?', [String(rateio.id)]))
+        rateio.valor_rateado_centavos = valorNovo
+        rateio.percentual_uso = percentual
+        if (linha) linha.rateio_id = String(rateio.id)
+        continue
+      }
+      const criado = novos.find((n) => n.novoId === novoId)!
+      const { id: _id, baixas_json: _baixas, ...camposModelo } = criado.modeloCampos as Row
+      let cotistaAeronaveId = nullableText(linha?.cotista_aeronave_id)
+      if ('cotista_aeronave_id' in camposModelo && !cotistaAeronaveId) {
+        const aeronave = nullableText(linha?.aeronave_id) ?? nullableText((criado.modeloCampos as Row).aeronave_id)
+        cotistaAeronaveId = nullableText((await db.prepare('SELECT id FROM cotista_aeronave WHERE cotista_id = ? AND aeronave_id = ? LIMIT 1').bind(criado.cotistaId, aeronave).first<Row>())?.id)
+      }
+      statements.push(insertStatement(db, schema, 'rateio_despesas', filtrarColunas(schema, 'rateio_despesas', {
+        ...camposModelo,
+        id: criado.novoId,
+        cotista_id: criado.cotistaId,
+        ...(cotistaAeronaveId ? { cotista_aeronave_id: cotistaAeronaveId } : {}),
+        percentual_uso: percentual,
+        valor_total_centavos: total,
+        valor_rateado_centavos: valorNovo,
+        valor_pago_real_centavos: 0,
+        data_pagamento: null,
+        pago_por: pagoPor,
+        ...(tipoRateio ? { tipo_rateio: tipoRateio } : {}),
+        status: 'AGUARDANDO_REEMBOLSO',
+        baixas_json: '[]',
+        atualizado_em: new Date().toISOString(),
+      }), ['id', 'lancamento_id', 'cotista_id', 'aeronave_id', 'valor_rateado_centavos', 'valor_pago_real_centavos', 'status']))
+      rateios.results = [...(rateios.results || []), {
+        ...camposModelo, id: criado.novoId, cotista_id: criado.cotistaId, valor_rateado_centavos: valorNovo, valor_pago_real_centavos: 0,
+        percentual_uso: percentual, status: 'AGUARDANDO_REEMBOLSO',
+      }]
+      idRateioInformado.set(nullableText(linha?.rateio_id ?? linha?.id) ?? `novo-${criado.cotistaId}`, criado.novoId)
+      idRateioInformado.set(`novo-${criado.cotistaId}`, criado.novoId)
+    }
+    if (tipoRateio && nullableText(rateioLancamentoId) && schema.get('lancamentos')?.has('tipo_rateio')) {
+      statements.push(updateStatement(db, schema, 'lancamentos', { tipo_rateio: tipoRateio }, 'id = ?', [String(rateioLancamentoId)]))
+    }
+    if (tipoRateio && nullableText(rateioLancamentoId) && schema.get('lancamentos')?.has('tipo_rateio')) {
+      statements.push(updateStatement(db, schema, 'lancamentos', { tipo_rateio: tipoRateio }, 'id = ?', [String(rateioLancamentoId)]))
+    }
+  }
+  const rateioIdReal = (valor: unknown) => idRateioInformado.get(text(valor)) ?? text(valor)
   const allowed = new Map((rateios.results || []).map(r => [String(r.id), Number(r.valor_rateado_centavos)]))
   const rateioPadraoId = (rateios.results || []).length === 1 ? String(rateios.results![0].id) : null
   const existingByRateio = new Map<string, number>()
@@ -2865,14 +3142,14 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       : rateioPadraoId ? [{ rateio_id: rateioPadraoId, valor_centavos: value }] : []
     if (!allocations.length) throw new FinanceError('Cada pagamento precisa de rateios', 'rateios_obrigatorios')
     if (!payment.data_pagamento || !validSettlementDate(String(payment.data_pagamento))) throw new FinanceError('Data do pagamento é obrigatória', 'data_pagamento_obrigatoria')
-    if (new Set(allocations.map(a => a.rateio_id)).size !== allocations.length) throw new FinanceError('Rateio repetido no pagamento', 'rateio_repetido')
+    if (new Set(allocations.map(a => rateioIdReal(a.rateio_id))).size !== allocations.length) throw new FinanceError('Rateio repetido no pagamento', 'rateio_repetido')
     const sum = allocations.reduce((n, x) => n + asPositiveCents(x.valor_centavos), 0)
     if (sum !== value) throw new FinanceError('A distribuição dos rateios não confere com o pagamento', 'distribuicao_pagamento_invalida')
     const date = dateValue(payment.data_pagamento ?? body.data_recebimento ?? body.dataRecebimento)
     const bank = await resolveContaBancariaId(db, payment.conta_bancaria_id ?? body.conta_bancaria_id ?? body.banco_recebimento ?? body.bancoRecebimento ?? body.conta_bancaria ?? body.contaBancaria)
     if (!bank) throw new FinanceError('Conta bancária do pagamento não encontrada', 'conta_bancaria_obrigatoria')
     for (const allocation of allocations) {
-      const rid = text(allocation.rateio_id)
+      const rid = rateioIdReal(allocation.rateio_id)
       const cents = asPositiveCents(allocation.valor_centavos)
       if (!allowed.has(rid)) throw new FinanceError('Rateio não pertence à conta a receber', 'rateio_fora_da_conta')
       distributed.set(rid, (distributed.get(rid) || 0) + cents)
@@ -2903,7 +3180,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   for (const r of rateios.results || []) {
     const rid = String(r.id)
     if (!distributed.has(rid)) continue
-    const paymentForRateio = [...acceptedPayments].reverse().find(p => (p.rateios?.length ? p.rateios : [{ rateio_id: rateioPadraoId }]).some(a => a.rateio_id === rid))!
+    const paymentForRateio = [...acceptedPayments].reverse().find(p => (p.rateios?.length ? p.rateios : [{ rateio_id: rateioPadraoId }]).some(a => rateioIdReal(a.rateio_id) === rid))!
     const paid = (existingByRateio.get(rid) || 0) + (distributed.get(rid) || 0)
     const expected = Number(r.valor_rateado_centavos)
     const status = documentoSaida
@@ -2920,7 +3197,8 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       ...(rateioColumns?.has('pago_diretamente') && (holdingSaida || isShareRevenue)
         ? { pago_diretamente: holdingSaida ? (paymentForRateio.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1 }
         : {}),
-      ...((documentoSaida || reembolsoReclassificado) && rateioColumns?.has('pago_por')
+      ...((documentoSaida || reembolsoReclassificado || (Boolean(reimbursement) && Boolean(paymentForRateio.pagador_cotista_id)
+        && nullableText(paymentForRateio.pagador_cotista_id) !== nullableText(r.cotista_id))) && rateioColumns?.has('pago_por')
         ? { pago_por: paymentForRateio.pagador_cotista_id ?? paymentForRateio.pagador_holding_id ?? null } : {}),
       ...(documentoSaida && rateioColumns?.has('url_doc') ? { url_doc: nullableText(paymentForRateio.comprovante_url) } : {}),
       atualizado_em: new Date().toISOString(),

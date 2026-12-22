@@ -246,3 +246,110 @@ test('tarifa de boleto é entrada exclusiva Share: criação, retry e baixa sem 
  assert.equal(sql.prepare('SELECT count(*) n FROM contas_apagar').get().n,0)
  sql.close()
 })
+
+function fixtureReembolsoShare() {
+  const { sql, db } = fixture();
+  sql.exec(`
+    CREATE TABLE reembolsos (id TEXT PRIMARY KEY, conta_receber_id TEXT, lancamento_cliente_id TEXT,
+      lancamento_origem_id TEXT, status TEXT, recebido_em TEXT, atualizado_em TEXT);
+    INSERT INTO cotista_aeronave VALUES ('estancia', 'av-1', 'socio-estancia', 100, 'ATIVO'), ('outro', 'av-1', 'socio-outro', 0, 'ATIVO');
+    INSERT INTO lancamentos (id, tipo_caixa, fluxo, status, valor_centavos, origem_tipo, aeronave_id,
+      grupo_categoria, categoria_nome, descricao, tipo_rateio, data_emissao, data_vencimento)
+      VALUES ('cliente-saida', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 142418, 'REEMBOLSO', 'av-1',
+        'CAIXA CLIENTE', 'REEMBOLSO', 'Despesa lançada', 'EXTRA', '2026-09-01', '2026-09-15'),
+      ('share-entrada', 'SHARE', 'ENTRADA', 'EM_ABERTO', 142418, 'REEMBOLSO', 'av-1',
+        'REEMBOLSOS ENTRADAS', 'REEMBOLSOS ENTRADAS', 'Despesa lançada', 'EXTRA', '2026-09-01', '2026-09-15');
+    INSERT INTO contas_areceber (id, lancamentos_id, valor_centavos, status, origem_tipo, origem_id, cotista_id)
+      VALUES ('conta-reembolso', 'share-entrada', 142418, 'EM_ABERTO', 'REEMBOLSO', 'reemb-1', 'estancia');
+    INSERT INTO reembolsos VALUES ('reemb-1', 'conta-reembolso', 'cliente-saida', 'despesa', 'PENDENTE', NULL, NULL);
+  `);
+  return { sql, db };
+}
+
+test('recebimento de reembolso aceita rateio 50/50 com um único cotista pagando o total', async () => {
+  const { sql, db } = fixtureReembolsoShare();
+  try {
+    const baixa = {
+      ...body,
+      data_pagamento: '2026-09-15',
+      idempotency_key: 'reembolso-estancia-rateio',
+      descricao: 'Despesa lançada',
+      tipo_rateio: 'VARIAVEL_POR_USO',
+      rateio_linhas: [
+        { cotista_id: 'outro', percentual: 50, valor_centavos: 71209, valor_pago_real_centavos: 0,
+          tipo_pagador: 'COTISTA', pago_por: 'estancia', data_pagamento: '2026-09-15' },
+        { cotista_id: 'estancia', percentual: 50, valor_centavos: 71209, valor_pago_real_centavos: 142418,
+          tipo_pagador: 'COTISTA', pago_por: 'estancia', data_pagamento: '2026-09-15' },
+      ],
+    };
+    await settleShareRevenue(db, 'share-entrada', baixa, 'gestor');
+    const rateios = sql.prepare(`SELECT cotista_id, percentual_uso, tipo_rateio, valor_total_centavos, valor_rateado_centavos,
+      valor_pago_real_centavos, pago_por, status FROM rateio_despesas WHERE lancamento_id = 'cliente-saida' ORDER BY cotista_id`).all();
+    assert.deepEqual(rateios.map((row) => ({ ...row })), [
+      { cotista_id: 'estancia', percentual_uso: 50, tipo_rateio: 'VARIAVEL_POR_USO', valor_total_centavos: 142418,
+        valor_rateado_centavos: 71209, valor_pago_real_centavos: 142418, pago_por: 'estancia', status: 'REEMBOLSADO' },
+      { cotista_id: 'outro', percentual_uso: 50, tipo_rateio: 'VARIAVEL_POR_USO', valor_total_centavos: 142418,
+        valor_rateado_centavos: 71209, valor_pago_real_centavos: 0, pago_por: 'estancia', status: 'REEMBOLSADO' },
+    ]);
+    const estancia = sql.prepare("SELECT id FROM rateio_despesas WHERE cotista_id = 'estancia'").get();
+    const parcelas = sql.prepare(`SELECT json_extract(value, '$.tipo_pagador') AS tipo_pagador, json_extract(value, '$.pagador_cotista_id') AS pagador_cotista_id,
+      json_extract(value, '$.valor_centavos') AS valor_centavos FROM rateio_despesas, json_each(baixas_json) WHERE rateio_despesas.id = ?`).all(estancia.id);
+    assert.equal(parcelas.length, 1);
+    assert.equal(parcelas[0].tipo_pagador, 'COTISTA');
+    assert.equal(parcelas[0].pagador_cotista_id, 'estancia');
+    assert.equal(parcelas[0].valor_centavos, 142418);
+    assert.equal(sql.prepare("SELECT status FROM lancamentos WHERE id = 'cliente-saida'").get().status, 'PAGO');
+    assert.equal(sql.prepare("SELECT status FROM contas_areceber WHERE id = 'conta-reembolso'").get().status, 'RECEBIDO');
+    assert.equal(sql.prepare("SELECT status FROM lancamentos WHERE id = 'share-entrada'").get().status, 'RECEBIDO');
+  } finally { sql.close(); }
+});
+
+test('recebimento de reembolso substitui o rateio existente, independente de como estava', async () => {
+  const { sql, db } = fixtureReembolsoShare();
+  try {
+    // Rateio legado: 100% do outro cotista, já com uma parcela confirmada.
+    sql.exec(`INSERT INTO rateio_despesas (id, lancamento_id, cotista_id, aeronave_id, tipo_rateio, percentual_uso,
+        valor_total_centavos, valor_rateado_centavos, valor_pago_real_centavos, status, baixas_json)
+      VALUES ('rateio-legado', 'cliente-saida', 'outro', 'av-1', 'EXTRA', 100, 142418, 142418, 1000, 'AGUARDANDO_REEMBOLSO',
+        '[{"id":"p1","status":"CONFIRMADO","valor_centavos":1000}]')`);
+    await settleShareRevenue(db, 'share-entrada', {
+      ...body,
+      data_pagamento: '2026-09-15',
+      tipo_rateio: 'VARIAVEL_POR_USO',
+      rateio_linhas: [
+        { cotista_id: 'outro', percentual: 50, valor_centavos: 71209, valor_pago_real_centavos: 0, tipo_pagador: 'COTISTA', pago_por: 'estancia' },
+        { cotista_id: 'estancia', percentual: 50, valor_centavos: 71209, valor_pago_real_centavos: 142418, tipo_pagador: 'COTISTA', pago_por: 'estancia' },
+      ],
+    }, 'gestor');
+    const legado = sql.prepare("SELECT percentual_uso, valor_rateado_centavos, valor_pago_real_centavos, pago_por, status, baixas_json FROM rateio_despesas WHERE id = 'rateio-legado'").get();
+    assert.equal(legado.percentual_uso, 50);
+    assert.equal(legado.valor_rateado_centavos, 71209);
+    assert.equal(legado.valor_pago_real_centavos, 0);
+    assert.equal(legado.pago_por, 'estancia');
+    assert.equal(legado.status, 'REEMBOLSADO');
+    const antigas = JSON.parse(legado.baixas_json).map((parcela) => parcela.status);
+    assert.deepEqual(antigas, ['ESTORNADO']);
+    assert.equal(sql.prepare("SELECT count(*) n FROM rateio_despesas WHERE cotista_id = 'estancia'").get().n, 1);
+  } finally { sql.close(); }
+});
+
+test('recebimento de reembolso distribui valores pelo percentual quando o cartão não fecha o total', async () => {
+  const { sql, db } = fixtureReembolsoShare();
+  try {
+    await settleShareRevenue(db, 'share-entrada', {
+      ...body,
+      data_pagamento: '2026-09-15',
+      rateio_linhas: [
+        { cotista_id: 'estancia', percentual: 30, valor_centavos: 0 },
+        { cotista_id: 'outro', percentual: 70, valor_centavos: 0 },
+      ],
+    }, 'gestor');
+    const valores = sql.prepare(`SELECT cotista_id, valor_rateado_centavos, valor_pago_real_centavos FROM rateio_despesas WHERE cotista_id IS NOT NULL ORDER BY cotista_id`).all()
+      .map((row) => ({ ...row }));
+    assert.deepEqual(valores, [
+      { cotista_id: 'estancia', valor_rateado_centavos: 42725, valor_pago_real_centavos: 42725 },
+      { cotista_id: 'outro', valor_rateado_centavos: 99693, valor_pago_real_centavos: 99693 },
+    ]);
+    assert.equal(sql.prepare('SELECT SUM(valor_rateado_centavos) total FROM rateio_despesas WHERE cotista_id IS NOT NULL').get().total, 142418);
+  } finally { sql.close(); }
+});
