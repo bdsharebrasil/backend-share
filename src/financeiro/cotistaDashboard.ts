@@ -268,6 +268,7 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
       tipo_rateio: row.tipo_rateio ?? row.grupo_categoria,
       periodicidade: row.periodicidade,
       pago_por: row.pago_por,
+      registrado_por: row.registrado_por,
       pago_diretamente: row.pago_diretamente,
       status: row.status,
       documentos_vinculados: row.documentos_vinculados ?? [],

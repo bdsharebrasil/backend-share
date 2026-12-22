@@ -8,10 +8,20 @@ import { calcularCompensacaoBalanco, consolidarRateiosLancamentos } from "../src
 
 const source = await readFile(new URL("../src/financeiro/dashboardCotistaRoutes.ts", import.meta.url), "utf8");
 const financeRoutes = await readFile(new URL("../src/financeiroRoutes.ts", import.meta.url), "utf8");
+const cotistaDashboardSource = await readFile(new URL("../src/financeiro/cotistaDashboard.ts", import.meta.url), "utf8");
 
 test("dashboard expõe tipo_rateio sem substituir a origem técnica", () => {
   assert.match(source, /tipo: row\.origem_rateio \?\? null, tipoRateio: row\.tipo_rateio \?\? null/);
 });
+
+test("dashboard cotista expõe registradoPor tanto no lançamento quanto em cada rateio", () => {
+  assert.equal((source.match(/registrado_por'], 'registrado_por'/g) || []).length, 4);
+  assert.match(source, /registradoPor: row\.registrado_por \?\? null/);
+  assert.match(source, /registradoPor: rateio\.registrado_por \?\? null/);
+  assert.match(cotistaDashboardSource, /registrado_por: row\.registrado_por/);
+  assert.match(financeRoutes, /rateios: contexto\.rateios/);
+});
+
 function projectionColumnCount(branch) {
   const selectIndex = branch.search(/\bSELECT\b/i);
   assert.notEqual(selectIndex, -1, "cada ramificação deve iniciar com SELECT");

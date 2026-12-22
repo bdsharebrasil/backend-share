@@ -476,7 +476,7 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
   assert.equal(leitura.status, 200);
   const contexto = await leitura.json();
   assert.equal(contexto.pagamentos[0].comprovante_url, 'https://documentos.test/a.pdf');
-  assert.equal(contexto.rateios[0].registrado_por, undefined);
+  assert.equal(contexto.rateios[0].registrado_por, 'Nome da Analista');
   assert.equal(contexto.movimento.id, 'mh');
   assert.equal(contexto.descricao, 'Despesa Hold');
   assert.equal(contexto.naturezaBaixa, 'PAGAMENTO_DIRETO');

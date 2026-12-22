@@ -4,6 +4,7 @@ import { readFile } from "node:fs/promises";
 import { mapConta, projetarCamposContaPagar, projetarCamposFonteBaixa } from "../src/financeiro/contas.ts";
 
 const source = await readFile(new URL("../src/financeiro/contasRoutes.ts", import.meta.url), "utf8");
+const sourceContas = await readFile(new URL("../src/financeiro/contas.ts", import.meta.url), "utf8");
 const start = source.indexOf("async function consultarContas");
 const end = source.indexOf("contasRoutes.get('/contas-apagar'", start);
 const consulta = source.slice(start, end);
@@ -62,6 +63,17 @@ test("mapper preserva subcategorias e classificação do movimento principal", (
   assert.equal(conta.tipoRateio, "VARIAVEL");
   assert.equal(conta.reembolsavel, true);
   assert.equal(conta.reembolsoQuitado, false);
+});
+
+test("projeção e mapper disponibilizam o nome registrado na baixa", () => {
+  const schema = new Map([
+    ["lancamentos", new Set(["registrado_por"])],
+    ["movimentos_holding", new Set(["registrado_por"])],
+  ]);
+  const fonte = projetarCamposFonteBaixa(schema, "l", "mh", "cp");
+  assert.match(fonte, /CASE WHEN cp\.movimentos_id IS NOT NULL THEN mh\.registrado_por ELSE l\.registrado_por END AS lancamento_registrado_por/);
+  assert.match(sourceContas, /registradoPor: row\.lancamento_registrado_por \?\? row\.movimento_registrado_por/);
+  assert.equal(mapConta({ lancamento_registrado_por: "Nome de Exibição" }).registradoPor, "Nome de Exibição");
 });
 
 test("mapper prioriza os detalhes da tabela principal e classifica as três naturezas", () => {

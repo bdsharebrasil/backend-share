@@ -1185,7 +1185,7 @@ financeiroRoutes.get('/lancamentos/:id/contexto-baixa', async (c) => {
       ...contexto,
       ...detalhes,
       lancamento,
-      rateios: (contexto.rateios as Record<string, unknown>[]).map(({ registrado_por, ...rateio }) => rateio),
+      rateios: contexto.rateios,
       pagamentos,
     })
   }
@@ -1210,9 +1210,9 @@ financeiroRoutes.on(['GET', 'POST'], '/fechamento-cotista/baixa/:tabela/:id', as
     const pagamentos = await pagamentosContextoBaixa(db, contexto)
     const rateios = (contexto.rateios as Record<string, unknown>[]).map(({
       id, cotista_id, socio_id, cotista_nome, valor_rateado_centavos, valor_pago_real_centavos,
-      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo,
+      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo, registrado_por,
     }) => ({ id, cotista_id, socio_id, cotista_nome, valor_rateado_centavos, valor_pago_real_centavos,
-      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo }))
+      data_vencimento, data_pagamento, status, numero_nf, numero_doc, numero_recibo, registrado_por }))
     const { descricao, aeronave_id } = contexto.lancamento as Record<string, unknown>
     const movimento = contexto.movimento_id
       ? await db.prepare('SELECT * FROM movimentos_holding WHERE id = ?').bind(contexto.movimento_id).first<Record<string, unknown>>()
