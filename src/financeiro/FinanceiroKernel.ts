@@ -5170,10 +5170,14 @@ export async function settleCotista(
     const idempotencyPrefix = `DIRETO-COTISTA:${requestKey}:`
     const existing = await db.prepare(`SELECT * FROM ${parcelasDoRateio(tabela)} WHERE status = 'CONFIRMADO' AND substr(idempotency_key, 1, ?) = ?`).bind(idempotencyPrefix.length, idempotencyPrefix).all<Row>()
     const old = existing.results || []
+    const rateioPagador = !movimentoId
+      ? rows.find(r => String(r.cotista_id ?? '') === String(p.pagador_cotista_id))
+      : null
+    const idsEsperados = rateioPagador ? [String(rateioPagador.id)] : rateios.map(a => a.rateio_id)
     if (old.length) {
       if (old.some(o => o.pagador_cotista_id !== p.pagador_cotista_id || o.data_pagamento !== p.data_pagamento || o.tipo_pagador !== 'COTISTA')
-        || old.length !== rateios.length
-        || !rateios.every(a => old.some(o => o.idempotency_key === `DIRETO-COTISTA:${requestKey}:${a.rateio_id}` && Number(o.valor_centavos) === a.valor_centavos))) {
+        || old.length !== idsEsperados.length
+        || !idsEsperados.every(rateioId => old.some(o => o.idempotency_key === `DIRETO-COTISTA:${requestKey}:${rateioId}` && Number(o.valor_centavos) === (rateioPagador ? amount : rateios.find(a => a.rateio_id === rateioId)?.valor_centavos)))) {
         throw new FinanceError('Chave de pagamento reutilizada com outros dados', 'idempotencia_conflitante', 409)
       }
       continue
@@ -5202,29 +5206,59 @@ export async function settleCotista(
   const datasAtualizadas = new Map(rows.map(r => [String(r.id), nullableText(r.data_pagamento)]))
   const rateiosComAnterior = new Set<string>()
   for (const { pagamento: p, chave: requestKey, rateios: allocations } of novosPagamentos) {
-    for (const a of allocations) {
-      const r = rows.find(r => r.id === a.rateio_id)!
-      if (['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO'].includes(upper(r.status))) throw new FinanceError('Rateio já liquidado ou cancelado', 'rateio_ja_liquidado', 409)
-      const next = (valoresAtualizados.get(String(r.id)) || 0) + a.valor_centavos
-      valoresAtualizados.set(String(r.id), next)
-      datasAtualizadas.set(String(r.id), String(p.data_pagamento))
-      if (!rateiosComAnterior.has(String(r.id))) {
-        const anterior = parcelaAnterior(r, null, Boolean(movimentoId))
+    // O rateio representa a responsabilidade econômica; o valor pago real
+    // representa quem desembolsou. Quando o mesmo cotista é selecionado como
+    // pagador de mais de uma linha (por exemplo, rateio 50/50), todo o valor
+    // das linhas selecionadas deve ficar na linha desse pagador. Assim, em um
+    // total de R$ 260,00, a linha do pagador recebe R$ 260,00 e a outra fica
+    // com R$ 0,00, sem alterar os R$ 130,00 de valor rateado de cada linha.
+    const destino = !movimentoId
+      ? rows.find(r => String(r.cotista_id ?? '') === String(p.pagador_cotista_id))
+      : null
+    const valorPago = allocations.reduce((sum, allocation) => sum + allocation.valor_centavos, 0)
+    const destinos = destino
+      ? [{ rateio: destino, valor: valorPago }]
+      : allocations.map(allocation => ({ rateio: rows.find(r => r.id === allocation.rateio_id)!, valor: allocation.valor_centavos }))
+    for (const { rateio: rateioDestino, valor } of destinos) {
+      if (['PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO'].includes(upper(rateioDestino.status))) throw new FinanceError('Rateio já liquidado ou cancelado', 'rateio_ja_liquidado', 409)
+      const next = (valoresAtualizados.get(String(rateioDestino.id)) || 0) + valor
+      valoresAtualizados.set(String(rateioDestino.id), next)
+      datasAtualizadas.set(String(rateioDestino.id), String(p.data_pagamento))
+      if (!rateiosComAnterior.has(String(rateioDestino.id))) {
+        const anterior = parcelaAnterior(rateioDestino, null, Boolean(movimentoId))
         if (anterior) statements.push(registrarParcela(db, tabela, anterior))
-        rateiosComAnterior.add(String(r.id))
+        rateiosComAnterior.add(String(rateioDestino.id))
       }
       statements.push(registrarParcela(db, tabela, {
-        id: id(), rateio_id: r.id, conta_receber_id: null, tipo_pagador: 'COTISTA', pagador_cotista_id: p.pagador_cotista_id,
-        valor_centavos: a.valor_centavos, data_pagamento: p.data_pagamento, conta_bancaria_id: null,
+        id: id(), rateio_id: rateioDestino.id, conta_receber_id: null, tipo_pagador: 'COTISTA', pagador_cotista_id: p.pagador_cotista_id,
+        valor_centavos: valor, data_pagamento: p.data_pagamento, conta_bancaria_id: null,
         comprovante_url: nullableText(p.comprovante_url), forma_pagamento: nullableText(p.forma_pagamento), observacoes: nullableText(p.observacoes),
-        status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${r.id}`, criado_por: userId,
+        status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${rateioDestino.id}`, criado_por: userId,
       }))
       statements.push(updateStatement(db, schema, tabela, {
-        valor_pago_real_centavos: next, status: next >= Number(r.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
+        valor_pago_real_centavos: next, status: next >= Number(rateioDestino.valor_rateado_centavos) ? (movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE') : 'EM_ABERTO',
         data_pagamento: p.data_pagamento,
-        ...(schema.get(tabela)?.has('url_doc') && p.comprovante_url && !r.url_doc ? { url_doc: p.comprovante_url } : {}),
+        ...(schema.get(tabela)?.has('url_doc') && p.comprovante_url && !rateioDestino.url_doc ? { url_doc: p.comprovante_url } : {}),
         pago_por: p.pagador_cotista_id, pago_diretamente: 1, registrado_por: registradoPor, atualizado_em: new Date().toISOString(),
-      }, 'id = ?', [r.id]))
+      }, 'id = ?', [rateioDestino.id]))
+      if (destino) {
+        for (const allocation of allocations) {
+          const responsabilidade = rows.find(r => r.id === allocation.rateio_id)
+          if (!responsabilidade || responsabilidade.id === rateioDestino.id) continue
+          // A linha continua responsável apenas pelo seu valor rateado, mas o
+          // pagador deve aparecer nela também. O desembolso real não é
+          // duplicado: permanece concentrado na linha do pagador.
+          statements.push(updateStatement(db, schema, tabela, {
+            valor_pago_real_centavos: 0,
+            status: movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE',
+            data_pagamento: p.data_pagamento,
+            pago_por: p.pagador_cotista_id,
+            pago_diretamente: 1,
+            registrado_por: registradoPor,
+            atualizado_em: new Date().toISOString(),
+          }, 'id = ?', [responsabilidade.id]))
+        }
+      }
     }
   }
   const dataPagamentoGrupo = [...datasAtualizadas.values()].filter((data): data is string => Boolean(data)).sort().pop() ?? null

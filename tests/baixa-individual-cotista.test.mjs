@@ -499,6 +499,7 @@ test('um cotista quita toda despesa no fechamento mantendo custos e crédito do 
   const rows = db.sqlite.prepare('SELECT * FROM rateio_despesas ORDER BY id').all();
   assert.deepEqual(rows.map(r => r.valor_rateado_centavos), [500000,500000]);
   assert.deepEqual(rows.map(r => r.pago_por), ['a','a']);
+  assert.deepEqual(rows.map(r => r.valor_pago_real_centavos), [1000000,0]);
   assert.deepEqual(rows.map(r => r.status), ['PAGO_DIRETAMENTE','PAGO_DIRETAMENTE']);
   const pagos = db.sqlite.prepare(`SELECT pagador_cotista_id, SUM(valor_centavos) AS valor FROM ${parcelasDoRateio('rateio_despesas')} WHERE status='CONFIRMADO' GROUP BY pagador_cotista_id`).all();
   assert.equal(pagos.length,1);
