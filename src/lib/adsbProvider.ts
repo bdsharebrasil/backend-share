@@ -21,7 +21,8 @@ type ReadsbAircraft = Record<string, unknown>
 type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean; retry_after_s?: number }
 
 const CACHE_TTL_COM_CHAVE_MS = 120_000
-const CACHE_TTL_SEM_CHAVE_MS = 270_000
+// Sem chave: abaixo dos 30 s de "ao_vivo", senão o próprio cache envelhece o sinal. Em 429 vale o Retry-After.
+const CACHE_TTL_SEM_CHAVE_MS = 20_000
 const FALLBACK_TTL_MS = 20 * 60_000
 const cache = new Map<string, { expiraEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
 const cacheFallback = new Map<string, { consultadoEm: number; resultado: ResultadoConsulta }>()

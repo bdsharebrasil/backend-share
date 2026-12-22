@@ -68,6 +68,25 @@ test('recupera por HEX quando a busca por matrícula não encontra o endereço c
   } finally { globalThis.fetch = anterior }
 })
 
+test('sem chave, o cache não envelhece a posição além do limite de ao vivo', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-22T16:00:00Z') })
+  configurarProvedor('adsb_lol')
+  const anterior = globalThis.fetch
+  let chamadas = 0
+  globalThis.fetch = async () => {
+    chamadas++
+    return Response.json({ ac: [{ hex: 'E492BC', r: 'PT-OJG', flight: 'PTOJG', lat: -20.6, lon: -50, alt_baro: 31950, seen_pos: 1 }] })
+  }
+  try {
+    for (let segundo = 0; segundo <= 300; segundo += 10) {
+      const { posicoes } = await buscarResultadoPosicoes({ hex: [], matriculas: ['PT-OJG'] })
+      assert.ok(posicoes[0].visto_ha_s <= 30, `posição com ${posicoes[0].visto_ha_s}s aos ${segundo}s`)
+      t.mock.timers.tick(10_000)
+    }
+    assert.equal(chamadas, 16, 'o cache ainda agrupa as consultas em janelas de 20 s')
+  } finally { globalThis.fetch = anterior }
+})
+
 test('HTTP 429 respeita Retry-After e bloqueia novas chamadas durante a janela', async () => {
   configurarProvedor('adsb_lol', 'chave-rate-limit')
   const anterior = globalThis.fetch
