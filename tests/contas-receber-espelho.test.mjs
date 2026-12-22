@@ -110,6 +110,26 @@ test('recebível de relatório ligado à entrada Share ignora rateio de custo pa
   } finally { sql.close(); }
 });
 
+test('recibo de receita Share sem rateio é baixa direta mesmo com cotista vinculado', async () => {
+  const { sql, db } = fixture(false);
+  sql.exec(`
+    UPDATE lancamentos SET origem_tipo = 'RECIBO_SAIDA', origem_id = 'recibo-1' WHERE id = 'lancamento-1';
+    UPDATE contas_areceber SET origem_tipo = 'RECIBO_SAIDA', origem_id = 'recibo-1', recibos_saida_id = 'recibo-1'
+      WHERE id = 'conta-1';
+  `);
+  try {
+    const response = await contasRoutes.request('/contas-areceber', {}, { SHARE_DB: db });
+    const body = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(body));
+    const conta = body.find(item => item.id === 'conta-1');
+    assert.equal(conta.tipoCaixa, 'SHARE');
+    assert.equal(conta.cotistaId, 'cotista-1');
+    assert.equal(conta.fonteLancamento, true);
+    assert.equal(conta.conciliacaoErro, null);
+    assert.deepEqual(conta.rateios, []);
+  } finally { sql.close(); }
+});
+
 test('listagem de 150 recebíveis respeita limite de 100 parâmetros do D1', async () => {
   const { sql, db } = fixture(false);
   for (let i = 2; i <= 150; i++) {

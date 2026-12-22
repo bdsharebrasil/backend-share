@@ -121,7 +121,10 @@ async function consultarContas(c: any, table: 'contas_apagar' | 'contas_areceber
     const recebimentoDiretoRelatorio = origemConta === 'RELATORIO_DESPESA_VIAGEM'
       && Boolean(allocation?.shareLancamentoId)
       && allocation?.rateios.length === 0
-    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA', 'ENTRADA_AVULSA'].includes(origemConta)))
+    const recebimentoDiretoReciboShare = origemConta === 'RECIBO_SAIDA'
+      && Boolean(conta.lancamentoId && conta.tipoCaixa === 'SHARE')
+      && !allocation?.rateios.length
+    const fonteLancamento = Boolean(recebimentoDiretoRelatorio || recebimentoDiretoReciboShare || (conta.lancamentoId && conta.tipoCaixa === 'SHARE' && !conta.cotistaId && !allocation?.rateios.length && ['RECEITA', 'DESPESA', 'ENTRADA_AVULSA'].includes(origemConta)))
     return {
       ...conta,
       ...(recebimentoDiretoRelatorio ? { lancamentoId: allocation!.shareLancamentoId, tipoCaixa: 'SHARE' } : {}),
