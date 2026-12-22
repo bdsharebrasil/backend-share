@@ -6,6 +6,8 @@ import { criarClassificadorCategoriaCotista } from './financeiro/categoriaCotist
 import { usuarioPodeAcessarCaixaShare } from './financeiro/access'
 import { Hono } from 'hono'
 import { cancelarLancamentoComEspelhos } from './financeiro/cancelarLancamento'
+import { usuarioTemPapel } from './financeiro/financeiroAuth'
+import { excluirLancamentosEmCascata } from './financeiro/exclusaoLancamentos'
 import { editarMovimentoHolding } from './financeiro/editarMovimentoHolding'
 import { prepararCorrecaoFluxoShare } from './financeiro/corrigirFluxoShare'
 import {
@@ -1169,6 +1171,20 @@ financeiroRoutes.delete('/lancamentos/:id', async (c) => {
     return c.json({ ok: true, id, status: 'CANCELADO', origem })
   } catch (error) { return errorResponse(c, error) }
 })
+financeiroRoutes.post('/lancamentos/exclusao-em-lote', async (c) => {
+  try {
+    const db = c.env.SHARE_DB
+    const userId = c.get('userId') || null
+    if (!userId) return c.json({ error: 'nao_autorizado' }, 401)
+    const permitido = await usuarioTemPapel(db, userId, ['admin', 'administrador', 'gestor_master', 'gestormaster', 'financeiro_master', 'financeiromaster'])
+    if (!permitido) return c.json({ error: 'financeiro_cotista_nao_autorizado' }, 403)
+    const body: Record<string, unknown> = await c.req.json<Record<string, unknown>>().catch(() => ({}))
+    const ids = Array.isArray(body.ids) ? body.ids : typeof body.id === 'string' ? [body.id] : []
+    const resultado = await excluirLancamentosEmCascata(db, ids, userId)
+    return c.json({ ok: true, ...resultado })
+  } catch (error) { return errorResponse(c, error) }
+})
+
 financeiroRoutes.get('/lancamentos/:id/contexto-baixa', async (c) => {
   try {
     const db = c.env.SHARE_DB
