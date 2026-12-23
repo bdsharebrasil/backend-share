@@ -4,6 +4,7 @@ import { checkRateLimit } from '../../lib/cache'
 import { getAuthenticatedUserId } from '../../lib/auth'
 import { mapearPayloadPln, textoIcao, type SigmaIdentity } from './mapper'
 import { validarFormulario } from './validacao'
+import { textoDla, classificarResposta, tituloMensagem } from './dla'
 import type { FormularioIcao } from './tipos'
 import { assertSigmaLoginConfigured, SigmaError, sigmaLogin, sigmaRequest } from './sigma-client'
 
@@ -132,6 +133,7 @@ plnRoutes.post('/pln/validar', async c => {
     const userId = c.get('plnUserId')
     const formHash = await digest(formulario)
     await audit(c, userId, formHash, formulario, { erros }, 'INVALID', null)
+    await registrarMensagem(c, userId, 'REJEICAO', null, null, null, erros.map(item => `${item.campo}: ${item.mensagem}`).join('\n'))
     return c.json({ erro: 'formulario_invalido', status: 'INVALID', erros, warnings: [], submitButtonEnabled: false }, 422)
   }
   try {
@@ -158,6 +160,14 @@ plnRoutes.post('/pln/validar', async c => {
     await c.env.SHARE_DB.prepare(`INSERT INTO pln_validacoes (user_id,payload_hash,form_hash,payload_json,status,expires_at,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(user_id,payload_hash) DO UPDATE SET form_hash=excluded.form_hash,payload_json=excluded.payload_json,status=excluded.status,expires_at=excluded.expires_at,created_at=excluded.created_at`)
       .bind(userId, payloadHash, await digest({ formulario, awareDcerta }), JSON.stringify(payloadParaEnvio), status, Date.now() + VALIDATION_TTL_SECONDS * 1000, new Date().toISOString()).run()
     await audit(c, userId, payloadHash, payloadParaEnvio, result, 'VALIDADO', null)
+    const tipoValidacao = classificarResposta(status, result.notificationMessages)
+    const textoValidacao = [
+      `Status SIGMA: ${status}`,
+      ...(Array.isArray(result.notificationMessages) ? result.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : []),
+      ...(Array.isArray(result.warnings) ? result.warnings.map((item: unknown) => `Aviso: ${typeof item === 'string' ? item : JSON.stringify(item)}`) : []),
+      `Texto ICAO validado:\n${textoIcao(formulario, identity)}`,
+    ].join('\n')
+    await registrarMensagem(c, userId, tipoValidacao === 'OUTRO' ? 'VALIDACAO' : tipoValidacao, payloadHash, null, null, textoValidacao)
     return c.json({ status, warnings: Array.isArray(result.warnings) ? result.warnings : [], notificationMessages: Array.isArray(result.notificationMessages) ? result.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : [], showComplianceModal: Boolean(result.showComplianceModal), currentField18: result.currentField18 ?? payload.icaoMessage.otherInfo, draftId, submitButtonEnabled: true, payloadHash, textoIcao: textoIcao(formulario, identity) })
   } catch (error) { const e = safeError(error); return c.json({ erro: e.erro }, e.status as any) }
 })
@@ -199,10 +209,16 @@ plnRoutes.post('/pln/enviar', async c => {
     }
     await c.env.SHARE_DB.prepare("UPDATE pln_envios SET status='ENVIADO',message_id=?3 WHERE user_id=?1 AND payload_hash=?2").bind(userId, payloadHash, messageId).run()
     await audit(c, userId, payloadHash, payload, response, 'ENVIADO', messageId)
+    const textoEnvio = [
+      `Protocolo PLN: ${messageId}`,
+      ...(Array.isArray(response.notificationMessages) ? response.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : []),
+    ].join('\n')
+    await registrarMensagem(c, userId, 'ENVIO', payloadHash, messageId, null, textoEnvio)
     return c.json({ messageId, notificationMessages: Array.isArray(response.notificationMessages) ? response.notificationMessages : [] })
   } catch (error) {
     await c.env.SHARE_DB.prepare("UPDATE pln_envios SET status='RESULTADO_INCERTO' WHERE user_id=?1 AND payload_hash=?2").bind(userId, payloadHash).run().catch(() => undefined)
     await audit(c, userId, payloadHash, payload, { erro: 'resultado_indeterminado' }, 'RESULTADO_INCERTO', null).catch(() => undefined)
+    await registrarMensagem(c, userId, 'REJEICAO', payloadHash, null, null, 'O envio ao PLN não foi confirmado. O protocolo ficou incerto e precisa ser conciliado no SIGMA antes de reenviar.').catch(() => undefined)
     const e = safeError(error)
     return c.json({ erro: e.erro, protocoloIncerto: true }, e.status as any)
   }
@@ -211,6 +227,92 @@ plnRoutes.post('/pln/enviar', async c => {
 plnRoutes.get('/pln/historico', async c => {
   const rows = await c.env.SHARE_DB.prepare('SELECT payload_hash,status,message_id,created_at FROM pln_envios WHERE user_id=?1 ORDER BY created_at DESC LIMIT 50').bind(c.get('plnUserId')).all<{ payload_hash: string; status: string; message_id: string | null; created_at: string }>()
   return c.json({ envios: rows.results ?? [] })
+})
+
+async function registrarMensagem(c: any, userId: string, tipo: string, payloadHash: string | null, messageId: string | null, planoId: string | null, texto: string) {
+  await c.env.SHARE_DB.prepare('INSERT INTO pln_mensagens (id,user_id,tipo,titulo,texto,payload_hash,message_id,plano_id,status,created_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)')
+    .bind(crypto.randomUUID(), userId, tipo, tituloMensagem(tipo), texto, payloadHash, messageId, planoId, 'NAO_LIDA', new Date().toISOString()).run()
+}
+
+plnRoutes.get('/pln/mensagens', async c => {
+  const userId = c.get('plnUserId')
+  const rows = await c.env.SHARE_DB.prepare('SELECT id,tipo,titulo,texto,payload_hash,message_id,plano_id,status,lida_em,created_at FROM pln_mensagens WHERE user_id=?1 ORDER BY created_at DESC LIMIT 100').bind(userId).all<any>()
+  const mensagens = rows.results ?? []
+  const naoLidas = mensagens.filter((item: any) => item.status === 'NAO_LIDA').length
+  return c.json({ mensagens, naoLidas })
+})
+
+plnRoutes.post('/pln/mensagens/:id/ler', async c => {
+  const userId = c.get('plnUserId')
+  const id = c.req.param('id')
+  const result = await c.env.SHARE_DB.prepare("UPDATE pln_mensagens SET status='LIDA',lida_em=?2 WHERE id=?1 AND user_id=?3").bind(id, new Date().toISOString(), userId).run()
+  if (!result.meta?.changes) return c.json({ erro: 'mensagem_nao_encontrada' }, 404)
+  return c.json({ ok: true })
+})
+
+plnRoutes.post('/pln/mensagens/:id/dla', async c => {
+  const userId = c.get('plnUserId')
+  const id = c.req.param('id')
+  const body = await c.req.json<any>().catch(() => null)
+  const motivo = typeof body?.motivo === 'string' ? body.motivo.trim().slice(0, 500) : ''
+  const mensagem = await c.env.SHARE_DB.prepare('SELECT id,tipo,payload_hash,message_id,plano_id FROM pln_mensagens WHERE id=?1 AND user_id=?2 LIMIT 1').bind(id, userId).first<any>()
+  if (!mensagem) return c.json({ erro: 'mensagem_nao_encontrada' }, 404)
+  if (!['APROVACAO', 'ENVIO'].includes(mensagem.tipo)) return c.json({ erro: 'dla_requer_plano_aprovado' }, 422)
+  let formulario: FormularioIcao | null = null
+  if (mensagem.payload_hash) {
+    const validacao = await c.env.SHARE_DB.prepare('SELECT payload_json FROM pln_validacoes WHERE user_id=?1 AND payload_hash=?2 LIMIT 1').bind(userId, mensagem.payload_hash).first<{ payload_json: string }>()
+    if (validacao?.payload_json) {
+      try {
+        const payload = JSON.parse(validacao.payload_json) as any
+        const f = payload?.icaoMessage ?? {}
+        formulario = {
+          identificacao: String(f.indicative ?? ''), regraVoo: String(f.flightRule ?? 'V'), tipoVoo: String(f.flightType ?? 'G'), numeroAeronaves: String(f.number ?? 1),
+          tipoAeronave: String(f.aircraftType ?? ''), esteira: String(f.wakeTurbulence ?? ''), equipamento: String(f.navCom ?? ''),
+          adep: String(f.adep ?? ''), dataVoo: '', eobt: String(f.eobt ?? ''), velocidade: String(f.cruiseSpeed ?? ''), nivel: String(f.flightLevel ?? ''),
+          rota: String(f.route ?? ''), ades: String(f.ades ?? ''), eet: String(f.eet ?? ''), alternado1: String(f.firstAltn ?? ''),
+          alternado2: String(f.secondAltn ?? ''), outrasInformacoes: String(f.otherInfo ?? ''), autonomia: '', pessoasABordo: '',
+          radioEmergencia: '', sobrevivencia: '', coletes: '', botes: '', corAeronave: '', observacoes: '', piloto: '',
+        } as FormularioIcao
+      } catch { formulario = null }
+    }
+  }
+  const planoId = typeof body?.planoId === 'string' && body.planoId.trim() ? body.planoId.trim() : (mensagem.plano_id ?? null)
+  if (!formulario && planoId) {
+    const plano = await c.env.SHARE_DB.prepare('SELECT payload_json FROM planos_voo WHERE id=?1 LIMIT 1').bind(planoId).first<{ payload_json: string }>()
+    if (plano?.payload_json) {
+      try {
+        const salvo = JSON.parse(plano.payload_json) as any
+        if (salvo?.created_by && salvo.created_by !== userId) return c.json({ erro: 'plano_nao_autorizado' }, 403)
+        formulario = (salvo?.form ?? null) as FormularioIcao | null
+      } catch { formulario = null }
+    }
+  }
+  if (!formulario) return c.json({ erro: 'plano_original_nao_encontrado' }, 422)
+  const texto = textoDla(formulario)
+  const dlaId = crypto.randomUUID()
+  const agora = new Date().toISOString()
+  await c.env.SHARE_DB.prepare('INSERT INTO pln_dlas (id,user_id,plano_id,mensagem_id,payload_hash,protocolo,texto_dla,status,motivo,created_at,updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)')
+    .bind(dlaId, userId, planoId, id, mensagem.payload_hash ?? null, mensagem.message_id ?? null, texto, 'RASCUNHO', motivo || null, agora, agora).run()
+  return c.json({ dla: { id: dlaId, texto_dla: texto, status: 'RASCUNHO', protocolo: mensagem.message_id ?? null, criado_em: agora } }, 201)
+})
+
+plnRoutes.get('/pln/dlas', async c => {
+  const userId = c.get('plnUserId')
+  const rows = await c.env.SHARE_DB.prepare('SELECT id,plano_id,mensagem_id,payload_hash,protocolo,texto_dla,status,motivo,created_at,updated_at FROM pln_dlas WHERE user_id=?1 ORDER BY created_at DESC LIMIT 50').bind(userId).all<any>()
+  return c.json({ dlas: rows.results ?? [] })
+})
+
+plnRoutes.get('/pln/historico-detalhado', async c => {
+  const userId = c.get('plnUserId')
+  const rows = await c.env.SHARE_DB.prepare('SELECT id,payload_hash,status,message_id,timestamp,resposta_json FROM pln_auditoria WHERE user_id=?1 ORDER BY timestamp DESC LIMIT 50').bind(userId).all<any>()
+  const itens = (rows.results ?? []).map((row: any) => {
+    let resposta: unknown = null
+    try { resposta = JSON.parse(row.resposta_json) } catch { resposta = null }
+    const mensagens = resposta && typeof resposta === 'object' ? (resposta as any).notificationMessages : undefined
+    const tipo = row.status === 'ENVIADO' ? 'ENVIO' : row.status === 'VALIDADO' ? classificarResposta((resposta as any)?.status, mensagens) : 'OUTRO'
+    return { id: row.id, payload_hash: row.payload_hash, status: row.status, message_id: row.message_id, timestamp: row.timestamp, tipo, resposta }
+  })
+  return c.json({ historico: itens })
 })
 
 function parseSigmaIdentity(_userDetails: unknown, _aftnAddress: unknown): SigmaIdentity {
