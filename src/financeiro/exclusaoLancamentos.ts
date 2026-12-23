@@ -19,6 +19,15 @@ import { listarTodos } from './repositories/d1'
  * de `custos_voos_emprestimo` é `recibo_id`, não `id`). Por isso cada consulta
  * e cada DELETE são montados somente quando a tabela/coluna existe de fato —
  * consultar uma coluna ausente lança erro no D1 e derrubava a exclusão com 500.
+ *
+ * A detecção de schema NÃO usa `sqlite_master` nem `pragma_table_info(?)`
+ * parametrizado: em produção o D1 rejeita essas leituras com
+ * `D1_ERROR: not authorized: SQLITE_AUTH` (o authorizer do D1 bloqueia
+ * introspecção via prepared statement), o que derrubava 100% da exclusão em
+ * lote com 500 logo na primeira consulta. Em vez disso, cada tabela/coluna
+ * que a cascata usa é confirmada com um SELECT normal (`LIMIT 0` devolve as
+ * chaves da linha mesmo sem linhas; tabela/coluna ausente lança erro e é
+ * tratada como "não existe"). É o mesmo padrão já usado em outras rotas.
  */
 export type ResultadoExclusaoLancamentos = {
   excluidos: string[]
@@ -40,12 +49,43 @@ const TAMANHO_LOTE = 40
 // LIMIT/OFFSET (2 parâmetros), então as listas IN são fatiadas com margem.
 const PARAMETROS_POR_CONSULTA = 80
 
+// Tabelas e colunas que a cascata consulta. Só o que está aqui é sondado —
+// nada de varrer `sqlite_master`, que o D1 bloqueia com SQLITE_AUTH.
+const TABELAS_DA_CASCATA = [
+  'lancamentos',
+  'contas_apagar',
+  'contas_areceber',
+  'rateio_despesas',
+  'reembolsos',
+  'recibos',
+  'recibo_rateio',
+  'custos_voos_emprestimo',
+  'envio_despesas',
+  'financeiro_vinculos',
+  'financeiro_baixa_revisoes',
+  'auditoria_financeira',
+] as const
+const COLUNAS_SONDADAS: Record<(typeof TABELAS_DA_CASCATA)[number], string[]> = {
+  lancamentos: ['id', 'tipo_caixa', 'status', 'origem_id', 'origem_tipo', 'idempotency_key'],
+  contas_apagar: ['id', 'lancamento_id', 'lancamentos_id'],
+  contas_areceber: ['id', 'lancamento_id', 'lancamentos_id', 'idempotency_key'],
+  rateio_despesas: ['id', 'lancamento_id', 'conta_apagar_id', 'conta_receber_id', 'valor_pago_real_centavos', 'status'],
+  reembolsos: ['id', 'lancamento_origem_id', 'lancamento_cliente_id', 'conta_receber_id'],
+  recibos: ['id', 'lancamento_id'],
+  recibo_rateio: ['id', 'recibo_id', 'rateio_id'],
+  custos_voos_emprestimo: ['id', 'recibo_id', 'lancamento_id'],
+  envio_despesas: ['id', 'lancamento_id'],
+  financeiro_vinculos: ['id', 'origem_id', 'destino_id'],
+  financeiro_baixa_revisoes: ['chave'],
+  auditoria_financeira: ['entidade', 'entidade_id', 'operacao', 'motivo', 'usuario_id', 'id'],
+}
+
 const texto = (valor: unknown) => (typeof valor === 'string' ? valor.trim() : valor == null ? '' : String(valor).trim())
 const maiusculo = (valor: unknown) => texto(valor).toUpperCase()
 const emLista = (valores: string[]) => valores.map(() => '?').join(', ')
 const temColuna = (colunas: Colunas, tabela: string, coluna: string) => colunas.get(tabela)?.has(coluna) ?? false
-// `contas_apagar`/`contas_areceber` já foram gravadas com `lancamento_id` e com
-// `lancamentos_id`; usa-se a coluna que existir no banco consultado.
+// `contas_apagar`/`contas_areceber` já foram gravadas com `lancamentos_id` e com
+// `lancamento_id`; usa-se a coluna que existir no banco consultado.
 const colunaLancamento = (colunas: Colunas, tabela: string): string | null =>
   temColuna(colunas, tabela, 'lancamentos_id')
     ? 'lancamentos_id'
@@ -53,12 +93,33 @@ const colunaLancamento = (colunas: Colunas, tabela: string): string | null =>
       ? 'lancamento_id'
       : null
 
+/**
+ * Confirma uma coluna com SELECT normal (sem bind). `LIMIT 0` não retorna
+ * linhas, mas o prepare já falha se tabela/coluna não existir — erro de
+ * schema independe de haver linhas, então a sonda funciona até com a
+ * tabela vazia.
+ */
+async function colunaExiste(db: D1Database, tabela: string, coluna: string): Promise<boolean> {
+  try {
+    // `SELECT <coluna> ... LIMIT 0` já falha no prepare se a coluna/tabela
+    // não existir (erro de schema), independentemente de haver linhas.
+    await db.prepare(`SELECT ${coluna} FROM ${tabela} LIMIT 0`).all()
+    return true
+  } catch {
+    return false
+  }
+}
+
 async function carregarColunas(db: D1Database): Promise<Colunas> {
-  const tabelas = await listarTodos(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'")
   const colunas: Colunas = new Map()
-  for (const { name } of tabelas) {
-    const info = await listarTodos(db, 'SELECT name FROM pragma_table_info(?)', String(name))
-    colunas.set(String(name), new Set(info.map((coluna) => String(coluna.name))))
+  for (const tabela of TABELAS_DA_CASCATA) {
+    const presentes = new Set<string>()
+    // Sonda uma coluna por vez: tabela ausente => todas falham e a tabela
+    // fica fora do mapa (comportamento idêntico ao antigo `colunas.has()`).
+    for (const coluna of COLUNAS_SONDADAS[tabela]) {
+      if (await colunaExiste(db, tabela, coluna)) presentes.add(coluna)
+    }
+    if (presentes.size) colunas.set(tabela, presentes)
   }
   return colunas
 }

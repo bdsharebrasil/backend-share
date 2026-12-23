@@ -201,3 +201,36 @@ test('muitos lançamentos não estouram o limite de parâmetros do D1', async ()
     assert.equal(sql.prepare("SELECT COUNT(*) n FROM lancamentos WHERE id LIKE 'desp-lote-%'").get().n, 0);
   } finally { sql.close(); }
 });
+
+// Regressão do 500 em produção (2026-12-23): o D1 rejeita leitura de
+// `sqlite_master`/`pragma_table_info(?)` com "D1_ERROR: not authorized:
+// SQLITE_AUTH". A cascata antiga chamava isso em `carregarColunas` e toda
+// exclusão em lote falhava antes de apagar qualquer coisa — enquanto a
+// exclusão unitária (que só cancela via UPDATE) funcionava. Este dublê
+// reproduz o bloqueio: qualquer consulta às tabelas de schema lança o
+// mesmo erro, e a exclusão precisa concluir mesmo assim, detectando
+// colunas por SELECT normal.
+test('exclusão em lote funciona mesmo com D1 bloqueando sqlite_master/pragma (SQLITE_AUTH)', async () => {
+  const { sql, db: base } = bancoProducao();
+  try {
+    const bloqueado = (query) => /sqlite_master|pragma_table_info/i.test(query);
+    const wrap = (query, params = []) => ({
+      bind(...args) { return wrap(query, args); },
+      first: async () => {
+        if (bloqueado(query)) throw new Error('D1_ERROR: not authorized: SQLITE_AUTH');
+        return sql.prepare(query).get(...params) ?? null;
+      },
+      all: async () => {
+        if (bloqueado(query)) throw new Error('D1_ERROR: not authorized: SQLITE_AUTH');
+        return { results: sql.prepare(query).all(...params) };
+      },
+      run: async () => ({ meta: { changes: sql.prepare(query).run(...params).changes } }),
+    });
+    const dbD1 = { prepare: wrap, batch: base.batch };
+    const resultado = await excluirLancamentosEmCascata(dbD1, ['r-1'], null);
+    assert.deepEqual(resultado.excluidos, ['desp-1']);
+    assert.equal(resultado.rateios, 1);
+    assert.equal(existe(sql, 'lancamentos', 'desp-1'), false);
+    assert.equal(sql.prepare('SELECT COUNT(*) n FROM custos_voos_emprestimo').get().n, 0);
+  } finally { sql.close(); }
+});
