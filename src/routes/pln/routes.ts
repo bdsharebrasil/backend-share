@@ -6,12 +6,12 @@ import { mapearPayloadPln, textoIcao, type SigmaIdentity } from './mapper'
 import { validarFormulario } from './validacao'
 import { textoDla, classificarResposta, tituloMensagem } from './dla'
 import type { FormularioIcao } from './tipos'
-import { assertSigmaLoginConfigured, SigmaError, sigmaLogin, sigmaRequest } from './sigma-client'
+import { assertSigmaConfigured, assertSigmaLoginConfigured, SigmaError, sigmaLogin, sigmaRequest } from './sigma-client'
 
 type Env = {
   SHARE_DB: D1Database; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace
   SUPABASE_URL?: string; SUPABASE_ANON_KEY?: string; SUPABASE_SERVICE_ROLE_KEY?: string; VITE_SUPABASE_PUBLISHABLE_KEY?: string
-  SIGMA_USUARIO_KEY?: string; SIGMA_SENHA_KEY?: string; PLN_ENVIO_HABILITADO?: string
+  SIGMA_USUARIO_KEY?: string; SIGMA_SENHA_KEY?: string; SIGMA_AFTN_SENDER?: string; PLN_ENVIO_HABILITADO?: string
 }
 type Variables = { plnUserId: string }
 export const plnRoutes = new Hono<{ Bindings: Env; Variables: Variables }>()
@@ -86,11 +86,26 @@ async function callWithSession<T>(c: any, name: 'getUserDetails' | 'getAftnAddre
   }
 }
 function safeError(error: unknown) {
-  if (error instanceof SigmaError) return { erro: error.code, status: error.status }
+  if (error instanceof SigmaError) return { erro: error.code, status: error.status, detalhe: error.details, sigmaStatus: error.sigmaStatus }
   return { erro: 'PLN_INDISPONIVEL', status: 503 }
 }
 
-plnRoutes.get('/pln/credenciais', c => c.json({ cadastrado: hasCredentials(c.env), usuarioMascarado: mask(c.env.SIGMA_USUARIO_KEY), atualizadoEm: null, origem: 'worker_secret', envioHabilitado: c.env.PLN_ENVIO_HABILITADO === 'true' }))
+function sigmaOperacoesConfiguradas(): boolean {
+  try { assertSigmaConfigured(); return true } catch { return false }
+}
+
+plnRoutes.get('/pln/credenciais', c => {
+  const cadastrado = hasCredentials(c.env)
+  const integracaoConfigurada = sigmaOperacoesConfiguradas()
+  const envioHabilitado = cadastrado && integracaoConfigurada && c.env.PLN_ENVIO_HABILITADO !== 'false'
+  return c.json({
+    cadastrado, usuarioMascarado: mask(c.env.SIGMA_USUARIO_KEY), atualizadoEm: null, origem: 'worker_secret',
+    integracaoConfigurada, envioHabilitado,
+    motivoIndisponibilidade: !cadastrado ? 'SIGMA_CREDENCIAIS_DO_WORKER_NAO_CONFIGURADAS'
+      : !integracaoConfigurada ? 'SIGMA_ENDPOINTS_TODO'
+        : c.env.PLN_ENVIO_HABILITADO === 'false' ? 'envio_pln_desabilitado' : null,
+  })
+})
 
 plnRoutes.post('/pln/conectar', async c => {
   const allowed = await limit(c, 'conectar', 5)
@@ -101,7 +116,7 @@ plnRoutes.post('/pln/conectar', async c => {
     return c.json({ conectado: true })
   } catch (error) {
     const e = safeError(error)
-    return c.json({ erro: e.erro }, e.status as any)
+    return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus }, e.status as any)
   }
 })
 
@@ -114,7 +129,7 @@ plnRoutes.post('/pln/desconectar', async c => {
     return c.json({ desconectado: true })
   } catch (error) {
     const e = safeError(error)
-    return c.json({ erro: e.erro }, e.status as any)
+    return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus }, e.status as any)
   }
 })
 
@@ -128,6 +143,7 @@ plnRoutes.post('/pln/validar', async c => {
   if (!formulario) return c.json({ erro: 'formulario_invalido' }, 400)
   const confirmacoes = body?.confirmacoes && typeof body.confirmacoes === 'object' ? body.confirmacoes : {}
   if (confirmacoes.awareDcerta !== undefined && typeof confirmacoes.awareDcerta !== 'boolean') return c.json({ erro: 'confirmacao_invalida' }, 400)
+  try { assertSigmaConfigured() } catch (error) { const e = safeError(error); return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus }, e.status as any) }
   const erros = validarFormulario(formulario)
   if (erros.length) {
     const userId = c.get('plnUserId')
@@ -137,12 +153,7 @@ plnRoutes.post('/pln/validar', async c => {
     return c.json({ erro: 'formulario_invalido', status: 'INVALID', erros, warnings: [], submitButtonEnabled: false }, 422)
   }
   try {
-    const [userDetails, aftnAddress] = await Promise.all([
-      callWithSession<unknown>(c, 'getUserDetails'), callWithSession<unknown>(c, 'getAftnAddress'),
-    ])
-    // TODO DevTools: implementar extração dos campos reais de getUserDetails e getAftnAddress.
-    // Até confirmar o contrato real, não formar payload operacional nem chamar o PLN.
-    const identity = parseSigmaIdentity(userDetails, aftnAddress)
+    const identity = parseSigmaIdentity(body?.identidade, c.env.SIGMA_AFTN_SENDER)
     const awareDcerta = confirmacoes.awareDcerta === true
     const payload = mapearPayloadPln(formulario, identity, awareDcerta)
     const result = await callWithSession<any>(c, 'validateMessage', payload)
@@ -169,11 +180,12 @@ plnRoutes.post('/pln/validar', async c => {
     ].join('\n')
     await registrarMensagem(c, userId, tipoValidacao === 'OUTRO' ? 'VALIDACAO' : tipoValidacao, payloadHash, null, null, textoValidacao)
     return c.json({ status, warnings: Array.isArray(result.warnings) ? result.warnings : [], notificationMessages: Array.isArray(result.notificationMessages) ? result.notificationMessages.map((item: unknown) => typeof item === 'string' ? item : JSON.stringify(item)) : [], showComplianceModal: Boolean(result.showComplianceModal), currentField18: result.currentField18 ?? payload.icaoMessage.otherInfo, draftId, submitButtonEnabled: true, payloadHash, textoIcao: textoIcao(formulario, identity) })
-  } catch (error) { const e = safeError(error); return c.json({ erro: e.erro }, e.status as any) }
+  } catch (error) { const e = safeError(error); return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus }, e.status as any) }
 })
 
 plnRoutes.post('/pln/enviar', async c => {
-  if (c.env.PLN_ENVIO_HABILITADO !== 'true') return c.json({ erro: 'envio_pln_desabilitado' }, 403)
+  if (c.env.PLN_ENVIO_HABILITADO === 'false') return c.json({ erro: 'envio_pln_desabilitado' }, 403)
+  try { assertSigmaConfigured() } catch (error) { const e = safeError(error); return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus }, e.status as any) }
   const allowed = await limit(c, 'enviar', 3)
   if (allowed === false) return c.json({ erro: 'limite_de_envios_excedido' }, 429)
   if (allowed === null) return c.json({ erro: 'rate_limit_indisponivel' }, 503)
@@ -205,7 +217,7 @@ plnRoutes.post('/pln/enviar', async c => {
     if (!messageId) {
       await c.env.SHARE_DB.prepare("UPDATE pln_envios SET status='RESULTADO_INCERTO' WHERE user_id=?1 AND payload_hash=?2").bind(userId, payloadHash).run()
       await audit(c, userId, payloadHash, payload, { erro: 'SIGMA_RESPOSTA_ENVIO_SEM_MESSAGE_ID' }, 'RESULTADO_INCERTO', null)
-      return c.json({ erro: 'SIGMA_RESPOSTA_ENVIO_SEM_MESSAGE_ID', protocoloIncerto: true }, 502)
+      return c.json({ erro: 'SIGMA_RESPOSTA_ENVIO_SEM_MESSAGE_ID', resposta: response, protocoloIncerto: true }, 502)
     }
     await c.env.SHARE_DB.prepare("UPDATE pln_envios SET status='ENVIADO',message_id=?3 WHERE user_id=?1 AND payload_hash=?2").bind(userId, payloadHash, messageId).run()
     await audit(c, userId, payloadHash, payload, response, 'ENVIADO', messageId)
@@ -220,7 +232,7 @@ plnRoutes.post('/pln/enviar', async c => {
     await audit(c, userId, payloadHash, payload, { erro: 'resultado_indeterminado' }, 'RESULTADO_INCERTO', null).catch(() => undefined)
     await registrarMensagem(c, userId, 'REJEICAO', payloadHash, null, null, 'O envio ao PLN não foi confirmado. O protocolo ficou incerto e precisa ser conciliado no SIGMA antes de reenviar.').catch(() => undefined)
     const e = safeError(error)
-    return c.json({ erro: e.erro, protocoloIncerto: true }, e.status as any)
+    return c.json({ erro: e.erro, detalhe: e.detalhe, sigmaStatus: e.sigmaStatus, protocoloIncerto: true }, e.status as any)
   }
 })
 
@@ -315,8 +327,13 @@ plnRoutes.get('/pln/historico-detalhado', async c => {
   return c.json({ historico: itens })
 })
 
-function parseSigmaIdentity(_userDetails: unknown, _aftnAddress: unknown): SigmaIdentity {
-  throw new SigmaError('SIGMA_ENDPOINTS_TODO', 503)
+function parseSigmaIdentity(value: unknown, aftnSender: string | undefined): SigmaIdentity {
+  const identity = value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {}
+  const filledBy = typeof identity.filledBy === 'string' ? identity.filledBy.trim() : ''
+  const anacCode = typeof identity.anacCode === 'string' ? identity.anacCode.trim() : ''
+  const phoneNumber = typeof identity.phoneNumber === 'string' ? identity.phoneNumber.trim() : ''
+  if (!filledBy || !anacCode || !phoneNumber) throw new SigmaError('PERFIL_ASSINATURA_INCOMPLETO', 422)
+  return { aftn: (aftnSender || 'SBSPSIGX').trim(), filledBy, anacCode, phoneNumber }
 }
 async function audit(c: any, userId: string, hash: string, payload: unknown, response: unknown, status: string, messageId: string | null) {
   await c.env.SHARE_DB.prepare('INSERT INTO pln_auditoria (id,user_id,payload_hash,payload_json,resposta_json,status,message_id,timestamp) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)')

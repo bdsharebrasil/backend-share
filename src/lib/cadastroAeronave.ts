@@ -1,5 +1,5 @@
 const camposIcao = [
-  'icao_hex', 'designador_icao', 'esteira_turbulencia', 'equipamentos_icao', 'vigilancia_icao', 'pbn_icao',
+  'icao_hex', 'designador_icao', 'esteira_turbulencia', 'equipamentos_icao', 'vigilancia_icao', 'pbn_icao', 'operador',
   'cor_marcas', 'radio_emergencia_icao', 'equipamento_sobrevivencia_icao', 'coletes_salva_vidas_icao', 'botes_icao',
 ] as const
 

@@ -6,7 +6,15 @@ const hhmm = (v: unknown) => clean(v).replace(':', '')
 const truth = (source: string, flag: string) => clean(source).includes(flag)
 
 function otherInfo(form: FormularioIcao, aftn: string): string {
-  const parts = clean(form.outrasInformacoes).split(/\s+/).filter(Boolean)
+  const raw = clean(form.outrasInformacoes)
+  const item19 = /-E\//i.exec(raw)
+  let item18 = raw
+  if (item19?.index !== undefined) {
+    const suffix = raw.slice(item19.index)
+    const nextIndicator = /\s+(?=(?:RMK|REG|TYP|PBN|NAV|DAT|SUR|DEP|DEST|DOF|SEL|CODE|DLE|OPR|ORGN|PER|ALTN|RALT|TALT|RIF|STS|COM|EET|TAS|IFP)\/)/i.exec(suffix)
+    item18 = `${raw.slice(0, item19.index).trim()}${nextIndicator ? ` ${suffix.slice(nextIndicator.index).trim()}` : ''}`.trim()
+  }
+  const parts = item18.split(/\s+/).filter(Boolean)
   const withoutManaged = parts.filter(p => !/^(?:DOF|ORGN)\//.test(p))
   const date = String(form.dataVoo ?? '')
   const dof = /^\d{4}-\d{2}-\d{2}$/.test(date) ? `DOF/${date.slice(2).replaceAll('-', '')}` : ''

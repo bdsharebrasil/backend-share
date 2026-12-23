@@ -890,10 +890,9 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const pai = paiId ? await db.prepare(`SELECT * FROM ${tabelaPai} WHERE id = ?`).bind(paiId).first<Record<string, unknown>>() : null
   const pago = rows.some(r => Number(r.valor_pago_real_centavos || 0) > 0 || ['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO'].includes(String(r.status).toUpperCase()))
   const podeCorrigirPagador = Boolean(userId && await usuarioPodeEditarLancamentoPago(db, userId))
-  // Baixa parcial por cotista: enquanto restar saldo em aberto, a tela de baixa
-  // pode salvar os dados comuns (descrição, datas, fornecedor) sem alterar o
-  // rateio já pago — a mudança de valores/percentuais segue bloqueada abaixo.
-  // Somente a despesa totalmente quitada continua restrita ao gestor.
+  // A baixa parcial também é o momento de conciliar valor e rateio. Permite
+  // corrigir percentuais/valores enquanto houver saldo, preservando o histórico
+  // dos pagamentos; despesas totalmente quitadas seguem restritas ao gestor.
   const parcialmentePago = pago && rows.some(r => Number(r.valor_pago_real_centavos || 0) < Number(r.valor_rateado_centavos || 0)
     && !['PAGO','PAGO_DIRETAMENTE','REEMBOLSADO','RECEBIDO','LIQUIDADO','CANCELADO','ESTORNO'].includes(String(r.status).toUpperCase()))
   if (pago && !parcialmentePago && !podeCorrigirPagador) throw new Error('lancamento_baixado_edicao_restrita_gestor')
@@ -929,11 +928,10 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const mudouValores = Boolean(linhas && rows.some((r,i)=>valorRateioInformado(selecionadas[i]) !== Number(r.valor_rateado_centavos)))
   if (linhas && !podeCorrigirPagador && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   const mudouRateio = total !== totalAtual || mudouPercentual || mudouValores
+  // Lançamentos de envio podem ainda não ter linha-pai em lancamentos; permitem
+  // conciliação do rateio existente. Quando o pai existe, preserva restrições de origem.
   if (mudouRateio && pai && !holding && (String(pai.tipo_caixa) !== 'CLIENTE' || Number(pai.reembolsavel)===1 || ['NF_SAIDA','RECIBO_SAIDA','REEMBOLSO','RELATORIO_DESPESA_VIAGEM'].includes(String(pai.origem_tipo)))) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
-  // Com qualquer parcela já paga, os valores/percentuais do rateio ficam
-  // travados (a baixa do saldo restante não pode redistribuir o que já foi
-  // baixado); a despesa totalmente aberta segue editável como antes.
-  if (mudouRateio && pago && !podeCorrigirPagador) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
+  if (mudouRateio && pago && !parcialmentePago && !podeCorrigirPagador) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
   let valores = rows.map(r=>Number(r.valor_rateado_centavos))
   if (mudouRateio) {
     if (pesos.some(p=>!Number.isFinite(p)||p<0) || Math.abs(pesos.reduce((a,z)=>a+z,0)-100)>0.01) throw new Error('rateio_deve_somar_100_por_cento')
@@ -1045,7 +1043,8 @@ financeiroRoutes.patch('/lancamentos/:id', async (c) => {
       const baixado = ['PAGO', 'RECEBIDO', 'PAGA', 'RECEBIDA'].includes(status)
       const aberto = ['EM_ABERTO', 'EM_ATRASO', 'ABERTO', 'EM ABERTO'].includes(status)
       const userId = c.get('userId') || ''
-      if (baixado && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId))) {
+      const conciliacaoDuranteBaixa = Array.isArray(body.rateios)
+      if (baixado && (!userId || !await usuarioPodeEditarLancamentoPago(db, userId)) && !conciliacaoDuranteBaixa) {
         return c.json({ error: 'lancamento_baixado_edicao_restrita_gestor', code: 'lancamento_baixado_edicao_restrita_gestor' }, 403)
       }
       if (!aberto && !baixado) {

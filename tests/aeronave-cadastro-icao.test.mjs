@@ -44,6 +44,7 @@ async function banco(t) {
   for (const nome of ['equipamentos_icao','vencimentos']) {
     sql.exec(await readFile(new URL(`../migrations/20261205_aeronave_${nome}.sql`, import.meta.url), 'utf8'))
   }
+  sql.exec(await readFile(new URL('../migrations/20261223_aeronave_operador.sql', import.meta.url), 'utf8'))
   const SHARE_DB = {
     prepare(query) {
       const stmt = sql.prepare(query)
@@ -69,13 +70,14 @@ test('cadastro e edição persistem equipamento ICAO, performance e vencimentos 
   const { sql, ctx } = await banco(t)
   const garmin = registro()
   const criada = await criar(ctx({
-    ...base, designador_icao: ' sr20 ', equipamentos_icao: 'sdfg', vigilancia_icao: 'lb1', radio_emergencia_icao: 'vhf elt',
+    ...base, operador: ' Share Brasil Aviação ', designador_icao: ' sr20 ', equipamentos_icao: 'sdfg', vigilancia_icao: 'lb1', radio_emergencia_icao: 'vhf elt',
     coletes_salva_vidas_icao: 'l', botes_icao: '1 4 amarelo', equipamento_sobrevivencia_icao: 'm',
     autonomia_padrao_minutos: 250, performance_teto_servico_ft: 16000, performance_nivel_cruzeiro_max_ft: 12000, vencimentos: [garmin],
   }))
   assert.equal(criada.status, 201)
   const id = criada.body.aeronave.id
   const antes = (await detalhe(ctx({}, id))).body.aeronave
+  assert.equal(antes.operador, 'SHARE BRASIL AVIAÇÃO')
   assert.equal(antes.designador_icao, 'SR20')
   assert.equal(antes.radio_emergencia_icao, 'VHF ELT')
   assert.equal(antes.coletes_salva_vidas_icao, 'L')
@@ -84,8 +86,9 @@ test('cadastro e edição persistem equipamento ICAO, performance e vencimentos 
   assert.equal(antes.performance_nivel_cruzeiro_max_ft, 12000)
   assert.deepEqual({ ...antes.vencimentos[0] }, garmin)
   const jeppesen = registro('JEPPESEN')
-  assert.equal((await editar(ctx({ radio_emergencia_icao: '', vencimentos: [jeppesen], vencimentos_revisao: antes.vencimentos_revisao }, id))).status, 200)
+  assert.equal((await editar(ctx({ operador: 'Operador Atualizado', radio_emergencia_icao: '', vencimentos: [jeppesen], vencimentos_revisao: antes.vencimentos_revisao }, id))).status, 200)
   const depois = (await detalhe(ctx({}, id))).body.aeronave
+  assert.equal(depois.operador, 'OPERADOR ATUALIZADO')
   assert.equal(depois.radio_emergencia_icao, null)
   assert.equal(depois.botes_icao, '1 4 AMARELO')
   assert.notEqual(depois.vencimentos_revisao, antes.vencimentos_revisao)

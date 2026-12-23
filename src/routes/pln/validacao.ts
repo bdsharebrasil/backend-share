@@ -23,6 +23,7 @@ export function validarFormulario(form: FormularioIcao): ErroCampo[] {
   if (pob && !/^(?:\d{1,3}|TBN)$/i.test(pob)) add('pessoasABordo', 'Pessoas a bordo deve ser numérico ou TBN.')
   if (String(form.botes ?? '').trim()) add('botes', 'Formato dos botes ainda não confirmado; limpe o campo antes de validar.')
   const other = String(form.outrasInformacoes ?? '').trim().toUpperCase()
+  if (other.includes('-')) add('outrasInformacoes', 'Campo 18 (Outros dados) não pode conter hífen; mantenha os dados do Item 19 nas informações suplementares.')
   for (const token of other.split(/\s+/).filter(Boolean)) {
     const slash = token.indexOf('/')
     const key = slash < 0 ? '' : token.slice(0, slash)

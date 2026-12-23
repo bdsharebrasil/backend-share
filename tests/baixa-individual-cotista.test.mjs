@@ -573,6 +573,44 @@ test('um cotista quita toda despesa no fechamento mantendo custos e crédito do 
   assert.equal((await settleCotista(db, 'ra', pagamento, 'usuario', [], 'rateio_despesas')).idempotent,true);
 });
 
+test('baixa parcial permite conciliar valor e percentuais do rateio e persiste os dados informados', async () => {
+  const db = bancoBaixaCard();
+  db.sqlite.exec('CREATE TABLE contas_apagar (id TEXT, lancamentos_id TEXT, status TEXT, valor_centavos INTEGER, atualizado_em TEXT)');
+  db.sqlite.exec('ALTER TABLE contas_areceber ADD COLUMN valor_centavos INTEGER; ALTER TABLE contas_areceber ADD COLUMN atualizado_em TEXT');
+  const preparar = db.prepare;
+  db.prepare = (sql, values) => {
+    if (sql.includes('SELECT id, "rateio_despesas" AS origem FROM rateio_despesas WHERE id = ?')) {
+      return { bind() { return this; }, async first() { return null; } };
+    }
+    if (sql.includes('SELECT lancamento_id AS id, "rateio_despesas_pai" AS origem FROM rateio_despesas')) {
+      return { bind() { return this; }, async first() { return { id: 'l', origem: 'rateio_despesas_pai' }; } };
+    }
+    return preparar(sql, values);
+  };
+  await settleCotista(db, 'ra', baixa('a', 250000), 'usuario');
+
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/', financeiroRoutes);
+  const response = await app.request('/lancamentos/l', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      valor_centavos: 1000000,
+      rateios: [
+        { cotista_id: 'a', percentual: 60, valor_centavos: 600000 },
+        { cotista_id: 'b', percentual: 40, valor_centavos: 400000 },
+      ],
+    }),
+  }, { SHARE_DB: db });
+
+  assert.equal(response.status, 200, await response.clone().text());
+  const rows = db.sqlite.prepare('SELECT cotista_id, percentual_uso, valor_rateado_centavos FROM rateio_despesas ORDER BY cotista_id').all();
+  assert.deepEqual(rows.map(r => [r.cotista_id, r.percentual_uso, r.valor_rateado_centavos]), [
+    ['a', 60, 600000], ['b', 40, 400000],
+  ]);
+  assert.equal(db.sqlite.prepare("SELECT valor_centavos FROM lancamentos WHERE id = 'l'").get().valor_centavos, 1000000);
+  assert.equal(db.sqlite.prepare(`SELECT SUM(valor_centavos) AS total FROM ${parcelasDoRateio('rateio_despesas')} WHERE status = 'CONFIRMADO'`).get().total, 250000);
+});
+
 
 test('impede baixa de grupo com soma dos rateios superior à despesa vinculada', async () => {
   const db = banco();

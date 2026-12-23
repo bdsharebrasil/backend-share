@@ -35,6 +35,13 @@ describe('integração PLN mapper e validação local', () => {
     expect(payload.icaoMessage.otherInfo).toBe('DOF/261216 ORGN/SBBRZXZ')
   })
 
+  it('remove do Item 18 o bloco suplementar Item 19 anexado por hífens e preserva ORGN', () => {
+    const form = { ...base, outrasInformacoes: 'PBN/B2C2D2O2S1 DOF/261224 OPR/TRANSPORTADORA ALDO-E/0430 P/003 R/VHF-A/BRANCA E PRETA-C/RODRIGO ORGN/OLD' }
+    const payload = mapearPayloadPln(form, identidade)
+    expect(payload.icaoMessage.otherInfo).toBe('PBN/B2C2D2O2S1 OPR/TRANSPORTADORA ALDO DOF/261216 ORGN/SBBRZXZ')
+    expect(payload.icaoMessage.otherInfo).not.toContain('-')
+  })
+
   it('mantém assinatura separada da tripulação e representa cadastro vazio de botes', () => {
     const form = { ...base, pilotoAnacCode: '130042', copilotoAnacCode: '987654' }
     const payload = mapearPayloadPln(form, { ...identidade, anacCode: '181383' })
@@ -60,5 +67,7 @@ describe('integração PLN mapper e validação local', () => {
     const invalid = { ...base, adep: 'SB', ades: 'SB', eobt: '29:99', eet: '', velocidade: '120KT', nivel: 'FL085', equipamento: 'BAD', pessoasABordo: 'muitos' }
     const fields = validarFormulario(invalid).map(item => item.campo)
     for (const campo of ['adep','ades','eobt','eet','velocidade','nivel','equipamento','pessoasABordo']) expect(fields).toContain(campo)
+    expect(validarFormulario({ ...base, outrasInformacoes: 'OPR/TRANSPORTADORA ALDO-E/0430' }))
+      .toContainEqual({ campo: 'outrasInformacoes', mensagem: 'Campo 18 (Outros dados) não pode conter hífen; mantenha os dados do Item 19 nas informações suplementares.' })
   })
 })
