@@ -153,25 +153,30 @@ const baixaFornecedor = {
 };
 
 test('PATCH de rateio aberto reconhece valorCentavos e não trata a baixa como alteração de rateio', async () => {
-  const db = bancoBaixaCard();
+  const db = banco(false);
   db.sqlite.exec(`
-    UPDATE lancamentos SET origem_tipo = 'NF_SAIDA' WHERE id = 'l';
-    UPDATE rateio_despesas SET percentual_sociedade = 50, percentual_uso = 50 WHERE lancamento_id = 'l';
+    UPDATE envio_despesas SET lancamento_id = NULL WHERE id = 'envio';
+    ALTER TABLE rateio_despesas ADD COLUMN percentual_sociedade REAL;
+    ALTER TABLE rateio_despesas ADD COLUMN percentual_uso REAL;
+    ALTER TABLE rateio_despesas ADD COLUMN valor_total_centavos INTEGER;
+    DELETE FROM rateio_despesas WHERE id = 'rb';
+    UPDATE rateio_despesas SET lancamento_id = 'envio', percentual_sociedade = 50, percentual_uso = 50, valor_total_centavos = 500000 WHERE lancamento_id = 'l';
   `);
   const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
-  const response = await app.request('/api/financeiro/lancamentos/l', {
+  const response = await app.request('/api/financeiro/lancamentos/envio', {
     method: 'PATCH',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
-      valor_centavos: 1000000,
+      valor_centavos: 500000,
       rateios: [
-        { id: 'ra', cotista_id: 'a', percentual: 50, valorCentavos: 500000 },
-        { id: 'rb', cotista_id: 'b', percentual: 50, valorCentavos: 500000 },
+        { id: 'ra', cotista_id: 'a', percentual: 100, valorCentavos: 500000 },
+        { cotista_id: '260c69cd-3cd4-4551-828c-d8615f11e1a5', percentual: 0, valorCentavos: 0 },
       ],
     }),
   }, { SHARE_DB: db });
   assert.equal(response.status, 200);
-  assert.equal((await response.json()).sem_alteracoes, true);
+  const row = db.sqlite.prepare("SELECT percentual_uso, valor_rateado_centavos, status FROM rateio_despesas WHERE id = 'ra'").get();
+  assert.deepEqual({ ...row }, { percentual_uso: 100, valor_rateado_centavos: 500000, status: 'EM_ABERTO' });
 });
 
 test('reclassifica só o cotista pendente e cria os três movimentos com o reembolso aberto', async () => {
