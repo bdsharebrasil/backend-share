@@ -92,7 +92,8 @@ new_sqlite_classes = ["RateLimitCounter"]
 # WINSOCK_AUTH_PREFIX (opcional; padrão no código: '' — sem prefixo)
 # SIGMA_USUARIO_KEY (secret global da conta SIGMA/PLN)
 # SIGMA_SENHA_KEY (secret global; nunca registrar em vars ou logs)
-
+# REDEMET_API_KEY
+# CARTO_API_KEY
 # ── Cron de rastreio a cada minuto; financeiro a cada 15 minutos ─────────────────────
 [triggers]
 crons = ["* * * * *"]
