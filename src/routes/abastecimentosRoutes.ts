@@ -25,6 +25,19 @@ async function garantirTabelaFornecedoresCombustivel(c: AppContext) {
   await validateWorkerSchema(c, [{ table: 'fornecedores_combustivel', columns: ['id', 'nome_fornecedor', 'codigo_icao', 'preco_jet', 'preco_avgas'] }])
 }
 
+async function garantirTabelaRateioAnexos(c: AppContext) {
+  await validateWorkerSchema(c, [{ table: 'abastecimento_rateio_anexos', columns: ['id', 'abastecimento_id', 'cotista_tipo', 'cotista_id', 'numero_comanda', 'numero_nf', 'comanda_url', 'nota_url', 'boleto_url'] }])
+}
+
+const normalizarCotistaRateio = (item: Record<string, any>) => {
+  const cotistaId = texto(item?.cotista_id)
+  if (!cotistaId) return null
+  const tipoBruto = String(item?.cotista_tipo || '').trim().toLowerCase()
+  const cotistaTipo = tipoBruto === 'socio' || tipoBruto === 'sócio' || tipoBruto === 'socios' ? 'socio' : tipoBruto === 'cliente' || tipoBruto === 'clientes' ? 'cliente' : null
+  if (!cotistaTipo) return null
+  return { cotista_id: cotistaId, cotista_tipo: cotistaTipo, numero_comanda: texto(item?.numero_comanda), numero_nf: texto(item?.numero_nf) }
+}
+
 async function normalizarLocalAbastecimento(db: D1Database, valor: unknown): Promise<string | null> {
   const local = String(valor ?? '').trim()
   if (!local) return null
@@ -161,6 +174,23 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
     WHERE ${conditions.join(' AND ')}
     ORDER BY date(a.data) DESC, a.id DESC`
   const result = await db.prepare(query).bind(...binds).all()
+  const idsAbastecimentos = (result.results || []).map((row: any) => row.id).filter(Boolean)
+  const rateioPorAbastecimento = new Map<string, any[]>()
+  if (idsAbastecimentos.length && idsAbastecimentos.length <= 500) {
+    try {
+      await garantirTabelaRateioAnexos(c)
+      const placeholders = idsAbastecimentos.map(() => '?').join(', ')
+      const anexosRateio = await db.prepare(`SELECT id, abastecimento_id, cotista_tipo, cotista_id, numero_comanda, numero_nf, comanda_url, nota_url, boleto_url FROM abastecimento_rateio_anexos WHERE abastecimento_id IN (${placeholders}) ORDER BY criado_em ASC, id ASC`).bind(...idsAbastecimentos).all()
+      for (const anexo of (anexosRateio.results || []) as any[]) {
+        const lista = rateioPorAbastecimento.get(anexo.abastecimento_id) || []
+        lista.push(anexo)
+        rateioPorAbastecimento.set(anexo.abastecimento_id, lista)
+      }
+    } catch {
+      // Tabela de rateio ainda não migrada: listagem segue sem anexos_rateio (compatibilidade).
+    }
+  }
+  const abastecimentos = (result.results || []).map((row: any) => ({ ...row, anexos_rateio: rateioPorAbastecimento.get(row.id) || [] }))
   const duplicacoes = await db.prepare(`
     WITH grupos AS (
       SELECT substr(a.data, 1, 7) AS mes, a.cliente_id, a.socio_id,
@@ -175,7 +205,7 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
       SUM(quantidade - 1) AS excedentes_duplicados, COUNT(*) AS grupos_duplicados
     FROM grupos GROUP BY mes ORDER BY mes DESC
   `).all()
-  return c.json({ abastecimentos: result.results, resumo_mensal: duplicacoes.results || [] })
+  return c.json({ abastecimentos, resumo_mensal: duplicacoes.results || [] })
 })
 
 abastecimentosRoutes.post('/api/interno/abastecimentos', async c => {
@@ -302,6 +332,103 @@ abastecimentosRoutes.get('/api/interno/abastecimentos/precos', async c => {
     db.prepare(`SELECT a.id, a.data, a.tipo_combustivel, a.local, a.valor_unitario, a.litros, f.nome_fornecedor AS fornecedor, 'abastecimento_historico' AS origem FROM abastecimentos a LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id WHERE (upper(COALESCE(a.local, '')) = ?1 OR upper(COALESCE(a.trecho, '')) LIKE ?2) AND (?3 = '' OR upper(COALESCE(a.tipo_combustivel, '')) LIKE ?4) AND COALESCE(a.valor_unitario, 0) > 0 ORDER BY date(a.data) DESC, a.criado_em DESC LIMIT 20`).bind(icao, `%${icao}%`, tipo, `%${tipo}%`).all(),
   ])
   return c.json({ icao, tipo_combustivel: tipo || null, fornecedores: fornecedores.results, historico: historico.results, source: 'controle_abastecimento' })
+})
+
+/* ----------------------------------------------------------------------------
+ * Rateio entre cotistas: um conjunto de anexos (Nº comanda, Nº NF, comanda,
+ * nota fiscal e boleto) por cotista participante. A despesa é a mesma
+ * (linha em `abastecimentos` com rateio_entre_cotistas = 1); cada cotista
+ * pode ter documentos diferentes. O titular segue nas colunas *_url da
+ * tabela `abastecimentos`.
+ * ------------------------------------------------------------------------- */
+const tiposArquivoRateio = { comanda: 'comanda_url', nota: 'nota_url', boleto: 'boleto_url' } as const
+
+async function lerCotistaRateio(c: AppContext, abastecimentoId: string, cotistaTipo: string, cotistaId: string) {
+  return c.env.SHARE_DB.prepare('SELECT * FROM abastecimento_rateio_anexos WHERE abastecimento_id = ? AND cotista_tipo = ? AND cotista_id = ? LIMIT 1').bind(abastecimentoId, cotistaTipo, cotistaId).first<Record<string, any>>()
+}
+
+abastecimentosRoutes.put('/api/interno/abastecimentos/:id/rateio-cotistas', async c => {
+  if (!(await validarAcesso(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  await garantirTabelaAbastecimentos(c)
+  await garantirTabelaRateioAnexos(c)
+  const id = c.req.param('id')
+  const body = (await c.req.json().catch(() => ({}))) as Record<string, any>
+  const db = c.env.SHARE_DB
+  const abastecimento = await db.prepare('SELECT id, rateio_entre_cotistas FROM abastecimentos WHERE id = ?').bind(id).first<{ id: string; rateio_entre_cotistas: number }>()
+  if (!abastecimento) return c.json({ error: 'abastecimento_nao_encontrado' }, 404)
+  const itensBrutos = Array.isArray(body.cotistas) ? body.cotistas : []
+  const cotistas = itensBrutos.map((item: any) => normalizarCotistaRateio(item || {})).filter(Boolean) as Array<{ cotista_id: string; cotista_tipo: string; numero_comanda: string | null; numero_nf: string | null }>
+  const chaves = new Set<string>()
+  for (const cotista of cotistas) {
+    const chave = `${cotista.cotista_tipo}:${cotista.cotista_id}`
+    if (chaves.has(chave)) return c.json({ error: 'cotista_rateio_duplicado' }, 400)
+    chaves.add(chave)
+  }
+  const salvos: any[] = []
+  for (const cotista of cotistas) {
+    const existente = await lerCotistaRateio(c, id, cotista.cotista_tipo, cotista.cotista_id)
+    if (existente) {
+      await db.prepare('UPDATE abastecimento_rateio_anexos SET numero_comanda = ?, numero_nf = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?').bind(cotista.numero_comanda, cotista.numero_nf, existente.id).run()
+      salvos.push({ ...existente, numero_comanda: cotista.numero_comanda, numero_nf: cotista.numero_nf })
+    } else {
+      const novoId = crypto.randomUUID()
+      await db.prepare('INSERT INTO abastecimento_rateio_anexos (id, abastecimento_id, cotista_tipo, cotista_id, numero_comanda, numero_nf) VALUES (?, ?, ?, ?, ?, ?)').bind(novoId, id, cotista.cotista_tipo, cotista.cotista_id, cotista.numero_comanda, cotista.numero_nf).run()
+      salvos.push({ id: novoId, abastecimento_id: id, cotista_tipo: cotista.cotista_tipo, cotista_id: cotista.cotista_id, numero_comanda: cotista.numero_comanda, numero_nf: cotista.numero_nf, comanda_url: null, nota_url: null, boleto_url: null })
+    }
+  }
+  return c.json({ success: true, cotistas: salvos })
+})
+
+abastecimentosRoutes.delete('/api/interno/abastecimentos/:id/rateio-cotistas/:cotistaId', async c => {
+  if (!(await validarAcesso(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  await garantirTabelaAbastecimentos(c)
+  await garantirTabelaRateioAnexos(c)
+  const db = c.env.SHARE_DB
+  const cotistaTipo = String(c.req.query('cotista_tipo') || '').trim().toLowerCase() === 'socio' ? 'socio' : 'cliente'
+  const result = await db.prepare('DELETE FROM abastecimento_rateio_anexos WHERE abastecimento_id = ? AND cotista_tipo = ? AND cotista_id = ?').bind(c.req.param('id'), cotistaTipo, c.req.param('cotistaId')).run()
+  if (!result.meta.changes) return c.json({ error: 'cotista_rateio_nao_encontrado' }, 404)
+  return c.json({ success: true })
+})
+
+abastecimentosRoutes.post('/api/interno/abastecimentos/:id/rateio-cotistas/:cotistaId/arquivo', async c => {
+  if (!(await validarAcesso(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  await garantirTabelaAbastecimentos(c)
+  await garantirTabelaRateioAnexos(c)
+  const id = c.req.param('id')
+  const cotistaId = c.req.param('cotistaId')
+  const db = c.env.SHARE_DB
+  const form = await c.req.parseBody()
+  const tipo = String(form.tipo || '') as keyof typeof tiposArquivoRateio
+  const cotistaTipo = String(form.cotista_tipo || c.req.query('cotista_tipo') || '').trim().toLowerCase() === 'socio' ? 'socio' : 'cliente'
+  const arquivo = form.arquivo instanceof File ? form.arquivo : null
+  if (!tiposArquivoRateio[tipo] || !arquivo || arquivo.size <= 0) return c.json({ error: 'arquivo_invalido' }, 400)
+  const abastecimento = await db.prepare('SELECT id FROM abastecimentos WHERE id = ?').bind(id).first()
+  if (!abastecimento) return c.json({ error: 'abastecimento_nao_encontrado' }, 404)
+  let registro = await lerCotistaRateio(c, id, cotistaTipo, cotistaId)
+  if (!registro) {
+    const novoId = crypto.randomUUID()
+    await db.prepare('INSERT INTO abastecimento_rateio_anexos (id, abastecimento_id, cotista_tipo, cotista_id) VALUES (?, ?, ?, ?)').bind(novoId, id, cotistaTipo, cotistaId).run()
+    registro = await lerCotistaRateio(c, id, cotistaTipo, cotistaId)
+  }
+  if (!registro) return c.json({ error: 'cotista_rateio_nao_encontrado' }, 404)
+  const caminho = await salvarArquivoShareBrasil(c, extractSupabaseUserId(c) || 'abastecimento', arquivo, `abastecimentos/${id}/rateio/${cotistaId}`)
+  await db.prepare(`UPDATE abastecimento_rateio_anexos SET ${tiposArquivoRateio[tipo]} = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?`).bind(caminho, registro.id).run()
+  return c.json({ success: true, caminho_arquivo: caminho })
+})
+
+abastecimentosRoutes.get('/api/interno/abastecimentos/:id/rateio-cotistas/:cotistaId/arquivo/:tipo', async c => {
+  if (!(await validarAcesso(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  await garantirTabelaAbastecimentos(c)
+  await garantirTabelaRateioAnexos(c)
+  const tipo = c.req.param('tipo') as keyof typeof tiposArquivoRateio
+  if (!tiposArquivoRateio[tipo]) return c.json({ error: 'tipo_arquivo_invalido' }, 400)
+  const cotistaTipo = String(c.req.query('cotista_tipo') || '').trim().toLowerCase() === 'socio' ? 'socio' : 'cliente'
+  const registro = await lerCotistaRateio(c, c.req.param('id'), cotistaTipo, c.req.param('cotistaId'))
+  const caminho = registro?.[tiposArquivoRateio[tipo]] as string | null | undefined
+  if (!caminho) return c.notFound()
+  const object = await getShareBrasilObject(shareBrasilBucket(c), caminho)
+  if (!object) return c.notFound()
+  return new Response(object.body, { headers: { 'Content-Type': object.httpMetadata?.contentType || 'application/octet-stream', 'Content-Disposition': `inline; filename="${shareBrasilFileName(`${tipo}-${c.req.param('cotistaId')}`)}"`, 'Cache-Control': 'private, max-age=3600' } })
 })
 
 export { normalizarLocalAbastecimento, garantirTabelaAbastecimentos, garantirTabelaFornecedoresCombustivel }
