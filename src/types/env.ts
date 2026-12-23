@@ -3,6 +3,13 @@ export type Env = {
   QUIZ_ALLOWED_ORIGINS?: string
   AISWEB_API_KEY: string
   AISWEB_API_PASS: string
+  // Plano de voo: chave pública de navegador do CARTO Basemaps (vai na URL
+  // do tile como ?key=) e chave server-side da REDMET/DECEA (nunca no front).
+  // O secret já cadastrado no Worker chama-se REDEMET_API_KEY; REDMET_API_KEY
+  // é aceito como alias para não exigir renomear o secret.
+  CARTO_API_KEY?: string
+  REDMET_API_KEY?: string
+  REDEMET_API_KEY?: string
   CACHE_KV: KVNamespace
   RATE_LIMITER: DurableObjectNamespace
   FILES: R2Bucket

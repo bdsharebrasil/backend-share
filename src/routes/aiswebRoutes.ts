@@ -2,12 +2,19 @@ import { codigoAerodromoValido } from "../lib/aerodromo"
 import { Hono, Context } from "hono"
 import { cachedFetch, checkRateLimit, clientIp } from "../lib/cache"
 import { fetchAisweb } from "../lib/aiswebClient"
+import {
+  fetchRedemetRadar,
+  fetchRedemetSigwx,
+  fetchRedemetSigmets,
+  fetchRedemetWeather,
+  REDEMET_RADAR_TIPOS,
+} from "../lib/redemetClient"
 import { haversineKm, numericValue, parseCoord } from "../lib/geo"
 import { rotearAerovias, type SegmentoWfs } from "../lib/aerovias"
 
 import { estimarRumoMagnetico, sugerirCruzeiro, type RotaPublicada } from "../lib/planejamentoCruzeiro"
 
-type Bindings = { AISWEB_API_KEY: string; AISWEB_API_PASS: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; SHARE_DB: D1Database }
+type Bindings = { AISWEB_API_KEY: string; AISWEB_API_PASS: string; CARTO_API_KEY?: string; REDMET_API_KEY?: string; REDEMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; SHARE_DB: D1Database }
 type Variables = Record<string, never>
 interface Airport { icao: string; name: string; lat: number; lon: number; distKm: number }
 
@@ -97,6 +104,12 @@ async function fetchGeoAiswebAirways(c: Context<{ Bindings: Bindings; Variables:
  */
 async function requireAiswebRateLimit(c: Context<{ Bindings: Bindings; Variables: Variables }>): Promise<boolean> {
   return checkRateLimit(c, `aisweb-public:${clientIp(c)}`, 60)
+}
+
+/** Aceita o secret já cadastrado (`REDEMET_API_KEY`) e o alias `REDMET_API_KEY`. */
+function chaveRedemet(c: Context<{ Bindings: Bindings; Variables: Variables }>): string | undefined {
+  const chave = c.env.REDEMET_API_KEY?.trim() || c.env.REDMET_API_KEY?.trim()
+  return chave || undefined
 }
 
 // ─── Geo Helpers ──────────────────────────────────────────────────────────────
@@ -317,13 +330,105 @@ async function fetchNearby(
 
 aiswebRoutes.get('/api/weather/:icao', async (c) => {
   if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
-  const icao = c.req.param('icao').toUpperCase()
+  const icao = c.req.param('icao').trim().toUpperCase()
+  if (!codigoAerodromoValido(icao)) return c.json({ error: 'ICAO inválido' }, 400)
   try {
+    // REDMET/DECEA primeiro (chave server-side); qualquer falha cai para a
+    // AISWEB, preservando o contrato atual do frontend.
+    const redemetKey = chaveRedemet(c)
+    if (redemetKey) {
+      try {
+        const redemet = await cachedFetch(c, `redemet-${icao}`, 300, () => fetchRedemetWeather(redemetKey, icao))
+        // Mensagens REDMET terminam com "="; o decodeMetar espera o QNH sem ele.
+        const metarLimpo = String(redemet.metar ?? '').trim().replace(/=\s*$/, '').trim()
+        const tafLimpo = String(redemet.taf ?? '').trim().replace(/=\s*$/, '').trim()
+        const decodificado = decodeMetar(metarLimpo)
+        return c.json({
+          loc: icao,
+          metar: metarLimpo,
+          taf: tafLimpo,
+          ...decodificado,
+          observed_at: redemet.observedAt ?? decodificado.observed_at ?? null,
+          source: 'REDEMET/DECEA',
+        })
+      } catch (e: any) {
+        log.warn(`[weather] REDMET indisponível para ${icao} (${e.message}); usando AISWEB`)
+      }
+    }
     const data = await cachedFetch(c, `metar-${icao}`, 300, () => fetchAisweb(c, 'met', { icaoCode: icao }))
     return c.json(normalizeMet(data, icao))
   } catch (e: any) {
     log.error(`[weather] ${icao}:`, e.message)
     throw e
+  }
+})
+
+/**
+ * Configuração pública dos basemaps CARTO para o mapa do plano de voo.
+ * A chave do CARTO Basemaps é chave de navegador por design (vai na URL do
+ * tile como `?key=`); aqui ela é entregue pelo Worker a partir do secret
+ * `CARTO_API_KEY`, para não precisar duplicá-la como VITE_* no frontend.
+ * Sem chave configurada, o frontend mantém as URLs públicas atuais.
+ */
+aiswebRoutes.get('/api/carto/config', async (c) => {
+  if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
+  const key = c.env.CARTO_API_KEY?.trim() ?? ''
+  c.header('Cache-Control', 'public, max-age=300')
+  return c.json({ configured: Boolean(key), key: key || null })
+})
+
+// ─── Produtos REDMET/DECEA (SIGMET, SIGWX e radar) ───────────────────────────
+// A REDMET_API_KEY fica só no Worker; o frontend consome estes proxies.
+
+aiswebRoutes.get('/api/redemet/sigmet', async (c) => {
+  if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
+  const pais = (c.req.query('pais') ?? 'Brasil').trim() || 'Brasil'
+  const redemetKey = chaveRedemet(c)
+  if (!redemetKey) return c.json({ error: 'REDMET_API_KEY não configurada no servidor', sigmets: [], source: 'REDEMET/DECEA' }, 503)
+  try {
+    const sigmets = await cachedFetch(c, `redemet-sigmet-${pais.toLowerCase()}`, 300, () => fetchRedemetSigmets(redemetKey, pais))
+    return c.json({ pais, sigmets, total: sigmets.length, source: 'REDEMET/DECEA' })
+  } catch (e: any) {
+    log.error(`[redemet/sigmet] ${pais}:`, e.message)
+    return c.json({ error: 'Não foi possível consultar os SIGMETs na REDMET', sigmets: [], source: 'REDEMET/DECEA' }, 502)
+  }
+})
+
+aiswebRoutes.get('/api/redemet/sigwx', async (c) => {
+  if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
+  const redemetKey = chaveRedemet(c)
+  if (!redemetKey) return c.json({ error: 'REDMET_API_KEY não configurada no servidor', source: 'REDEMET/DECEA' }, 503)
+  try {
+    const sigwx = await cachedFetch(c, 'redemet-sigwx', 1800, () => fetchRedemetSigwx(redemetKey))
+    return c.json({ ...sigwx, source: 'REDEMET/DECEA' })
+  } catch (e: any) {
+    log.error('[redemet/sigwx]:', e.message)
+    return c.json({ error: 'Não foi possível consultar a carta SIGWX na REDMET', source: 'REDEMET/DECEA' }, 502)
+  }
+})
+
+aiswebRoutes.get('/api/redemet/radar', async (c) => {
+  if (!(await requireAiswebRateLimit(c))) return c.json({ error: 'Limite de requisições atingido, tente novamente em instantes' }, 429)
+  const tipo = (c.req.query('tipo') ?? 'maxcappi').trim().toLowerCase()
+  if (!REDEMET_RADAR_TIPOS.includes(tipo as typeof REDEMET_RADAR_TIPOS[number])) {
+    return c.json({ error: `tipo de radar inválido; use ${REDEMET_RADAR_TIPOS.join(', ')}` }, 400)
+  }
+  const area = (c.req.query('area') ?? '').trim().toLowerCase()
+  if (area && !/^[a-z]{2}$/.test(area)) return c.json({ error: 'area de radar inválida' }, 400)
+  const anima = c.req.query('anima') ?? '5'
+  const redemetKey = chaveRedemet(c)
+  if (!redemetKey) return c.json({ error: 'REDMET_API_KEY não configurada no servidor', frames: [], source: 'REDEMET/DECEA' }, 503)
+  try {
+    const radar = await cachedFetch(
+      c,
+      `redemet-radar-${tipo}-${area || 'todas'}-${anima}`,
+      300,
+      () => fetchRedemetRadar(redemetKey, tipo, area || undefined, anima),
+    )
+    return c.json({ ...radar, total: radar.frames.length, source: 'REDEMET/DECEA' })
+  } catch (e: any) {
+    log.error(`[redemet/radar] ${tipo}:`, e.message)
+    return c.json({ error: 'Não foi possível consultar o radar na REDMET', frames: [], source: 'REDEMET/DECEA' }, 502)
   }
 })
 

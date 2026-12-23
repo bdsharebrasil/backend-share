@@ -76,6 +76,9 @@ new_sqlite_classes = ["RateLimitCounter"]
 # ── Secrets (NÃO colocar valores aqui — usar `wrangler secret put <NOME>`) ──
 # AISWEB_API_KEY
 # AISWEB_API_PASS
+# CARTO_API_KEY (basemaps do plano de voo; chave de navegador entregue via /api/carto/config)
+# REDEMET_API_KEY (meteorologia REDEMET/DECEA; server-side, nunca expor no frontend)
+# REDMET_API_KEY (alias aceito pelo código, caso o secret seja cadastrado com esse nome)
 # RESEND_API_KEY
 # ANTHROPIC_API_KEY
 # GEMINI_API_KEY
