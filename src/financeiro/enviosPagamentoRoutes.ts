@@ -433,11 +433,6 @@ enviosPagamentoRoutes.post('/envios-pagamento/:id/converter', async (c) => {
     const userId = c.get('userId') as string | null
     const podeGerenciar = userId ? await usuarioPodeGerenciarFinanceiro(db, userId) : false
     if (!podeGerenciar && (request.criado_por !== userId || !['cliente', 'reembolso'].includes(String(request.tipo)))) return c.notFound()
-    const envioHolding = String(request.tipo_caixa ?? '').toUpperCase() === 'HOLDING'
-      || Boolean(request.movimentos_holding_id)
-    if (!podeGerenciar && request.tipo === 'reembolso' && !envioHolding && !request.solicitacao_relatorio_id && !['EMAIL_ENVIADO', 'CONVERTIDO'].includes(String(request.status).toUpperCase())) {
-      return c.json({ error: 'envie_o_email_antes_de_converter' }, 409)
-    }
     if (request.tipo === 'share' && !['APROVADO', 'CONVERTIDO'].includes(String(request.status))) return c.json({ error: 'solicitacao_nao_aprovada' }, 409)
     if (request.tipo !== 'share' && !['PENDENTE', 'APROVADO', 'EMAIL_ENVIADO', 'CONVERTIDO'].includes(String(request.status))) return c.json({ error: 'solicitacao_nao_aprovada' }, 409)
     return c.json(await convertPaymentRequest(

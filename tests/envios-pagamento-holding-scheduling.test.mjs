@@ -9,10 +9,9 @@ const conversionStart = route.indexOf("enviosPagamentoRoutes.post('/envios-pagam
 const conversionEnd = route.indexOf('\n})', conversionStart);
 const conversion = route.slice(conversionStart, conversionEnd);
 
-test('conversão de reembolso Holding não exige email; reembolso fora da Holding continua protegido', () => {
-  assert.match(conversion, /const envioHolding = String\(request\.tipo_caixa \?\? ''\)\.toUpperCase\(\) === 'HOLDING'/);
-  assert.match(conversion, /request\.tipo === 'reembolso' && !envioHolding && !request\.solicitacao_relatorio_id && !\['EMAIL_ENVIADO', 'CONVERTIDO'\]/);
-  assert.match(conversion, /envie_o_email_antes_de_converter/);
+test('conversão de reembolso programado não exige email, inclusive fora da Holding', () => {
+  assert.match(conversion, /request\.tipo !== 'share' && !\['PENDENTE', 'APROVADO', 'EMAIL_ENVIADO', 'CONVERTIDO'\]/);
+  assert.doesNotMatch(conversion, /envie_o_email_antes_de_converter/);
 });
 
 test('conversão programada da Holding cria movimento em aberto, sem baixa direta, e retém documentos compartilhados', () => {
