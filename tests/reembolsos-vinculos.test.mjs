@@ -7,11 +7,23 @@ import { createExpense, programarReciboReembolso } from '../src/financeiro/Finan
 
 function banco() {
   const sqlite = new DatabaseSync(':memory:')
-  sqlite.exec(`CREATE TABLE lancamentos(id TEXT PRIMARY KEY,aeronave_id TEXT,cotista_aeronave_id TEXT,descricao TEXT,
-    categoria_share_id TEXT,categoria_nome TEXT,grupo_categoria TEXT,fluxo TEXT,tipo_caixa TEXT,valor_centavos INTEGER,
-    status TEXT,data_emissao TEXT,data_vencimento TEXT,data_pagamento TEXT,conta_bancaria_id TEXT,comprovante_url TEXT,
-    numero_recibo TEXT,numero_nf TEXT,numero_doc TEXT,url_recibo TEXT,origem_tipo TEXT,origem_id TEXT,idempotency_key TEXT,
-    escopo_financeiro TEXT,observacoes TEXT,forma_pagamento TEXT,reembolso_quitado INTEGER DEFAULT 0,reembolsavel INTEGER DEFAULT 0,atualizado_em TEXT);
+  // Mesmo conjunto de colunas do CREATE TABLE real de `lancamentos` no D1
+  // (sem FKs/CHECKs restritivos, para o SQLite em memória do teste).
+  sqlite.exec(`CREATE TABLE lancamentos(id TEXT PRIMARY KEY NOT NULL,aeronave_id TEXT,cotista_aeronave_id TEXT,
+    colaborador_id TEXT,periodicidade TEXT,data_emissao TEXT,data_vencimento TEXT,data_pagamento TEXT,
+    data_competencia_demonstrativo TEXT,descricao TEXT,fornecedores_favoritos_id TEXT,fornecedor_nome TEXT,
+    abastecimentos_id TEXT,categoria_share_id TEXT,categoria_cliente_id TEXT,status TEXT,categoria_nome TEXT,
+    grupo_categoria TEXT,fluxo TEXT NOT NULL,tipo_caixa TEXT NOT NULL,valor_centavos INTEGER NOT NULL,
+    numero_nf TEXT,numero_recibo TEXT,numero_boleto TEXT,numero_doc TEXT,numero_demonstrativo TEXT,
+    url_demonstrativo TEXT,url_nf TEXT,url_recibo TEXT,url_boleto TEXT,url_doc TEXT,conta_bancaria_id TEXT,
+    pago_por_cotista_id TEXT,pago_por TEXT,pago_diretamente INTEGER NOT NULL DEFAULT 0,
+    reembolsavel INTEGER NOT NULL DEFAULT 0,reembolso_quitado INTEGER NOT NULL DEFAULT 0,forma_pagamento TEXT,
+    comprovante_url TEXT,observacoes TEXT,anexos_json TEXT NOT NULL DEFAULT '[]',criado_por TEXT,
+    criado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,atualizado_em TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    origem_tipo TEXT,idempotency_key TEXT,origem_id TEXT,email_enviado_em TEXT,email_enviado_id TEXT,
+    numero_voo TEXT,cliente_id TEXT,subcategoria_1 TEXT,subcategoria_2 TEXT,subcategoria_3 TEXT,
+    subcategoria_4 TEXT,escopo_financeiro TEXT,tipo_rateio TEXT,valor_efetivo_baixa_centavos INTEGER,
+    motivo_divergencia_baixa TEXT,observacoes_baixa TEXT,registrado_por TEXT);
     CREATE TABLE reembolsos(id TEXT PRIMARY KEY,lancamento_origem_id TEXT,lancamento_cliente_id TEXT,conta_receber_id TEXT,
     cotista_id TEXT,valor_centavos INTEGER,status TEXT,criado_em TEXT);
     CREATE TABLE contas_areceber(id TEXT PRIMARY KEY,lancamentos_id TEXT,status TEXT,valor_centavos INTEGER,
@@ -88,12 +100,6 @@ test('programação gera saída, entrada Share, obrigação cliente e recebível
   const {sqlite,db}=banco()
   try {
     sqlite.exec(`DELETE FROM reembolsos; DELETE FROM contas_areceber; DELETE FROM lancamentos WHERE id='cliente';
-      ALTER TABLE lancamentos ADD COLUMN fornecedores_favoritos_id TEXT;
-      ALTER TABLE lancamentos ADD COLUMN subcategoria_1 TEXT;
-      ALTER TABLE lancamentos ADD COLUMN subcategoria_2 TEXT;
-      ALTER TABLE lancamentos ADD COLUMN subcategoria_3 TEXT;
-      ALTER TABLE lancamentos ADD COLUMN subcategoria_4 TEXT;
-      ALTER TABLE lancamentos ADD COLUMN periodicidade TEXT;
       ALTER TABLE reembolsos ADD COLUMN idempotency_key TEXT;
       CREATE UNIQUE INDEX reembolso_chave ON reembolsos(idempotency_key);
       CREATE TABLE recibos(id TEXT PRIMARY KEY,tipo_recibo TEXT,lancamento_id TEXT,valor INTEGER,descricao TEXT,
@@ -103,7 +109,6 @@ test('programação gera saída, entrada Share, obrigação cliente e recebível
       INSERT INTO recibos VALUES('rec','recibo_reembolso','saida',158200,'Despesa','2026-12-01','2026-12-07','REC-TESTE001/26',NULL,NULL,NULL,NULL,NULL,'Despesa');`)
     const colunas = {
       reembolsos: ['criado_por'],
-      lancamentos: ['categoria_cliente_id','abastecimentos_id','numero_voo','pago_diretamente','fornecedor_nome','criado_por','email_enviado_em','email_enviado_id'],
       contas_areceber: ['descricao','categoria_nome','aeronave_id','cotista_id','origem_tipo','origem_id','criado_por'],
       auditoria_financeira: ['usuario_id'],
     }
@@ -120,6 +125,9 @@ test('programação gera saída, entrada Share, obrigação cliente e recebível
     const entrada=sqlite.prepare('SELECT * FROM lancamentos WHERE id=?').get(cr.lancamentos_id)
     assert.equal(entrada.tipo_caixa,'SHARE');assert.equal(entrada.fluxo,'ENTRADA');assert.equal(entrada.status,'EM_ABERTO')
     assert.equal(entrada.valor_centavos,158200)
+    assert.equal(entrada.escopo_financeiro,'CAIXA_SHARE')
+    const clienteLancamento=sqlite.prepare('SELECT * FROM lancamentos WHERE id=?').get(result.lancamento_cliente_id)
+    assert.equal(clienteLancamento.escopo_financeiro,'FINANCEIRO');assert.equal(clienteLancamento.tipo_caixa,'CLIENTE')
     assert.notEqual(cr.lancamentos_id,result.lancamento_cliente_id)
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos').get().n,3)
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM reembolsos').get().n,1)
@@ -145,9 +153,6 @@ test('nova despesa Share reembolsável gera entrada automaticamente sem duplicar
         categoria_id TEXT,categoria_nome TEXT,colaborador_id TEXT,descricao TEXT,aeronave_id TEXT,fornecedor_id TEXT,
         cotista_id TEXT,criado_por TEXT,origem_tipo TEXT,idempotency_key TEXT,status TEXT);`)
     const colunas = {
-      lancamentos: ['abastecimentos_id','colaborador_id','categoria_cliente_id','periodicidade','fornecedores_favoritos_id','fornecedor_nome',
-        'pago_diretamente','pago_por','pago_por_cotista_id','numero_demonstrativo','url_demonstrativo','url_nf','numero_boleto','url_boleto',
-        'url_doc','anexos_json','subcategoria_1','subcategoria_2','subcategoria_3','subcategoria_4','criado_por'],
       reembolsos: ['colaborador_id','idempotency_key','criado_por'],
       contas_areceber: ['descricao','categoria_nome','aeronave_id','cotista_id','origem_tipo','criado_por'],
       rateio_despesas: ['lancamento_id','cotista_id','aeronave_id','data_emissao','data_vencimento','periodicidade','categoria_id','categoria_nome',
@@ -169,5 +174,8 @@ test('nova despesa Share reembolsável gera entrada automaticamente sem duplicar
     assert.equal(sqlite.prepare('SELECT COUNT(*) n FROM lancamentos').get().n,3)
     assert.equal(sqlite.prepare('SELECT fluxo FROM lancamentos WHERE id=?').get(cr.lancamentos_id).fluxo,'ENTRADA')
     assert.equal(sqlite.prepare('SELECT lancamento_origem_id FROM reembolsos').get().lancamento_origem_id,criada.id)
+    const reembolsoRow=sqlite.prepare('SELECT * FROM reembolsos').get()
+    assert.equal(sqlite.prepare('SELECT escopo_financeiro FROM lancamentos WHERE id=?').get(reembolsoRow.lancamento_cliente_id).escopo_financeiro,'FINANCEIRO')
+    assert.equal(sqlite.prepare('SELECT escopo_financeiro FROM lancamentos WHERE id=?').get(cr.lancamentos_id).escopo_financeiro,'CAIXA_SHARE')
   }finally{sqlite.close()}
 })
