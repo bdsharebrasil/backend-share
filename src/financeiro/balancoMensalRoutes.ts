@@ -15,7 +15,13 @@ export function limitesMes(mes: string) {
   return { inicio: `${mes}-01`, fim: new Date(Date.UTC(ano, m, 0)).toISOString().slice(0, 10) }
 }
 export async function carregarDadosBalancoMensal(db: D1Database, aeronaveId: string, fim: string) {
-  const colunaMovimento = holdingMovementColumn(await loadSchema(db))
+  const schema = await loadSchema(db)
+  const colunaMovimento = holdingMovementColumn(schema)
+  // Só o campo explícito vale: o cotista_aeronave_id do lançamento também é
+  // preenchido em contas que cada cotista paga separadamente.
+  const responsavel = schema.get('rateio_despesas')?.has('responsavel_conta_id')
+    ? `(SELECT r.responsavel_conta_id FROM rateio_despesas r WHERE v.id = 'CLIENTE:' || r.id)`
+    : 'NULL'
   const [participantesDB, rows, eventos, ajustesDB, movimentos, eventosHolding] = await Promise.all([
     listarTodos(db, `SELECT ca.id, ca.socio_id, ca.cliente_id, COALESCE(hs.nome,cl.razao_social,ca.codigo_cliente,ca.id) AS nome,
       CASE WHEN ca.socio_id IS NULL THEN 'CLIENTES' ELSE 'HOLD:' || hs.holding_id END AS dominio
@@ -26,7 +32,9 @@ export async function carregarDadosBalancoMensal(db: D1Database, aeronaveId: str
     listarTodos(db, `SELECT v.*, COALESCE(
       (SELECT r.data_emissao FROM rateio_despesas r WHERE v.id = 'CLIENTE:' || r.id),
       (SELECT h.data_emissao FROM rateio_hold h WHERE v.id = 'HOLD:' || h.id)
-    ) AS emissao FROM vw_balanco_rateios v WHERE v.aeronave_id=? ORDER BY v.id`, aeronaveId),
+    ) AS emissao,
+      ${responsavel} AS responsavel_id
+      FROM vw_balanco_rateios v WHERE v.aeronave_id=? ORDER BY v.id`, aeronaveId),
     listarTodos(db, `SELECT p.* FROM ${parcelasDoRateio('rateio_despesas')} p JOIN rateio_despesas r ON r.id=p.rateio_id
       WHERE r.aeronave_id=? ORDER BY p.id`, aeronaveId),
     listarTodos(db, 'SELECT * FROM balanco_ajustes WHERE aeronave_id=? ORDER BY rowid', aeronaveId),
@@ -49,6 +57,7 @@ export async function carregarDadosBalancoMensal(db: D1Database, aeronaveId: str
     tipo: String(r.tipo_rateio), devido: Number(r.valor_rateado_centavos), pagoReal: Number(r.valor_pago_real_centavos),
     pagadorId: aliases.get(String(r.pago_por || '')) || null, direto: Number(r.pago_diretamente) === 1,
     dataPagamento: r.data_pagamento ? String(r.data_pagamento).slice(0,10) : null, status: String(r.status || ''),
+    responsavelId: aliases.get(String(r.responsavel_id || '')) || null,
   }))
   const eventoPagamento = (p: Record<string, unknown>, origem: 'CLIENTE' | 'HOLD'): PagamentoBalanco => ({
     id: `${origem}:${p.id}`, rateioId: `${origem}:${p.rateio_id}`,
@@ -115,7 +124,31 @@ balancoMensalRoutes.get('/cotista/balanco-mensal', async c => {
   try {
     const dados = await carregarDadosBalancoMensal(c.env.SHARE_DB, aeronaveId, periodo.fim)
     const balanco = calcularBalancoMensal(dados.participantes, dados.rateios, dados.pagamentos, dados.ajustes, periodo.inicio, periodo.fim)
-    return c.json({ ...balanco, aeronaveId, holdings: dados.holdings })
+    // O acerto e a simulação da próxima despesa somam todo o histórico até o fim do mês.
+    const total = calcularBalancoMensal(dados.participantes, dados.rateios, dados.pagamentos, dados.ajustes, '2000-01-01', periodo.fim)
+    const acumulado = { saldos: total.saldos, compensacoes: total.compensacoes, matrizBruta: total.matrizBruta, avisos: total.avisos }
+    return c.json({ ...balanco, acumulado, aeronaveId, holdings: dados.holdings })
+  } catch (e) { return errorResponse(c, e) }
+})
+
+// Marca quem está com a conta inteira (o "pago por"), mesmo sem baixa. null desfaz.
+balancoMensalRoutes.post('/cotista/balanco-responsavel', async c => {
+  if (!c.get('userId')) return c.json({ error: 'nao_autorizado' }, 401)
+  let b: Record<string, unknown>
+  try { b = await c.req.json() } catch { return c.json({ error: 'json_invalido' }, 400) }
+  const ids = Array.isArray(b.rateio_ids) ? b.rateio_ids.map(v => String(v).replace(/^CLIENTE:/, '')) : []
+  const responsavel = b.responsavel_conta_id == null ? null : String(b.responsavel_conta_id)
+  if (!b.aeronave_id || !ids.length || ids.length > 90) return c.json({ error: 'dados_invalidos' }, 400)
+  const db = c.env.SHARE_DB
+  try {
+    if (responsavel) {
+      const cotista = await db.prepare('SELECT id FROM cotista_aeronave WHERE id=? AND aeronave_id=? AND socio_id IS NULL')
+        .bind(responsavel, b.aeronave_id).first()
+      if (!cotista) return c.json({ error: 'cotista_invalido' }, 400)
+    }
+    const r = await db.prepare(`UPDATE rateio_despesas SET responsavel_conta_id=? WHERE aeronave_id=? AND id IN (${ids.map(() => '?').join(',')})`)
+      .bind(responsavel, b.aeronave_id, ...ids).run()
+    return c.json({ success: true, atualizados: r.meta.changes })
   } catch (e) { return errorResponse(c, e) }
 })
 
