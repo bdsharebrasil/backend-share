@@ -152,6 +152,28 @@ const baixaFornecedor = {
   conta_bancaria_id: 'share', forma_pagamento: 'PIX', comprovante_url: '/fornecedor.pdf', status_reembolso: 'PENDENTE',
 };
 
+test('PATCH de rateio aberto reconhece valorCentavos e não trata a baixa como alteração de rateio', async () => {
+  const db = bancoBaixaCard();
+  db.sqlite.exec(`
+    UPDATE lancamentos SET origem_tipo = 'NF_SAIDA' WHERE id = 'l';
+    UPDATE rateio_despesas SET percentual_sociedade = 50, percentual_uso = 50 WHERE lancamento_id = 'l';
+  `);
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
+  const response = await app.request('/api/financeiro/lancamentos/l', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      valor_centavos: 1000000,
+      rateios: [
+        { id: 'ra', cotista_id: 'a', percentual: 50, valorCentavos: 500000 },
+        { id: 'rb', cotista_id: 'b', percentual: 50, valorCentavos: 500000 },
+      ],
+    }),
+  }, { SHARE_DB: db });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).sem_alteracoes, true);
+});
+
 test('reclassifica só o cotista pendente e cria os três movimentos com o reembolso aberto', async () => {
   const db = bancoReembolso();
   await settleCotista(db, 'l', baixa('a'), 'usuario');
@@ -306,6 +328,41 @@ test('baixa-card cria rateio somente após decisão explícita e salva múltiplo
   ]);
   assert.equal((await (await request(payload)).json()).idempotent, true);
   assert.equal(db.sqlite.prepare(`SELECT COUNT(*) AS n FROM ${parcelasDoRateio('rateio_despesas')}`).get().n, 2);
+});
+
+test('baixa-card ajusta valores e percentuais do rateio aberto na mesma transação da baixa', async () => {
+  const db = bancoBaixaCard();
+  const app = new Hono().use('*', async (c, next) => { c.set('userId', 'usuario'); await next(); }).route('/api/financeiro', financeiroRoutes);
+  const response = await app.request('/api/financeiro/lancamentos/l/baixa-card', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      descricao: 'Despesa ajustada na baixa',
+      valor_centavos: 1000000,
+      data_emissao: '2026-11-01',
+      data_vencimento: '2026-11-20',
+      categoria_id: 'cat-nova',
+      fornecedor_id: 'forn-novo',
+      rateios: [
+        { id: 'ra', cotista_id: 'a', percentual: 60, valorCentavos: 600000 },
+        { id: 'rb', cotista_id: 'b', percentual: 40, valorCentavos: 400000 },
+      ],
+      pagamentos: [{
+        idempotency_key: 'ajuste-na-baixa',
+        tipo_pagador: 'COTISTA',
+        pagador_cotista_id: 'a',
+        valor_centavos: 600000,
+        data_pagamento: '2026-11-02',
+        rateios: [{ rateio_id: 'ra', valor_centavos: 600000 }],
+      }],
+    }),
+  }, { SHARE_DB: db });
+  assert.equal(response.status, 200, await response.text());
+  const rows = db.sqlite.prepare("SELECT cotista_id, percentual_uso, valor_rateado_centavos, valor_pago_real_centavos FROM rateio_despesas WHERE lancamento_id = 'l' ORDER BY cotista_id").all();
+  assert.deepEqual(rows.map((row) => [row.cotista_id, row.percentual_uso, row.valor_rateado_centavos, row.valor_pago_real_centavos]), [
+    ['a', 60, 600000, 600000], ['b', 40, 400000, null],
+  ]);
+  assert.equal(db.sqlite.prepare("SELECT descricao FROM lancamentos WHERE id = 'l'").get().descricao, 'Despesa ajustada na baixa');
 });
 
 test('baixa-card não cria rateio para lançamento que já foi baixado', async () => {

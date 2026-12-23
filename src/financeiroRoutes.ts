@@ -786,9 +786,9 @@ financeiroRoutes.get('/salarios/resumo', async (c) => {
 })
 
 async function entidadeLancamentoFinanceiro(db: D1Database, id: string) {
-  const rateio = await db.prepare('SELECT id, "rateio_despesas" AS origem FROM rateio_despesas WHERE id = ?').bind(id).first<Record<string, unknown>>()
+  const rateio = await db.prepare("SELECT id, 'rateio_despesas' AS origem FROM rateio_despesas WHERE id = ?").bind(id).first<Record<string, unknown>>()
   if (rateio) return rateio
-  const rateioPai = await db.prepare('SELECT lancamento_id AS id, "rateio_despesas_pai" AS origem FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1').bind(id).first<Record<string, unknown>>()
+  const rateioPai = await db.prepare("SELECT lancamento_id AS id, 'rateio_despesas_pai' AS origem FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1").bind(id).first<Record<string, unknown>>()
   if (rateioPai) return rateioPai
   let envio: Record<string, unknown> | null = null
   try {
@@ -797,11 +797,11 @@ async function entidadeLancamentoFinanceiro(db: D1Database, id: string) {
     if (!(error instanceof Error) || !error.message.includes('no such table: envio_despesas')) throw error
   }
   if (envio) return { id, origem: 'rateio_despesas_pai' }
-  const rateioHold = await db.prepare('SELECT id, "rateio_hold" AS origem FROM rateio_hold WHERE id = ?').bind(id).first<Record<string, unknown>>()
+  const rateioHold = await db.prepare("SELECT id, 'rateio_hold' AS origem FROM rateio_hold WHERE id = ?").bind(id).first<Record<string, unknown>>()
   if (rateioHold) return rateioHold
-  const lancamento = await db.prepare('SELECT id, "lancamentos" AS origem FROM lancamentos WHERE id = ?').bind(id).first<Record<string, unknown>>()
+  const lancamento = await db.prepare("SELECT id, 'lancamentos' AS origem FROM lancamentos WHERE id = ?").bind(id).first<Record<string, unknown>>()
   if (lancamento) return lancamento
-  const movimento = await db.prepare('SELECT id, "movimentos_holding" AS origem FROM movimentos_holding WHERE id = ?').bind(id).first<Record<string, unknown>>()
+  const movimento = await db.prepare("SELECT id, 'movimentos_holding' AS origem FROM movimentos_holding WHERE id = ?").bind(id).first<Record<string, unknown>>()
   return movimento
 }
 
@@ -907,12 +907,15 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const statusPedido = String(body.status ?? '').toUpperCase()
   const statusEquivalente = pago && rows.every(r => Number(r.valor_pago_real_centavos || 0) >= Number(r.valor_rateado_centavos)) ? 'PAGO' : rows.some(r=>r.status==='EM_ATRASO') ? 'EM_ATRASO' : 'EM_ABERTO'
   if (statusPedido && statusPedido !== statusEquivalente && !rows.every(r=>String(r.status).toUpperCase()===statusPedido)) throw new Error('altere_status_pela_baixa_ou_cancelamento')
-  const linhas = Array.isArray(body.rateios) ? body.rateios.filter((r: any)=>Number(r.valor_centavos ?? r.valor_rateado_centavos ?? 0)>0 || Number(r.percentual ?? r.percentual_uso ?? 0)>0) as Record<string, unknown>[] : null
+  const valorRateioInformado = (linha?: Record<string, unknown>) => Number(
+    linha?.valor_centavos ?? linha?.valorCentavos ?? linha?.valor_rateado_centavos ?? linha?.valorRateadoCentavos,
+  )
+  const linhas = Array.isArray(body.rateios) ? body.rateios.filter((r: any)=>Number(r.valor_centavos ?? r.valorCentavos ?? r.valor_rateado_centavos ?? r.valorRateadoCentavos ?? 0)>0 || Number(r.percentual ?? r.percentual_uso ?? r.percentualUso ?? 0)>0) as Record<string, unknown>[] : null
   const selecionadas = linhas ? rows.map(r=>linhas.find(l => holding ? String(l.socio_id ?? '') === String(r.socio_id) : String(l.cotista_id ?? '') === String(r.cotista_id))) : []
   if (linhas && (linhas.length !== rows.length || selecionadas.some(l=>!l))) throw new Error('participantes_rateio_incompativeis')
-  const pesos = rows.map((r,i)=>Number(selecionadas[i]?.percentual ?? selecionadas[i]?.percentual_uso ?? r.percentual_uso ?? r.percentual_sociedade))
+  const pesos = rows.map((r,i)=>Number(selecionadas[i]?.percentual ?? selecionadas[i]?.percentual_uso ?? selecionadas[i]?.percentualUso ?? r.percentual_uso ?? r.percentual_sociedade))
   const mudouPercentual = Boolean(linhas && rows.some((r,i)=>Math.abs(pesos[i]-Number(r.percentual_uso ?? r.percentual_sociedade))>0.000001))
-  const mudouValores = Boolean(linhas && rows.some((r,i)=>Number(selecionadas[i]?.valor_centavos ?? selecionadas[i]?.valor_rateado_centavos) !== Number(r.valor_rateado_centavos)))
+  const mudouValores = Boolean(linhas && rows.some((r,i)=>valorRateioInformado(selecionadas[i]) !== Number(r.valor_rateado_centavos)))
   if (linhas && !podeCorrigirPagador && rows.some((r,i)=>Object.prototype.hasOwnProperty.call(selecionadas[i] ?? {},'pago_por') && String(selecionadas[i]?.pago_por ?? '')!==String(r.pago_por ?? ''))) throw new Error('altere_pagador_pela_conciliacao')
   const mudouRateio = total !== totalAtual || mudouPercentual || mudouValores
   if (mudouRateio && (!pai || (!holding && (String(pai.tipo_caixa) !== 'CLIENTE' || Number(pai.reembolsavel)===1 || ['NF_SAIDA','RECIBO_SAIDA','REEMBOLSO','RELATORIO_DESPESA_VIAGEM'].includes(String(pai.origem_tipo)))))) throw new Error('rateio_vinculado_ou_pago_exige_conciliacao')
@@ -924,7 +927,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   if (mudouRateio) {
     if (pesos.some(p=>!Number.isFinite(p)||p<=0) || Math.abs(pesos.reduce((a,z)=>a+z,0)-100)>0.01) throw new Error('rateio_deve_somar_100_por_cento')
     valores = allocateCentsByPercentages(total,pesos)
-    if (valores.some(v=>v<=0) || (linhas && mudouValores && selecionadas.some((l,i)=>Number(l?.valor_centavos ?? l?.valor_rateado_centavos)!==valores[i]))) throw new Error('valores_rateio_incompativeis_com_percentuais')
+    if (valores.some(v=>v<=0) || (linhas && mudouValores && selecionadas.some((l,i)=>valorRateioInformado(l)!==valores[i]))) throw new Error('valores_rateio_incompativeis_com_percentuais')
   }
   const statements: D1PreparedStatement[] = []
   const atualizar = (t:string, campos:Record<string,unknown>, where:string, ids:unknown[]) => {

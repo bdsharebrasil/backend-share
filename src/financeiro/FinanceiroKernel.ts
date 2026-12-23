@@ -5358,7 +5358,7 @@ export async function settleCotistaCard(db: Database, entityId: string, body: Ro
     const valor = Number(linha.percentual ?? linha.percentual_uso ?? linha.percentual_sociedade ?? 0)
     return Number.isFinite(valor) && valor > 0 ? valor : 0
   })
-  const valores = linhas.map((linha) => asPositiveCents(linha.valor_centavos ?? linha.valor_rateado_centavos))
+  const valores = linhas.map((linha) => asPositiveCents(linha.valor_centavos ?? linha.valorCentavos ?? linha.valor_rateado_centavos ?? linha.valorRateadoCentavos))
   if (valores.reduce((sum, valor) => sum + valor, 0) !== amount) {
     throw new FinanceError('A soma dos rateios deve ser igual ao total da despesa', 'rateio_total_divergente', 409)
   }
