@@ -384,7 +384,13 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
       fonte_rastreio: rastreio?.fonte || null,
     }
   })
-  const aeronavesComOperacao = new Set(itensParaRastreio.map((item) => String(item.aeronave_id || '')).filter(Boolean))
+  // A aeronave só é suprimida da lista sem agendamento quando o voo dela já a mostra no painel com sinal; agendamento sem sinal, atrasado ou em solo não pode esconder uma aeronave transmitindo.
+  const aeronavesComOperacao = new Set(
+    voosAgendados
+      .filter((voo) => Boolean(voo.rastreio && voo.rastreio.visto_ha_s !== null && voo.rastreio.visto_ha_s >= 0 && voo.rastreio.visto_ha_s <= LIMITE_SINAL_S
+        && (voo.status !== 'aguardando' || (voo.rastreio_status === 'ao_vivo' && !voo.rastreio.no_solo))))
+      .map((voo) => String(voo.aeronave_id || '')).filter(Boolean),
+  )
   const voosSemAgendamento = aeronavesRegistradas.flatMap((aeronave) => {
     if (aeronavesComOperacao.has(aeronave.id)) return []
     const identificador = String(aeronave.icao_hex || '').trim().toUpperCase()
@@ -455,9 +461,13 @@ rastreioRoutes.get('/api/interno/voos-em-operacao', async (c) => {
   c.header('Cache-Control', 'private, no-store')
   const voos = await carregarVoosRastreio(c.env)
   // Reservas sem sinal nem histórico aguardam no cronograma. Perder o sinal não remove o voo acompanhado.
-  return c.json({ atualizado_em: new Date().toISOString(), provedor_indisponivel: provedorIndisponivel(), voos: voos.filter((voo) => voo.sem_agendamento
-    ? Boolean(voo.rastreio && voo.rastreio.visto_ha_s !== null && voo.rastreio.visto_ha_s >= 0 && voo.rastreio.visto_ha_s <= LIMITE_SINAL_S)
-    : voo.status !== 'aguardando' || (voo.rastreio_status === 'ao_vivo' && !voo.rastreio?.no_solo) || voo.trilha.length > 0) })
+  const voosAgendamento = voos.filter((voo) => !voo.sem_agendamento
+    && (voo.status !== 'aguardando' || (voo.rastreio_status === 'ao_vivo' && !voo.rastreio?.no_solo) || voo.trilha.length > 0))
+  const aeronavesVisiveis = new Set(voosAgendamento.map((voo) => String(voo.aeronave_id || '')).filter(Boolean))
+  const voosSemAgendamentoVisiveis = voos.filter((voo) => voo.sem_agendamento
+    && Boolean(voo.rastreio && voo.rastreio.visto_ha_s !== null && voo.rastreio.visto_ha_s >= 0 && voo.rastreio.visto_ha_s <= LIMITE_SINAL_S)
+    && !aeronavesVisiveis.has(String(voo.aeronave_id || '')))
+  return c.json({ atualizado_em: new Date().toISOString(), provedor_indisponivel: provedorIndisponivel(), voos: [...voosAgendamento, ...voosSemAgendamentoVisiveis] })
 })
 
 rastreioRoutes.get('/api/interno/solicitacoes/:id/rastreio', async (c) => {
