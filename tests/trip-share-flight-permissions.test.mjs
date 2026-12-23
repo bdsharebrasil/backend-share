@@ -63,7 +63,7 @@ test('equipe de operações acessa voos e usuário sem perfil é negado', async 
   } finally { globalThis.fetch = originalFetch }
 })
 
-test('horários de jornada são compartilhados entre colaboradores autenticados e briefing PDF preserva sua regra', async () => {
+test('horários de jornada e briefing PDF são compartilhados entre colaboradores autenticados', async () => {
   const routes = await readFile(new URL('../src/routes/jornadasRoutes.ts', import.meta.url), 'utf8')
   const pdf = await readFile(new URL('../src/preparacao/rotas.ts', import.meta.url), 'utf8')
   const sections = [
@@ -80,6 +80,9 @@ test('horários de jornada são compartilhados entre colaboradores autenticados 
     assert.doesNotMatch(routes.slice(first, next), /requireFlightCrewOrOperationsWriteAccess\(c,/)
   }
   const pdfRoute = pdf.slice(pdf.indexOf("preparacaoRoutes.get(root+'/pdf'"), pdf.indexOf("preparacaoRoutes.post(root+'/reservar-hotel'"))
-  assert.match(pdfRoute, /requireFlightCrewOrOperationsWriteAccess\(c, idVoo\(c\)\)/)
+  // acesso(c) é o helper local que chama requireFlightOperationAccess(c, idVoo(c))
+  assert.match(pdf, /async function acesso\(c:any\)\{if\(!await requireFlightOperationAccess\(c,idVoo\(c\)\)\)/)
+  assert.match(pdfRoute, /const negado=await acesso\(c\)/)
+  assert.doesNotMatch(pdfRoute, /requireFlightCrewOrOperationsWriteAccess\(c,/)
   assert.match(pdfRoute, /Content-Type':'application\/pdf/)
 })
