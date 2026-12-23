@@ -4753,7 +4753,13 @@ async function buscarRelatorioViagemComNomes(c: Context<{ Bindings: Bindings }>,
     WHERE r.id = ?1`).bind(id).first<Record<string, any>>()
   if (!row) return null
   const anexos = await db.prepare('SELECT id, relatorio_despesa_viagem_id, indice_despesa, nome_arquivo, caminho_arquivo, url_arquivo, tipo_arquivo, tamanho_arquivo, criado_em FROM relatorio_despesa_viagem_anexos WHERE relatorio_despesa_viagem_id = ?1 ORDER BY indice_despesa, criado_em').bind(id).all()
-  return { ...row, status: statusRelatorioViagem(row.status), despesas: despesasRelatorioViagem(row.despesas), anexos: anexos.results || [] }
+  const despesas = despesasRelatorioViagem(row.despesas)
+  // Registros gravados antes da correção do UPDATE mostravam o 2º tripulante
+  // pendente mesmo aprovado. Se há data de aprovação dele, o status é aprovado.
+  const statusTripulante2 = row.aprovado_tripulante_2_em && !['aprovado', 'reprovado'].includes(String(row.status_aprovacao_tripulante_2 || '').toLowerCase())
+    ? 'aprovado'
+    : row.status_aprovacao_tripulante_2
+  return { ...row, status: statusRelatorioViagem(row.status), status_aprovacao_tripulante_2: statusTripulante2, despesas, anexos: anexos.results || [] }
 }
 
 async function sincronizarReembolsoAprovado(
@@ -5064,7 +5070,12 @@ app.get('/api/financeiro/relatorios-despesa-viagem', async c => {
       LEFT JOIN tripulacao_freelancer f2 ON f2.id = r.tripulante_id_2
       ${podeConsultarTodos ? '' : `WHERE ${ESCOPO_LEITURA_RELATORIO_SQL}`}
       ORDER BY date(r.data_inicio) DESC, r.criado_em DESC LIMIT 200`).bind(...(podeConsultarTodos ? [] : [user.id])).all<Record<string, any>>()
-    return c.json({ relatorios: (rows.results || []).map((row) => semSegredos({ ...row, status: statusRelatorioViagem(row.status), despesas: despesasRelatorioViagem(row.despesas) })) })
+    return c.json({ relatorios: (rows.results || []).map((row) => {
+      const statusTripulante2 = row.aprovado_tripulante_2_em && !['aprovado', 'reprovado'].includes(String(row.status_aprovacao_tripulante_2 || '').toLowerCase())
+        ? 'aprovado'
+        : row.status_aprovacao_tripulante_2
+      return semSegredos({ ...row, status: statusRelatorioViagem(row.status), status_aprovacao_tripulante_2: statusTripulante2, despesas: despesasRelatorioViagem(row.despesas) })
+    }) })
   } catch (error: any) {
     log.error('[relatorio-despesa-viagem:listar]', error?.message || error)
     return c.json({ error: error?.message || 'falha_ao_listar_relatorios' }, 500)
@@ -5881,7 +5892,16 @@ app.post('/api/financeiro/relatorios-despesa-viagem/:id/aprovacao', async c => {
       ])
     }
     if (!retryApprovedSync) {
-      const updateStatement = c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET ${statusColumn} = ?, ${dateColumn} = CASE WHEN ? = 'aprovado' THEN COALESCE(${dateColumn}, CURRENT_TIMESTAMP) ELSE NULL END, aprovado_tripulante_em = CASE WHEN ? = 1 AND ? = 'aprovado' THEN COALESCE(aprovado_tripulante_em, CURRENT_TIMESTAMP) WHEN ? = 1 THEN NULL ELSE aprovado_tripulante_em END, ${reasonColumn} = CASE WHEN ? = 'reprovado' THEN ? ELSE ${reasonColumn} END, status_aprovacao_tripulante_2 = CASE WHEN ? = 0 AND ? = 'aprovado' THEN 'nao_aplicavel' ELSE status_aprovacao_tripulante_2 END, status = ?, anexos_rejeicao = COALESCE(?, anexos_rejeicao), atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND ${CONCORRENCIA_RELATORIO_SQL}`).bind(decision, decision, pos, decision, pos, decision, body.observacoes?.trim() || null, segundoAplicavel ? 1 : 0, decision, nextReportStatus, anexosRejeicaoJson, id, ...valoresConcorrenciaRelatorio(report))
+      // Uma atribuição por coluna: quando pos=2, statusColumn já é
+      // status_aprovacao_tripulante_2; repetir essa coluna no mesmo UPDATE fazia
+      // o CASE reler o valor antigo no SQLite/D1 e apagar o 'aprovado' recém-gravado.
+      // O trecho nao_aplicavel só entra quando quem decide é o tripulante 1.
+      const segundoNaoAplicavel = pos === 1 && !segundoAplicavel && decision === 'aprovado'
+      const segundoStatusSql = pos === 1 ? `, status_aprovacao_tripulante_2 = CASE WHEN ? = 1 THEN 'nao_aplicavel' ELSE status_aprovacao_tripulante_2 END` : ''
+      const bindsDecisao: any[] = [decision, decision, pos, decision, pos, decision, body.observacoes?.trim() || null]
+      if (pos === 1) bindsDecisao.push(segundoNaoAplicavel ? 1 : 0)
+      bindsDecisao.push(nextReportStatus, anexosRejeicaoJson, id, ...valoresConcorrenciaRelatorio(report))
+      const updateStatement = c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET ${statusColumn} = ?, ${dateColumn} = CASE WHEN ? = 'aprovado' THEN COALESCE(${dateColumn}, CURRENT_TIMESTAMP) ELSE NULL END, aprovado_tripulante_em = CASE WHEN ? = 1 AND ? = 'aprovado' THEN COALESCE(aprovado_tripulante_em, CURRENT_TIMESTAMP) WHEN ? = 1 THEN NULL ELSE aprovado_tripulante_em END, ${reasonColumn} = CASE WHEN ? = 'reprovado' THEN ? ELSE ${reasonColumn} END${segundoStatusSql}, status = ?, anexos_rejeicao = COALESCE(?, anexos_rejeicao), atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND ${CONCORRENCIA_RELATORIO_SQL}`).bind(...bindsDecisao)
       const resultadoDecisao = decision === 'reprovado'
         ? (await c.env.SHARE_DB.batch([...historicoAjusteStatements(c.env.SHARE_DB, report, pos, String(body.observacoes || '').trim(), anexoHistorico), updateStatement]))[2]
         : await updateStatement.run()
@@ -6138,7 +6158,16 @@ app.post('/api/public/relatorios-despesa-viagem/aprovacao/:token', async c => {
       anexosRejeicaoJson = JSON.stringify([...anexosExistentes, { ...metadataAnexo, caminho_arquivo: caminho }])
     }
     if (!retryApprovedSync) {
-      const updateStatement = c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET ${statusColumn} = ?, ${dateColumn} = CASE WHEN ? = 'aprovado' THEN COALESCE(${dateColumn}, CURRENT_TIMESTAMP) ELSE NULL END, aprovado_tripulante_em = CASE WHEN ? = 1 AND ? = 'aprovado' THEN COALESCE(aprovado_tripulante_em, CURRENT_TIMESTAMP) WHEN ? = 1 THEN NULL ELSE aprovado_tripulante_em END, ${reasonColumn} = CASE WHEN ? = 'reprovado' THEN ? ELSE ${reasonColumn} END, status_aprovacao_tripulante_2 = CASE WHEN ? = 0 AND ? = 'aprovado' THEN 'nao_aplicavel' ELSE status_aprovacao_tripulante_2 END, status = ?, anexos_rejeicao = COALESCE(?, anexos_rejeicao), atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND ${CONCORRENCIA_RELATORIO_SQL}`).bind(decision, decision, pos, decision, pos, decision, body.motivo?.trim() || null, requiredSecond ? 1 : 0, decision, nextReportStatus, anexosRejeicaoJson, row.id, ...valoresConcorrenciaRelatorio(row))
+      // Uma atribuição por coluna: quando pos=2, statusColumn já é
+      // status_aprovacao_tripulante_2; repetir essa coluna no mesmo UPDATE fazia
+      // o CASE reler o valor antigo no SQLite/D1 e apagar o 'aprovado' recém-gravado.
+      // O trecho nao_aplicavel só entra quando quem decide é o tripulante 1.
+      const segundoNaoAplicavel = pos === 1 && !requiredSecond && decision === 'aprovado'
+      const segundoStatusSql = pos === 1 ? `, status_aprovacao_tripulante_2 = CASE WHEN ? = 1 THEN 'nao_aplicavel' ELSE status_aprovacao_tripulante_2 END` : ''
+      const bindsDecisao: any[] = [decision, decision, pos, decision, pos, decision, body.motivo?.trim() || null]
+      if (pos === 1) bindsDecisao.push(segundoNaoAplicavel ? 1 : 0)
+      bindsDecisao.push(nextReportStatus, anexosRejeicaoJson, row.id, ...valoresConcorrenciaRelatorio(row))
+      const updateStatement = c.env.SHARE_DB.prepare(`UPDATE relatorio_despesa_viagem SET ${statusColumn} = ?, ${dateColumn} = CASE WHEN ? = 'aprovado' THEN COALESCE(${dateColumn}, CURRENT_TIMESTAMP) ELSE NULL END, aprovado_tripulante_em = CASE WHEN ? = 1 AND ? = 'aprovado' THEN COALESCE(aprovado_tripulante_em, CURRENT_TIMESTAMP) WHEN ? = 1 THEN NULL ELSE aprovado_tripulante_em END, ${reasonColumn} = CASE WHEN ? = 'reprovado' THEN ? ELSE ${reasonColumn} END${segundoStatusSql}, status = ?, anexos_rejeicao = COALESCE(?, anexos_rejeicao), atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND ${CONCORRENCIA_RELATORIO_SQL}`).bind(...bindsDecisao)
       const resultadoDecisao = decision === 'reprovado'
         ? (await c.env.SHARE_DB.batch([...historicoAjusteStatements(c.env.SHARE_DB, row, pos, String(body.motivo || '').trim(), anexoHistorico), updateStatement]))[2]
         : await updateStatement.run()
