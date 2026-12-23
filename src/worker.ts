@@ -43,7 +43,7 @@ import { tripulacaoRoutes } from './routes/tripulacaoRoutes'
 import { colaboradorVoosRoutes } from './routes/colaboradorVoosRoutes'
 import { ctmRoutes } from './routes/ctmRoutes'
 import { rastreioRoutes, coletarRastreioAgendado } from './routes/rastreioRoutes'
-import { buscarRadarSbcy, RADAR_INTERVALO_MS, type RadarRegional } from './lib/adsbProvider'
+import { buscarRadarSbcy, buscarDiretoPosicoes, configurarProvedor, RADAR_INTERVALO_MS, type RadarRegional, type ResultadoConsulta } from './lib/adsbProvider'
 import { criarV1Routes } from './routes/v1Routes'
 import { autorizarRequisicaoFinanceira, usuarioPodeGerenciarFinanceiro, usuarioTemPapel, ESCOPO_LEITURA_RELATORIO_SQL } from './financeiro/financeiroAuth'
 import { FinanceError, processFinanceQueue } from './financeiro/FinanceiroKernel'
@@ -4372,6 +4372,7 @@ app.patch('/api/colaborador/recados/:id/lido', async c => {
 
 export class RateLimitCounter {
   private radarPendente: Promise<RadarRegional> | undefined
+  private adsbPendentes = new Map<string, Promise<ResultadoConsulta>>()
   constructor(private readonly state: DurableObjectState, private readonly env?: Pick<Bindings, 'ADSB_REGIONAL_API_KEY'>) {}
 
   private async radarSbcy(): Promise<RadarRegional> {
@@ -4401,9 +4402,48 @@ export class RateLimitCounter {
     try { return await this.radarPendente } finally { this.radarPendente = undefined }
   }
 
+  /** Cache único da frota ADS-B: no máximo 1 consulta ao provedor a cada 20 s, compartilhada entre cron, painel e app. */
+  private async adsbFrota(corpo: { hex?: unknown; matriculas?: unknown; frota?: unknown } = {}): Promise<ResultadoConsulta> {
+    const hex = [...new Set((Array.isArray(corpo.hex) ? corpo.hex : []).map((item) => String(item).trim().toUpperCase()).filter((item) => /^[0-9A-F]{6}$/.test(item)))].sort()
+    const matriculas = [...new Set((Array.isArray(corpo.matriculas) ? corpo.matriculas : []).map((item) => String(item).trim().toUpperCase().replace(/[^A-Z0-9]/g, '')).filter(Boolean))].sort()
+    const frota = corpo.frota === true
+    if (!hex.length && !matriculas.length) return { posicoes: [], disponivel: true }
+    const chaveCache = `adsb-frota:${hex.join(',')}|${matriculas.join(',')}`
+    const pendente = this.adsbPendentes.get(chaveCache)
+    if (pendente) return pendente
+    const executar = async (): Promise<ResultadoConsulta> => {
+      const agora = Date.now()
+      const proxima = await this.state.storage.get<number>('adsb-frota-proxima') ?? 0
+      if (agora < proxima) {
+        const armazenado = await this.state.storage.get<ResultadoConsulta>(chaveCache)
+        if (armazenado) return armazenado
+        if (!frota) {
+          const ultimaFrota = await this.state.storage.get<ResultadoConsulta>('adsb-frota:ultima')
+          if (ultimaFrota) return ultimaFrota
+        }
+        return { posicoes: [], disponivel: false, retry_after_s: Math.ceil((proxima - agora) / 1000) }
+      }
+      // Reserva antes da chamada externa: sobrevive a reinicializações e impede rajadas entre cron e painel.
+      await this.state.storage.put('adsb-frota-proxima', agora + 20_000)
+      configurarProvedor('adsb_lol', this.env?.ADSB_REGIONAL_API_KEY)
+      const resultado = await buscarDiretoPosicoes(hex, matriculas)
+      const proximaConsulta = Date.now() + (resultado.retry_after_s ? Math.max(30_000, Math.min(300_000, resultado.retry_after_s * 1000)) : 20_000)
+      await this.state.storage.put({
+        [chaveCache]: resultado,
+        'adsb-frota-proxima': proximaConsulta,
+        ...(frota ? { 'adsb-frota:ultima': resultado } : {}),
+      })
+      return resultado
+    }
+    const promessa = executar()
+    this.adsbPendentes.set(chaveCache, promessa)
+    try { return await promessa } finally { this.adsbPendentes.delete(chaveCache) }
+  }
+
   async fetch(request: Request): Promise<Response> {
     if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 })
     if (new URL(request.url).pathname === '/radar-sbcy') return Response.json(await this.radarSbcy())
+    if (new URL(request.url).pathname === '/adsb-frota') return Response.json(await this.adsbFrota((await request.json().catch(() => ({}))) as { hex?: unknown; matriculas?: unknown; frota?: unknown }))
     const body = await request.json<{ minuteWindow: number; perMinute: number }>()
     if (!Number.isInteger(body.minuteWindow) || !Number.isInteger(body.perMinute) || body.perMinute < 1) {
       return Response.json({ error: 'invalid_rate_limit' }, { status: 400 })
@@ -6525,10 +6565,12 @@ export default {
     // O cron executa apenas jobs locais: chamadas HTTP ao próprio Worker
     // criavam latência e duplicavam autenticação sem garantir consistência.
     if (_env.SHARE_DB) {
-      ctx.waitUntil(coletarRastreioAgendado(_env).catch((erro) => console.warn('[rastreio/cron]', erro)))
-      if (_env.QUIZ_HASH_SECRET && new Date(_event.scheduledTime ?? Date.now()).getUTCMinutes() === 0) ctx.waitUntil(limparContadoresQuiz(_env.SHARE_DB).catch(() => undefined))
+      const minutoAgendado = new Date(_event.scheduledTime ?? Date.now()).getUTCMinutes()
+      // Coleta do rastreio a cada 2 minutos: o painel continua ao vivo pelo cache compartilhado de 20 s, e a cota do provedor não é consumida minuto a minuto o dia inteiro.
+      if (minutoAgendado % 2 === 0) ctx.waitUntil(coletarRastreioAgendado(_env).catch((erro) => console.warn('[rastreio/cron]', erro)))
+      if (_env.QUIZ_HASH_SECRET && minutoAgendado === 0) ctx.waitUntil(limparContadoresQuiz(_env.SHARE_DB).catch(() => undefined))
       // A fila financeira mantém a frequência anterior de 15 minutos.
-      if (new Date(_event.scheduledTime ?? Date.now()).getUTCMinutes() % 15 === 0) {
+      if (minutoAgendado % 15 === 0) {
         ctx.waitUntil(processFinanceQueue(_env.SHARE_DB, null, 50))
         ctx.waitUntil(prepararFechamentoMensal(_env.SHARE_DB, new Date(_event.scheduledTime ?? Date.now())).catch((erro) => console.warn('[ponto/cron]', erro)))
       }

@@ -83,7 +83,26 @@ test('sem chave, o cache não envelhece a posição além do limite de ao vivo',
       assert.ok(posicoes[0].visto_ha_s <= 30, `posição com ${posicoes[0].visto_ha_s}s aos ${segundo}s`)
       t.mock.timers.tick(10_000)
     }
-    assert.equal(chamadas, 16, 'o cache ainda agrupa as consultas em janelas de 20 s')
+    assert.equal(chamadas, 16, 'o cache agrupa as consultas em janelas de 20 s')
+  } finally { globalThis.fetch = anterior }
+})
+
+test('com chave, o cache também não envelhece a posição além do limite de ao vivo', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-23T13:00:00Z') })
+  configurarProvedor('adsb_lol', 'chave-cache-20s')
+  const anterior = globalThis.fetch
+  let chamadas = 0
+  globalThis.fetch = async () => {
+    chamadas++
+    return Response.json({ ac: [{ hex: 'E492BC', r: 'PT-OJG', flight: 'PTOJG', lat: -15.6, lon: -56.1, alt_baro: 10000, seen_pos: 1 }] })
+  }
+  try {
+    for (let segundo = 0; segundo <= 60; segundo += 10) {
+      const { posicoes } = await buscarResultadoPosicoes({ hex: [], matriculas: ['PT-OJG'] })
+      assert.ok(posicoes[0].visto_ha_s <= 30, `posição com ${posicoes[0].visto_ha_s}s aos ${segundo}s`)
+      t.mock.timers.tick(10_000)
+    }
+    assert.equal(chamadas, 4, 'com chave o cache agrupa em janelas de 20 s, sem envelhecer o sinal')
   } finally { globalThis.fetch = anterior }
 })
 

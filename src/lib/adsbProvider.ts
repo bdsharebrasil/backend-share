@@ -18,25 +18,32 @@ export type PosicaoAeronave = {
 }
 
 type ReadsbAircraft = Record<string, unknown>
-type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean; retry_after_s?: number }
+export type ResultadoConsulta = { posicoes: PosicaoAeronave[]; disponivel: boolean; retry_after_s?: number; consultado_em_ms?: number }
+export type BuscadorCompartilhado = (hex: string[], matriculas: string[]) => Promise<ResultadoConsulta | null>
 
-const CACHE_TTL_COM_CHAVE_MS = 120_000
-// Sem chave: abaixo dos 30 s de "ao_vivo", senão o próprio cache envelhece o sinal. Em 429 vale o Retry-After.
+const CACHE_TTL_COM_CHAVE_MS = 20_000
+// Abaixo dos 30 s de "ao_vivo": com 120 s a própria cache envelhecia a posição e o mapa perdia o sinal ao vivo mesmo com cota. Em 429 vale o Retry-After.
 const CACHE_TTL_SEM_CHAVE_MS = 20_000
 const FALLBACK_TTL_MS = 20 * 60_000
-const cache = new Map<string, { expiraEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
+const cache = new Map<string, { expiraEm: number; consultadoEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
 const cacheFallback = new Map<string, { consultadoEm: number; resultado: ResultadoConsulta }>()
 const pendentes = new Map<string, Promise<ResultadoConsulta>>()
 let ultimoProvedorIndisponivel = false
 let provedorConfigurado = 'adsb_lol'
 let apiKey = ''
 let bloqueadoAte = 0
+let buscadorCompartilhado: BuscadorCompartilhado | undefined
 
 export function configurarProvedor(valor: string | undefined, chave?: string): void {
   const solicitado = String(valor || '').trim().toLowerCase()
   if (solicitado && solicitado !== 'adsb_lol') console.warn('[rastreio/provedor] provedor não suportado; usando adsb.lol', solicitado)
   provedorConfigurado = 'adsb_lol'
   apiKey = String(chave || '').trim()
+}
+
+/** Cache único entre cron e painel (Durable Object): sem isso cada isolate consome a cota do provedor separadamente. */
+export function configurarCacheCompartilhado(buscador: BuscadorCompartilhado | undefined): void {
+  buscadorCompartilhado = buscador
 }
 
 export function normalizarMatricula(valor: string): string {
@@ -236,24 +243,47 @@ export async function buscarResultadoPosicoes(opts: IdentificadoresAdsb): Promis
   if (armazenado && armazenado.expiraEm > Date.now()) {
     return envelhecer(
       { posicoes: armazenado.posicoes, disponivel: armazenado.disponivel },
-      armazenado.expiraEm - ttlCache,
+      armazenado.consultadoEm,
     )
   }
   const existente = pendentes.get(chave)
   if (existente) return envelhecer(await existente, Date.now())
-  const pendente = buscarSemCache(hex, matriculas)
+  const pendente = buscadorCompartilhado
+    ? (async () => {
+        try {
+          return (await buscadorCompartilhado(hex, matriculas)) ?? await buscarSemCache(hex, matriculas)
+        } catch {
+          return buscarSemCache(hex, matriculas)
+        }
+      })()
+    : buscarSemCache(hex, matriculas)
   pendentes.set(chave, pendente)
   try {
-    const resultado = await pendente
-    cache.set(chave, {
-      expiraEm: Date.now() + (resultado.retry_after_s ? Math.max(30_000, Math.min(300_000, resultado.retry_after_s * 1000)) : ttlCache),
-      posicoes: resultado.posicoes,
-      disponivel: resultado.disponivel,
-    })
-    return envelhecer(resultado, Date.now())
+    const bruto = await pendente
+    const resultado: ResultadoConsulta = { ...bruto, consultado_em_ms: bruto.consultado_em_ms ?? Date.now() }
+    ultimoProvedorIndisponivel = !resultado.disponivel
+    const ttlEfetivo = resultado.retry_after_s ? Math.max(30_000, Math.min(300_000, resultado.retry_after_s * 1000)) : ttlCache
+    const restanteMs = Math.max(0, resultado.consultado_em_ms! + ttlEfetivo - Date.now())
+    if (restanteMs > 0) {
+      cache.set(chave, {
+        expiraEm: Date.now() + restanteMs,
+        consultadoEm: resultado.consultado_em_ms!,
+        posicoes: resultado.posicoes,
+        disponivel: resultado.disponivel,
+      })
+    }
+    return envelhecer(resultado, resultado.consultado_em_ms!)
   } finally {
     pendentes.delete(chave)
   }
+}
+
+/** Consulta direta ao provedor, sem cache local nem compartilhado. Usada pelo Durable Object que faz o cache único. */
+export async function buscarDiretoPosicoes(hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
+  const hexLimpo = [...new Set(hex.map((item) => item.trim().toUpperCase()).filter((item) => /^[0-9A-F]{6}$/.test(item)))].sort()
+  const matriculasLimpas = [...new Set(matriculas.map(normalizarMatricula).filter(Boolean))].sort()
+  const resultado = await buscarSemCache(hexLimpo, matriculasLimpas)
+  return { ...resultado, consultado_em_ms: resultado.consultado_em_ms ?? Date.now() }
 }
 
 export async function buscarPosicoes(opts: IdentificadoresAdsb): Promise<PosicaoAeronave[]> {
