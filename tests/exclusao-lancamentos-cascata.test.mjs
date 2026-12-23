@@ -124,3 +124,80 @@ test('rota POST /lancamentos/exclusao-em-lote responde com o resultado da cascat
     assert.equal(existe(sql, 'reembolsos', 'reemb-1'), false);
   } finally { sql.close(); }
 });
+
+// Regressão do erro 500 em produção: o schema real de `rateio_despesas` não tem
+// `conta_apagar_id`/`conta_receber_id` e a PK de `custos_voos_emprestimo` é
+// `recibo_id`. Com FK ligada (como no D1), a cascata antiga lançava
+// "no such column" e nada era excluído.
+function bancoProducao() {
+  const sql = new DatabaseSync(':memory:');
+  sql.exec('PRAGMA foreign_keys = ON');
+  sql.exec(`
+    CREATE TABLE lancamentos (id TEXT PRIMARY KEY, tipo_caixa TEXT, fluxo TEXT, status TEXT, valor_centavos INTEGER,
+      origem_tipo TEXT, origem_id TEXT, idempotency_key TEXT, descricao TEXT, aeronave_id TEXT);
+    CREATE TABLE contas_apagar (id TEXT PRIMARY KEY, lancamentos_id TEXT, status TEXT, valor_centavos INTEGER);
+    CREATE TABLE contas_areceber (id TEXT PRIMARY KEY, lancamentos_id TEXT, status TEXT, valor_centavos INTEGER, idempotency_key TEXT);
+    CREATE TABLE rateio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT,
+      cotista_id TEXT, status TEXT, valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, baixas_json TEXT NOT NULL DEFAULT '[]');
+    CREATE TABLE reembolsos (id TEXT PRIMARY KEY, conta_receber_id TEXT, lancamento_cliente_id TEXT, lancamento_origem_id TEXT, status TEXT);
+    CREATE TABLE recibos (id TEXT PRIMARY KEY, lancamento_id TEXT, status TEXT);
+    CREATE TABLE recibo_rateio (id TEXT PRIMARY KEY, recibo_id TEXT REFERENCES recibos(id), rateio_id TEXT REFERENCES rateio_despesas(id));
+    CREATE TABLE custos_voos_emprestimo (recibo_id TEXT PRIMARY KEY NOT NULL REFERENCES recibos(id),
+      lancamento_id TEXT UNIQUE NOT NULL REFERENCES lancamentos(id), voos_ids_json TEXT, criado_por TEXT, criado_em TEXT);
+    CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, descricao TEXT);
+    CREATE TABLE financeiro_vinculos (id TEXT PRIMARY KEY, origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT);
+    CREATE TABLE financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);
+    CREATE TABLE auditoria_financeira (id TEXT PRIMARY KEY, entidade TEXT, entidade_id TEXT, operacao TEXT, motivo TEXT, usuario_id TEXT);
+    CREATE TABLE user_profiles (id TEXT PRIMARY KEY, status TEXT, tipo_user TEXT, departamento TEXT, nome_exibicao TEXT, nome_completo TEXT);
+    CREATE TABLE usuarios_funcoes (user_id TEXT, funcao TEXT);
+    INSERT INTO lancamentos VALUES ('desp-1', 'CLIENTE', 'SAIDA', 'EM_ABERTO', 10000, 'MANUAL', NULL, NULL, 'Despesa teste', 'av-1');
+    INSERT INTO contas_apagar VALUES ('cp-1', 'desp-1', 'EM_ABERTO', 10000);
+    INSERT INTO rateio_despesas VALUES ('r-1', 'desp-1', 'cotista-1', 'EM_ABERTO', 10000, 0, '[]');
+    INSERT INTO recibos VALUES ('rec-1', 'desp-1', 'EMITIDO');
+    INSERT INTO recibo_rateio VALUES ('rr-1', 'rec-1', 'r-1');
+    INSERT INTO custos_voos_emprestimo VALUES ('rec-1', 'desp-1', '[]', 'user-1', '2026-01-01');
+  `);
+  const wrap = (query, params = []) => ({
+    bind(...args) { return wrap(query, args); },
+    first: async () => sql.prepare(query).get(...params) ?? null,
+    all: async () => ({ results: sql.prepare(query).all(...params) }),
+    run: async () => ({ meta: { changes: sql.prepare(query).run(...params).changes } }),
+  });
+  const db = { prepare: wrap, batch: async (statements) => {
+    sql.exec('BEGIN');
+    try { const out = []; for (const st of statements) out.push(await st.run()); sql.exec('COMMIT'); return out; }
+    catch (error) { sql.exec('ROLLBACK'); throw error; }
+  } };
+  return { sql, db };
+}
+
+test('schema real de produção (sem conta_* no rateio, PK recibo_id no custo) exclui com FK ligada', async () => {
+  const { sql, db } = bancoProducao();
+  try {
+    const resultado = await excluirLancamentosEmCascata(db, ['r-1'], null);
+    assert.deepEqual(resultado.excluidos, ['desp-1']);
+    assert.equal(resultado.rateios, 1);
+    for (const [tabela, id] of [
+      ['lancamentos', 'desp-1'], ['contas_apagar', 'cp-1'], ['rateio_despesas', 'r-1'],
+      ['recibos', 'rec-1'], ['recibo_rateio', 'rr-1'],
+    ]) assert.equal(existe(sql, tabela, id), false, `${tabela}:${id} deveria ter sido apagado`);
+    assert.equal(sql.prepare('SELECT COUNT(*) n FROM custos_voos_emprestimo').get().n, 0);
+  } finally { sql.close(); }
+});
+
+test('muitos lançamentos não estouram o limite de parâmetros do D1', async () => {
+  const { sql, db } = bancoProducao();
+  try {
+    const ids = [];
+    for (let i = 0; i < 150; i += 1) {
+      const id = `desp-lote-${i}`;
+      ids.push(id);
+      sql.prepare('INSERT INTO lancamentos VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').run(id, 'CLIENTE', 'SAIDA', 'EM_ABERTO', 100, 'MANUAL', null, null, 'Lote', 'av-1');
+      sql.prepare('INSERT INTO rateio_despesas VALUES (?, ?, ?, ?, ?, ?, ?)').run(`r-lote-${i}`, id, 'cotista-1', 'EM_ABERTO', 100, 0, '[]');
+    }
+    const resultado = await excluirLancamentosEmCascata(db, ids, null);
+    assert.equal(resultado.excluidos.length, 150);
+    assert.equal(resultado.rateios, 150);
+    assert.equal(sql.prepare("SELECT COUNT(*) n FROM lancamentos WHERE id LIKE 'desp-lote-%'").get().n, 0);
+  } finally { sql.close(); }
+});
