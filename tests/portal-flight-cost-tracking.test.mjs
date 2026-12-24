@@ -6,7 +6,8 @@ const source = await readFile(new URL('../src/routes/portalRoutes.ts', import.me
 
 test('simulador de voo possui POST autenticado e calcula custo completo com dados reais de rota/aeronave', () => {
   assert.match(source, /portalRoutes\.post\('\/api\/portal\/simulador\/voo'/);
-  assert.match(source, /ca\.id = \(SELECT cotista_id FROM user_cliente WHERE id = \?4 LIMIT 1\)/);
+  assert.match(source, /a\.id = \?1 AND \(ca\.cliente_id = \?2 OR ca\.socio_id = \?3\)/);
+  assert.doesNotMatch(source, /ca\.id = \(SELECT cotista_id FROM user_cliente WHERE id = \?\d+ LIMIT 1\)/);
   assert.match(source, /haversineKm\(origemCoord\.lat, origemCoord\.lon, destinoCoord\.lat, destinoCoord\.lon\) \/ 1\.852/);
   assert.match(source, /const distanciaRotaNm = distanciaNm \* 1\.05/);
   assert.match(source, /const tempoHoras = distanciaRotaNm \/ velocidade \+ 0\.15/);
@@ -22,6 +23,7 @@ test('simulador de voo possui POST autenticado e calcula custo completo com dado
 
 test('rastreio limita acesso à aeronave vinculada e não retorna posição para outro cotista', () => {
   assert.match(source, /portalRoutes\.get\('\/api\/portal\/aeronave\/:aeronaveId\/rastreio'/);
+  assert.match(source, /a\.id = \?1 AND \(ca\.cliente_id = \?2 OR ca\.socio_id = \?3\)[\s\S]*?\.bind\(aeronaveId, user\.cliente_id, user\.socio_id\)/);
   assert.match(source, /Cache-Control', 'private, no-store, no-cache, must-revalidate'/);
   assert.match(source, /if \(!isOwnFlight\) return c\.json\(\{ status: 'em_voo' \}\)/);
   assert.match(source, /return c\.json\(\{ status: 'em_voo', posicao: \{/);

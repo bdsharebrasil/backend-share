@@ -417,7 +417,7 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
   ) pagamentos ON pagamentos.rateio_id = r.id`
   const query = user.cliente_id
     ? `SELECT r.id, r.aeronave_id, r.data_emissao, r.data_vencimento, r.data_pagamento,
-          r.descricao_despesa, r.categoria_nome, r.valor_rateado_centavos,
+          r.descricao_despesa, r.categoria_nome, r.periodicidade, r.valor_rateado_centavos,
           ${valorPago} AS valor_pago_real_centavos,
           ${statusPagamento} AS status,
           'CLIENTE' AS tipo, a.matricula_registro
@@ -428,7 +428,7 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
       WHERE ${ownedAircraftFilter} AND UPPER(TRIM(COALESCE(r.status, ''))) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
       ORDER BY date(r.data_emissao) DESC, r.id DESC`
     : `SELECT r.id, r.aeronave_id, r.data_emissao, r.data_vencimento, r.data_pagamento,
-          r.descricao_despesa, r.categoria_nome, r.valor_rateado_centavos,
+          r.descricao_despesa, r.categoria_nome, r.periodicidade, r.valor_rateado_centavos,
           ${valorPago} AS valor_pago_real_centavos,
           ${statusPagamento} AS status,
           'HOLDING' AS tipo, a.matricula_registro
@@ -477,8 +477,8 @@ portalRoutes.get('/api/portal/financeiro/custos', async c => {
       (SELECT COUNT(*) FROM cotista_aeronave outras WHERE outras.aeronave_id = a.id AND LOWER(TRIM(COALESCE(outras.status, 'ativo'))) IN ('ativo', 'ativa')) AS quantidade_cotas
     FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id = a.id
     WHERE a.id = ?1 AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)
-      AND ca.id = (SELECT cotista_id FROM user_cliente WHERE id = ?4 LIMIT 1) LIMIT 1`)
-    .bind(aeronaveId, user.cliente_id, user.socio_id, user.id).first<{ cotista_id: string; percentual_sociedade: number; matricula_registro: string; quantidade_cotas: number }>()
+    LIMIT 1`)
+    .bind(aeronaveId, user.cliente_id, user.socio_id).first<{ cotista_id: string; percentual_sociedade: number; matricula_registro: string; quantidade_cotas: number }>()
   if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
   c.header('Cache-Control', 'private, no-store')
   const dados = await carregarCustosPortal(c.env.SHARE_DB, aeronaveId, vinculo.cotista_id, user.cliente_id, user.socio_id, meses)
@@ -496,7 +496,7 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
   const vinculo = await c.env.SHARE_DB.prepare(`SELECT ca.id AS cotista_id, ca.percentual_sociedade, a.id, a.matricula_registro, a.fabricante, a.modelo, a.tipo_aeronave, a.ano, a.base, a.status, a.url_imagem
     FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id = a.id
    WHERE a.id = ?1 AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)
-     AND ca.id = (SELECT cotista_id FROM user_cliente WHERE id = ?4 LIMIT 1) LIMIT 1`).bind(aeronaveId, user.cliente_id, user.socio_id, user.id).first<Record<string, unknown>>()
+   LIMIT 1`).bind(aeronaveId, user.cliente_id, user.socio_id).first<Record<string, unknown>>()
   if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
   const rateioTable = user.cliente_id ? 'rateio_despesas' : 'rateio_hold'
   const rateioJoin = user.cliente_id ? 'JOIN cotista_aeronave ca ON ca.id = r.cotista_id' : ''
@@ -686,8 +686,8 @@ portalRoutes.post('/api/portal/simulador/voo', async c => {
     FROM aeronave a LEFT JOIN performance_aeronave p ON p.id = a.performance_aeronave_id
     JOIN cotista_aeronave ca ON ca.aeronave_id = a.id
     WHERE a.id = ?1 AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)
-      AND ca.id = (SELECT cotista_id FROM user_cliente WHERE id = ?4 LIMIT 1) LIMIT 1`)
-    .bind(aeronaveId, user.cliente_id, user.socio_id, user.id).first<Record<string, unknown>>()
+    LIMIT 1`)
+    .bind(aeronaveId, user.cliente_id, user.socio_id).first<Record<string, unknown>>()
   if (!aircraft) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
   const aerodromos = await c.env.SHARE_DB.prepare(`SELECT designativo_icao, coordenadas FROM aerodromo
     WHERE upper(trim(designativo_icao)) IN (?1, ?2)`).bind(origem, destino).all<{ designativo_icao: string; coordenadas: string | null }>()
@@ -805,9 +805,8 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/rastreio', async c => {
   c.header('Cache-Control', 'private, no-store, no-cache, must-revalidate')
   if (!(await checkRateLimit(c, `portal-rastreio:${user.id}:${clientIp(c)}`, 120))) return c.json({ error: 'muitas_tentativas' }, 429)
   const ownedAircraft = await c.env.SHARE_DB.prepare(`SELECT a.id FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id = a.id
-    WHERE a.id = ?1 AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)
-      AND ca.id = (SELECT cotista_id FROM user_cliente WHERE id = ?4 LIMIT 1) LIMIT 1`)
-    .bind(aeronaveId, user.cliente_id, user.socio_id, user.id).first<{ id: string }>()
+    WHERE a.id = ?1 AND (ca.cliente_id = ?2 OR ca.socio_id = ?3) LIMIT 1`)
+    .bind(aeronaveId, user.cliente_id, user.socio_id).first<{ id: string }>()
   if (!ownedAircraft) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
   const schema = await c.env.SHARE_DB.prepare("SELECT name FROM pragma_table_info('aeronave')").all<{ name: string }>()
   const icaoColumn = (schema.results || []).some(column => column.name === 'icao_hex') ? 'a.icao_hex' : 'NULL AS icao_hex'

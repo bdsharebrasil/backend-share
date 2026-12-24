@@ -336,14 +336,19 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
   const meses = mesesDaQuery(c.req.query('meses'))
   const db = c.env.SHARE_DB
   const aeronaveSolicitada = String(c.req.query('aeronave_id') ?? '').trim()
-  // Consulta vinculada ao user_cliente.cotista_id: não inferir autorização
-  // apenas por cliente_id/socio_id, que podem possuir várias aeronaves.
-  const vinculo = await db.prepare(`SELECT ca.id, ca.aeronave_id
-      FROM user_cliente u JOIN cotista_aeronave ca ON ca.id = u.cotista_id
-     WHERE u.id = ?1 AND (?2 = '' OR ca.aeronave_id = ?2)
-       AND (ca.cliente_id = ?3 OR ca.socio_id = ?4) LIMIT 1`)
-    .bind(user.id, aeronaveSolicitada, user.cliente_id, user.socio_id)
-    .first<{ id: string; aeronave_id: string }>()
+  // Para clientes, cada aeronave possui seu próprio cotista_aeronave.id.
+  // A autorização é a interseção cliente autenticado + aeronave solicitada;
+  // não reutilizar u.cotista_id, que representa somente um vínculo do cliente.
+  const vinculo = user.cliente_id && aeronaveSolicitada
+    ? await db.prepare(`SELECT ca.id, ca.aeronave_id FROM cotista_aeronave ca
+         WHERE ca.cliente_id = ?1 AND ca.aeronave_id = ?2 LIMIT 1`)
+        .bind(user.cliente_id, aeronaveSolicitada).first<{ id: string; aeronave_id: string }>()
+    : await db.prepare(`SELECT ca.id, ca.aeronave_id
+         FROM user_cliente u JOIN cotista_aeronave ca ON ca.id = u.cotista_id
+        WHERE u.id = ?1 AND (?2 = '' OR ca.aeronave_id = ?2)
+          AND (ca.cliente_id = ?3 OR ca.socio_id = ?4) LIMIT 1`)
+        .bind(user.id, aeronaveSolicitada, user.cliente_id, user.socio_id)
+        .first<{ id: string; aeronave_id: string }>()
   if (!vinculo?.id || !vinculo.aeronave_id) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
   const aeronaveId = String(vinculo.aeronave_id)
   const cotistaId = String(vinculo.id)
