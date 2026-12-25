@@ -140,7 +140,7 @@ function prepararProvedor(env: RastreioBindings, frota = false): void {
   configurarCacheCompartilhado(async (hex, matriculas) => {
     try {
       const id = limiter.idFromName('adsb-frota-compartilhado-v1')
-      const resposta = await limiter.get(id).fetch('https://adsb-frota/cache', {
+      const resposta = await limiter.get(id).fetch('https://adsb-frota/adsb-frota', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ hex, matriculas, frota }),

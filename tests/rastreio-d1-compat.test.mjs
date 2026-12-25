@@ -5,10 +5,17 @@ import { statusOperacaoRastreio } from '../src/routes/rastreioRoutes.ts'
 import { dadosIcaoAeronave, CadastroAeronaveInvalido } from '../src/lib/cadastroAeronave.ts'
 
 const source = await readFile(new URL('../src/routes/rastreioRoutes.ts', import.meta.url), 'utf8')
+const worker = await readFile(new URL('../src/worker.ts', import.meta.url), 'utf8')
 const cadastro = await readFile(new URL('../src/lib/cadastroAeronave.ts', import.meta.url), 'utf8')
 const deploy = await readFile(new URL('../.github/workflows/deploy.yml', import.meta.url), 'utf8')
 const icaoHexMigration = await readFile(new URL('../migrations/20261015_aeronave_icao_hex.sql', import.meta.url), 'utf8')
 const rastreioHexMigration = await readFile(new URL('../migrations/20261214_aeronave_hex_rastreio.sql', import.meta.url), 'utf8')
+
+test('proxy ADS-B chama a rota de cache reconhecida pelo Durable Object', () => {
+  assert.match(source, /fetch\('https:\/\/adsb-frota\/adsb-frota'/)
+  assert.match(worker, /pathname === '\/adsb-frota'/)
+  assert.doesNotMatch(source, /fetch\('https:\/\/adsb-frota\/cache'/)
+})
 
 test('rastreio D1 tolera aeronave sem coluna icao_hex e mantém fallback por matrícula', () => {
   assert.match(source, /pragma_table_info\('aeronave'\)/)
