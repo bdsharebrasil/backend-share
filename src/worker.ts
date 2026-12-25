@@ -34,6 +34,7 @@ import { preparacaoRoutes } from './preparacao/rotas'
 import { aiswebRoutes } from './routes/aiswebRoutes'
 import { geoaiswebRoutes } from './routes/geoaiswebRoutes'
 import { valuationRoutes } from './routes/valuationRoutes'
+import { privacyRoutes } from './routes/privacyRoutes'
 import { portalRoutes } from './routes/portalRoutes'
 import { portalClienteExtrasRoutes } from './routes/portalClienteExtrasRoutes'
 import { emailRoutes } from './routes/emailsRoutes'
@@ -200,6 +201,7 @@ app.route('/', preparacaoRoutes)
 app.route('/', aiswebRoutes)
 app.route('/', geoaiswebRoutes)
 app.route('/', valuationRoutes)
+app.route('/', privacyRoutes)
 app.route('/', portalClienteExtrasRoutes)
 app.route('/', portalRoutes)
 app.route('/', emailRoutes)
