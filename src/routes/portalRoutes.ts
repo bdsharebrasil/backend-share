@@ -1,6 +1,7 @@
 import { parcelasDoRateio } from '../financeiro/baixasRateio'
 import { Hono, Context } from "hono"
 import { carregarCustosPortal, mesesAte, premissasHistoricasPortal, calcularCamadasPortal } from "../financeiro/portalCustos"
+import { construirPrevisao } from "../financeiro/portalPrevisao"
 import { checkRateLimit, clientIp } from "../lib/cache"
 import { normalizarHorarioAgendamento } from "../lib/schedule"
 import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada, type ReservaDuplicadaParametros } from "../lib/reservaDuplicada"
@@ -483,6 +484,51 @@ portalRoutes.get('/api/portal/financeiro/custos', async c => {
   c.header('Cache-Control', 'private, no-store')
   const dados = await carregarCustosPortal(c.env.SHARE_DB, aeronaveId, vinculo.cotista_id, user.cliente_id, user.socio_id, meses)
   return c.json({ ...dados.resposta, vinculo, premissas: premissasHistoricasPortal(dados.rateios, dados.voos) })
+})
+
+portalRoutes.get('/api/portal/financeiro/previsao', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'financeiro')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const anoTexto = String(c.req.query('ano') || new Date().getFullYear())
+  const ano = Number(anoTexto)
+  if (!/^[0-9a-f-]{8,}$/i.test(aeronaveId) || !/^20\d{2}$/.test(anoTexto) || !Number.isInteger(ano) || ano < 2000 || ano > 2100) return c.json({ error: 'parametros_invalidos' }, 400)
+  const vinculo = await c.env.SHARE_DB.prepare(`SELECT ca.id AS cotista_id FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id=a.id
+    WHERE a.id=?1 AND (ca.cliente_id=?2 OR ca.socio_id=?3) LIMIT 1`).bind(aeronaveId,user.cliente_id,user.socio_id).first<{cotista_id:string}>()
+  if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
+  c.header('Cache-Control','private, no-store')
+  const db=c.env.SHARE_DB, table=user.socio_id?'rateio_hold':'rateio_despesas'
+  const schema=async(t:string)=>new Set((await db.prepare('SELECT name FROM pragma_table_info(?1)').bind(t).all<{name:string}>()).results?.map(x=>x.name)||[])
+  const cols=await schema(table)
+  const categoriaCols=await schema('categoria_movimentacao_cliente')
+  const vencCols=await schema('aeronave_vencimentos')
+  const rows:Record<string,unknown>[]=[]
+  const ownerColumn=user.socio_id?'socio_id':'cotista_id'
+  if(['id','aeronave_id','data_emissao','valor_rateado_centavos',ownerColumn].every(k=>cols.has(k))){
+    const optional=['data_emissao','data_vencimento','categoria_id','categoria_nome','subcategoria_1','subcategoria_2','subcategoria_3','subcategoria_4','periodicidade','status','valor_total_centavos','valor_rateado_centavos','descricao_despesa','documento_url','url_recibo','url_nf','url_boleto','url_demonstrativo','url_doc','origem_id','movimento_id','lancamento_id']
+    const select=['id',...optional].map(k=>`${cols.has(k)?`r.${k}`:'NULL'} AS ${k}`).join(',')
+    const owner=`r.${ownerColumn}=?2`
+    const ownerId=user.socio_id?user.socio_id:vinculo.cotista_id
+    const catId=cols.has('categoria_id')?'r.categoria_id':"NULL"
+    const catName=cols.has('categoria_nome')?'r.categoria_nome':'NULL'
+    const idPreenchido=`NULLIF(TRIM(COALESCE(${catId},'')),'') IS NOT NULL`
+    const resolved=categoriaCols.has('id')&&categoriaCols.has('nome')
+      ? `CASE WHEN ${idPreenchido} THEN COALESCE((SELECT cm.nome FROM categoria_movimentacao_cliente cm WHERE cm.id=${catId} LIMIT 1),'') ELSE COALESCE(${catName},'') END`
+      : `CASE WHEN ${idPreenchido} THEN '' ELSE COALESCE(${catName},'') END`
+    const anoAtual=new Date().getFullYear(), inicio=Math.min(ano,anoAtual-1), fim=Math.max(ano,anoAtual)
+    const result=await db.prepare(`SELECT ${select}, ${resolved} AS categoria_resolvida FROM ${table} r WHERE r.aeronave_id=?1 AND ${owner} AND TRIM(COALESCE(r.data_emissao,''))<>'' AND substr(r.data_emissao,1,4)>=?3 AND substr(r.data_emissao,1,4)<=?4 AND UPPER(TRIM(COALESCE(${cols.has('status')?'r.status':"''"},''))) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')`).bind(aeronaveId,ownerId,String(inicio),String(fim)).all<Record<string,unknown>>()
+    rows.push(...(result.results||[]))
+  }
+  let vencimentos:Record<string,unknown>[]=[]
+  if(vencCols.size && ['id','aeronave_id','categoria','descricao','data_vencimento'].every(k=>vencCols.has(k))){
+    const vr=await db.prepare('SELECT id,categoria,descricao,data_vencimento FROM aeronave_vencimentos WHERE aeronave_id=?1').bind(aeronaveId).all<Record<string,unknown>>()
+    vencimentos=vr.results||[]
+  }
+  let horas:number|null=null
+  try { const custo=await carregarCustosPortal(db,aeronaveId,vinculo.cotista_id,user.cliente_id,user.socio_id,mesesAte(new Date().toISOString().slice(0,7),12),12); const m=custo.resposta.resumo.cotista.minutos_operacionais; horas=m>0?m/60:null } catch { horas=null }
+  const result=construirPrevisao({aeronaveId,ano,despesas:rows,vencimentos,horasCotista:horas})
+  return c.json(result)
 })
 
 portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
