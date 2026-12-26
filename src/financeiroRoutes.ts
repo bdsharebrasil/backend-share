@@ -60,6 +60,7 @@ import { financeiroOperationsRoutes } from './financeiro/FinanceiroOperationsRou
 import { normalizarDocumentosFinanceiros } from './financeiro/documentosUrl'
 import { selecionarColunaOpcional } from './financeiro/schemaSql'
 import { agruparMovimentacoesFinanceiras } from './financeiro/agruparMovimentacoes'
+import { categoriaClienteVinculadaShare, categoriaExigePeriodicidade, mensagemErroCategoriaCliente, resolverCategoriaCliente } from './financeiro/categoriaClienteSubcategorias'
 
 type Bindings = {
   SHARE_DB: D1Database
@@ -520,6 +521,15 @@ async function origemRateio(db: D1Database, origemTipo: string, origemId: string
   return null
 }
 
+async function categoriaClienteDaOrigemRateio(db: D1Database, source: Record<string, unknown>, body: Record<string, unknown>) {
+  const explicit = String(body.categoria_cliente_id ?? source.categoria_cliente_id ?? '').trim()
+  if (explicit) return explicit
+  const tipoCaixa = String(source.tipo_caixa ?? source.tipo ?? '').trim().toUpperCase()
+  const categoriaShareId = String(source.categoria_share_id ?? (tipoCaixa === 'SHARE' ? source.categoria_id : '') ?? '').trim()
+  if (categoriaShareId) return await categoriaClienteVinculadaShare(db, categoriaShareId)
+  return String(body.categoria_id ?? source.categoria_id ?? '').trim() || null
+}
+
 financeiroRoutes.get('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId/rateio-opcoes', async (c) => {
   try {
     const db = c.env.SHARE_DB
@@ -560,8 +570,28 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
     const periodicidade = String(body.periodicidade ?? 'EVENTUAL').toUpperCase()
     const tipoRateio = String(body.tipo_rateio ?? 'EXTRA').toUpperCase()
     const descricao = String(origem.source.descricao ?? origem.source.descricao_despesa ?? 'Despesa financeira')
-    const categoriaId = origem.source.categoria_share_id ?? origem.source.categoria_id ?? null
-    const categoriaNome = origem.source.categoria_nome ?? null
+    const categoriaClienteId = await categoriaClienteDaOrigemRateio(db, origem.source, body)
+    const categoriaResultado = await resolverCategoriaCliente(db, categoriaClienteId, {
+      subcategoria_1: body.subcategoria_1 ?? origem.source.subcategoria_1,
+      subcategoria_2: body.subcategoria_2 ?? origem.source.subcategoria_2,
+      subcategoria_3: body.subcategoria_3 ?? origem.source.subcategoria_3,
+      subcategoria_4: body.subcategoria_4 ?? origem.source.subcategoria_4,
+      categoria_despesa_subcategoria: body.categoria_despesa_subcategoria,
+      subcategoria: body.subcategoria,
+    })
+    if (categoriaResultado.erro) {
+      const code = categoriaResultado.erro
+      return c.json({ error: mensagemErroCategoriaCliente(code), code }, 400)
+    }
+    const categoriaCliente = categoriaResultado.categoria
+    if (categoriaExigePeriodicidade(categoriaCliente?.nome) && !String(body.periodicidade ?? '').trim()) {
+      return c.json({ error: 'Selecione a periodicidade para esta categoria', code: 'periodicidade_categoria_obrigatoria' }, 400)
+    }
+    const categoriaId = categoriaCliente?.id ?? null
+    const origemEhShare = Boolean(origem.source.categoria_share_id)
+      || String(origem.source.tipo_caixa ?? origem.source.tipo ?? '').trim().toUpperCase() === 'SHARE'
+    const categoriaNome = categoriaCliente?.nome ?? (origemEhShare ? null : origem.source.categoria_nome ?? null)
+    const subcategorias = categoriaCliente ?? { subcategoria_1: null, subcategoria_2: null, subcategoria_3: null, subcategoria_4: null }
     if (origem.origemTipo === 'abastecimentos') {
       const resultado = await createExpense(db, {
         idempotency_key: `abastecimento-rateio:${c.req.param('origemId')}`,
@@ -574,7 +604,12 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
         fornecedor_id: origem.source.fornecedor_id ?? null,
         fornecedor_nome: origem.source.fornecedor_nome ?? null,
         categoria_id: categoriaId,
+        categoria_cliente_id: categoriaId,
         categoria_nome: categoriaNome,
+        subcategoria_1: subcategorias.subcategoria_1,
+        subcategoria_2: subcategorias.subcategoria_2,
+        subcategoria_3: subcategorias.subcategoria_3,
+        subcategoria_4: subcategorias.subcategoria_4,
         tipo_caixa: 'CLIENTE',
         tipo_rateio: tipoRateio,
         periodicidade,
@@ -596,11 +631,11 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
       if (origem.kind === 'cliente') {
         const cotista = await db.prepare('SELECT id, percentual_sociedade FROM cotista_aeronave WHERE id = ? AND aeronave_id = ?').bind(String(linha.cotista_id ?? ''), aeronaveId).first<{ id: string; percentual_sociedade: number | null }>()
         if (!cotista) return c.json({ error: 'cotista_cliente_invalido' }, 400)
-        statements.push(db.prepare(`INSERT INTO rateio_despesas (id, lancamento_id, aeronave_id, cotista_id, data_emissao, data_vencimento, categoria_id, categoria_nome, percentual_sociedade, percentual_uso, valor_total_centavos, valor_rateado_centavos, valor_pago_real_centavos, tipo_rateio, periodicidade, status, descricao_despesa, pago_diretamente) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'EM_ABERTO', ?, 0)`).bind(id, c.req.param('origemId'), aeronaveId, cotista.id, dataEmissao, dataVencimento, categoriaId, categoriaNome, Number(cotista.percentual_sociedade ?? 0), percentual, valorTotal, rateado, tipoRateio, periodicidade, descricao))
+        statements.push(db.prepare(`INSERT INTO rateio_despesas (id, lancamento_id, aeronave_id, cotista_id, data_emissao, data_vencimento, categoria_id, categoria_nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4, percentual_sociedade, percentual_uso, valor_total_centavos, valor_rateado_centavos, valor_pago_real_centavos, tipo_rateio, periodicidade, status, descricao_despesa, pago_diretamente) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'EM_ABERTO', ?, 0)`).bind(id, c.req.param('origemId'), aeronaveId, cotista.id, dataEmissao, dataVencimento, categoriaId, categoriaNome, subcategorias.subcategoria_1, subcategorias.subcategoria_2, subcategorias.subcategoria_3, subcategorias.subcategoria_4, Number(cotista.percentual_sociedade ?? 0), percentual, valorTotal, rateado, tipoRateio, periodicidade, descricao))
       } else {
         const socio = await db.prepare('SELECT id FROM hold_socios WHERE id = ?').bind(String(linha.cotista_id ?? '')).first<{ id: string }>()
         if (!socio || !origem.movimentoId) return c.json({ error: 'socio_holding_invalido' }, 400)
-        statements.push(db.prepare(`INSERT INTO rateio_hold (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, categoria_id, categoria_nome, percentual_uso, valor_total_centavos, valor_rateado_centavos, valor_pago_real_centavos, tipo_rateio, periodicidade, status, descricao_despesa) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'EM_ABERTO', ?)`).bind(id, origem.movimentoId, aeronaveId, socio.id, dataEmissao, dataVencimento, categoriaId, categoriaNome, percentual, valorTotal, rateado, tipoRateio, periodicidade, descricao))
+        statements.push(db.prepare(`INSERT INTO rateio_hold (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, categoria_id, categoria_nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4, percentual_uso, valor_total_centavos, valor_rateado_centavos, valor_pago_real_centavos, tipo_rateio, periodicidade, status, descricao_despesa) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, 'EM_ABERTO', ?)`).bind(id, origem.movimentoId, aeronaveId, socio.id, dataEmissao, dataVencimento, categoriaId, categoriaNome, subcategorias.subcategoria_1, subcategorias.subcategoria_2, subcategorias.subcategoria_3, subcategorias.subcategoria_4, percentual, valorTotal, rateado, tipoRateio, periodicidade, descricao))
       }
     }
     await db.batch(statements)

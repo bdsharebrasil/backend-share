@@ -1,4 +1,5 @@
 import { CATEGORIA_SHARE_DESPESA_RELATORIO } from '../relatorioFinanceiro'
+import { categoriaClienteVinculadaShare, categoriaExigePeriodicidade, resolverCategoriaCliente } from './categoriaClienteSubcategorias'
 
 type Row = Record<string, unknown>
 
@@ -332,6 +333,27 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
     const request = await db.prepare('SELECT * FROM envio_despesas WHERE id = ?').bind(existing.id).first<Row>()
     if (!request) throw new Error('solicitacao_pagamento_nao_encontrada')
     return { ...request, idempotent: true }
+  }
+  let categoriaClienteId = String(input.categoria_cliente_id ?? '').trim()
+  if (!categoriaClienteId && input.tipo === 'share') {
+    categoriaClienteId = await categoriaClienteVinculadaShare(db, input.categoria_id) || ''
+  } else if (!categoriaClienteId && input.tipo !== 'share') {
+    categoriaClienteId = String(input.categoria_id ?? '').trim()
+  }
+  const categoriaResultado = await resolverCategoriaCliente(db, categoriaClienteId, input as unknown as Row)
+  if (categoriaResultado.erro && categoriaResultado.erro !== 'categoria_cliente_invalida') {
+    throw new Error(categoriaResultado.erro)
+  }
+  if (categoriaResultado.categoria) {
+    input.categoria_cliente_id = categoriaResultado.categoria.id
+    if (categoriaExigePeriodicidade(categoriaResultado.categoria.nome) && !String(input.periodicidade ?? '').trim()) {
+      throw new Error('periodicidade_categoria_obrigatoria')
+    }
+    if (input.tipo !== 'share') input.categoria_nome = categoriaResultado.categoria.nome
+    input.subcategoria_1 = categoriaResultado.categoria.subcategoria_1
+    input.subcategoria_2 = categoriaResultado.categoria.subcategoria_2
+    input.subcategoria_3 = categoriaResultado.categoria.subcategoria_3
+    input.subcategoria_4 = categoriaResultado.categoria.subcategoria_4
   }
   if (await findOriginConflict(db, input)) throw new Error('despesa_origem_ja_enviada')
   const cotistaId = input.rateio_linhas[0]?.cotista_id || null

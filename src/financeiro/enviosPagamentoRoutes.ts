@@ -153,6 +153,9 @@ enviosPagamentoRoutes.post('/envios-pagamento', async (c) => {
       }, 409)
     }
     const code = error instanceof Error ? error.message : ''
+    if (['categoria_cliente_invalida', 'subcategoria_cliente_obrigatoria', 'subcategoria_cliente_invalida', 'periodicidade_categoria_obrigatoria'].includes(code)) {
+      return c.json({ error: code, code }, 400)
+    }
     if (code === 'relatorio_voo_ja_finalizado') return c.json({ error: code, code, detail: 'O relatório deste voo já foi finalizado ou enviado. Não é possível incluir uma nova despesa automaticamente.' }, 409)
     if (code === 'despesa_origem_ja_enviada') return c.json({ error: code, code, detail: 'Esta despesa de origem já foi enviada para este cotista. Não é possível enviá-la novamente.' }, 409)
     if (code === 'origem_despesa_invalida') return c.json({ error: code, code }, 400)

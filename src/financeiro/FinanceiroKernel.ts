@@ -6,6 +6,7 @@ import { parcelasDoRateio, registrarParcela } from './baixasRateio'
 import { dateValue, isIsoDate, nullableText, text, uuid } from '../lib/strings'
 import { mensagemFinanceiraStatements } from './financeiroNotifications'
 import { usuarioPodeDarBaixaDireta } from './financeiroAuth'
+import { categoriaClienteVinculadaShare, categoriaExigePeriodicidade, resolverCategoriaCliente } from './categoriaClienteSubcategorias'
 import {
   allocateReceiptNumber,
   createReceiptAllocations,
@@ -320,32 +321,19 @@ type ClientCategoryMetadata = {
 async function resolveClientCategoryMetadata(
   db: Database,
   categoryId: unknown,
-  selectedSubcategory: unknown,
+  selection: Row,
+  requireSubcategory = true,
 ): Promise<ClientCategoryMetadata | null> {
-  const idInformado = nullableText(categoryId)
-  if (!idInformado) return null
-  const row = await db.prepare(`
-    SELECT id, nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4
-      FROM categoria_movimentacao_cliente
-     WHERE id = ?
-     LIMIT 1
-  `).bind(idInformado).first<Record<string, unknown>>()
-  if (!row?.id || !nullableText(row.nome)) return null
-  const campos = ['subcategoria_1', 'subcategoria_2', 'subcategoria_3', 'subcategoria_4'] as const
-  const valores = campos.map((campo) => nullableText(row[campo]))
-  const selecionada = nullableText(selectedSubcategory)
-  const indice = selecionada ? valores.findIndex((valor) => valor === selecionada) : -1
-  if (selecionada && indice < 0) {
-    throw new FinanceError('Subcategoria cliente não pertence à categoria selecionada', 'subcategoria_cliente_invalida')
+  const resultado = await resolverCategoriaCliente(db, categoryId, selection, requireSubcategory)
+  if (resultado.erro) {
+    if (resultado.erro === 'categoria_cliente_invalida') return null
+    throw new FinanceError(
+      resultado.erro === 'subcategoria_cliente_obrigatoria' ? 'Selecione uma subcategoria para a categoria cliente escolhida'
+        : 'Subcategoria cliente não pertence à categoria selecionada',
+      resultado.erro,
+    )
   }
-  return {
-    id: String(row.id),
-    nome: String(row.nome).trim(),
-    subcategoria_1: indice === 0 ? valores[0] : null,
-    subcategoria_2: indice === 1 ? valores[1] : null,
-    subcategoria_3: indice === 2 ? valores[2] : null,
-    subcategoria_4: indice === 3 ? valores[3] : null,
-  }
+  return resultado.categoria
 }
 
 /**
@@ -1241,6 +1229,25 @@ export async function createExpense(
   const shareCategory = upper(command.tipo_caixa) === 'SHARE'
     ? await resolveShareLancamentoCategory(db, command.categoria_id)
     : null
+  let categoriaClienteId = nullableText(command.categoria_cliente_id)
+  if (!categoriaClienteId && ['CLIENTE', 'HOLDING'].includes(upper(command.tipo_caixa))) {
+    categoriaClienteId = nullableText(command.categoria_id)
+  }
+  if (!categoriaClienteId && shareCategory) {
+    categoriaClienteId = await categoriaClienteVinculadaShare(db, shareCategory.categoria_share_id)
+  }
+  const categoriaCliente = await resolveClientCategoryMetadata(db, categoriaClienteId, command)
+  if (categoriaCliente) {
+    command.categoria_cliente_id = categoriaCliente.id
+    if (['CLIENTE', 'HOLDING'].includes(upper(command.tipo_caixa))) command.categoria_nome = categoriaCliente.nome
+    command.subcategoria_1 = categoriaCliente.subcategoria_1
+    command.subcategoria_2 = categoriaCliente.subcategoria_2
+    command.subcategoria_3 = categoriaCliente.subcategoria_3
+    command.subcategoria_4 = categoriaCliente.subcategoria_4
+  }
+  if (categoriaExigePeriodicidade(categoriaCliente?.nome ?? shareCategory?.categoria_nome) && !nullableText(command.periodicidade)) {
+    throw new FinanceError('Selecione a periodicidade para esta categoria', 'periodicidade_categoria_obrigatoria')
+  }
   const rawLines = allocationLines(command)
   const lines = await Promise.all(rawLines.map(async (line) => {
     if (line.socioId) return line
@@ -1788,11 +1795,16 @@ export async function issueRevenue(
 
   const context = await resolveCotista(db, command)
   const documentoSaida = ['RECIBO_SAIDA', 'NF_SAIDA'].includes(upper(command.origem_tipo))
-  const categoriaCliente = await resolveClientCategoryMetadata(
-    db,
-    command.categoria_cliente_id,
-    command.categoria_despesa_subcategoria ?? command.subcategoria_1 ?? command.subcategoria_2 ?? command.subcategoria_3 ?? command.subcategoria_4,
-  )
+  const categoriaClienteId = nullableText(command.categoria_cliente_id)
+    ?? await categoriaClienteVinculadaShare(db, command.categoria_id)
+  const categoriaCliente = await resolveClientCategoryMetadata(db, categoriaClienteId, command)
+  if (categoriaCliente) {
+    command.categoria_cliente_id = categoriaCliente.id
+    command.subcategoria_1 = categoriaCliente.subcategoria_1
+    command.subcategoria_2 = categoriaCliente.subcategoria_2
+    command.subcategoria_3 = categoriaCliente.subcategoria_3
+    command.subcategoria_4 = categoriaCliente.subcategoria_4
+  }
   const shareCategory = await resolveShareLancamentoCategory(
     db,
     command.categoria_id,
@@ -4360,15 +4372,11 @@ async function issueReceiptInternal(
     throw new FinanceError('Descrição e data de emissão são obrigatórias', 'recibo_incompleto')
   }
   if (input.tipo_recibo === 'recibo_reembolso') {
-    const subcategoriaSelecionada = body.categoria_despesa_subcategoria
-      ?? input.subcategoria_1
-      ?? input.subcategoria_2
-      ?? input.subcategoria_3
-      ?? input.subcategoria_4
     const categoriaCliente = await resolveClientCategoryMetadata(
       db,
       input.categoria_movimentacao_id,
-      subcategoriaSelecionada,
+      { ...input, categoria_despesa_subcategoria: body.categoria_despesa_subcategoria },
+      false,
     )
     if (categoriaCliente) {
       input.subcategoria_1 = categoriaCliente.subcategoria_1

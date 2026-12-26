@@ -14,10 +14,15 @@ function bancoDeTeste() {
     CREATE TABLE hold_socios (id TEXT PRIMARY KEY, holding_id TEXT);
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, socio_id TEXT, aeronave_id TEXT, status TEXT);
     CREATE TABLE contas_bancarias (id TEXT PRIMARY KEY, tipo_caixa TEXT, holding_id TEXT, ativo INTEGER);
+    CREATE TABLE categoria_movimentacao_cliente (
+      id TEXT PRIMARY KEY, nome TEXT, subcategoria_1 TEXT, subcategoria_2 TEXT,
+      subcategoria_3 TEXT, subcategoria_4 TEXT
+    );
     CREATE TABLE movimentos_holding (
       id TEXT PRIMARY KEY, holding_id TEXT, socio_id TEXT, aeronave_id TEXT, tipo_caixa TEXT,
       data_emissao TEXT, data_vencimento TEXT, periodicidade TEXT, descricao TEXT, numero_doc TEXT,
       fornecedor_id TEXT, fornecedor_nome TEXT, categoria_id TEXT, categoria_nome TEXT,
+      subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT,
       grupo_categoria TEXT, fluxo TEXT, valor_centavos INTEGER, status TEXT, data_pagamento TEXT,
       conta_bancaria_id TEXT, forma_pagamento TEXT, pago_diretamente INTEGER, observacoes TEXT,
       criado_por TEXT, idempotency_key TEXT
@@ -25,6 +30,7 @@ function bancoDeTeste() {
     CREATE TABLE rateio_hold (
       id TEXT PRIMARY KEY, movimento_id TEXT, aeronave_id TEXT, socio_id TEXT, data_emissao TEXT,
       data_vencimento TEXT, data_pagamento TEXT, categoria_id TEXT, categoria_nome TEXT,
+      subcategoria_1 TEXT, subcategoria_2 TEXT, subcategoria_3 TEXT, subcategoria_4 TEXT,
       tipo_rateio TEXT, percentual_sociedade REAL, percentual_uso REAL, valor_total_centavos INTEGER,
       valor_rateado_centavos INTEGER, valor_pago_real_centavos INTEGER, status TEXT,
       descricao_despesa TEXT, fornecedor_id TEXT, fornecedor TEXT, observacoes TEXT
@@ -122,6 +128,40 @@ test('aporte exige conta bancária e forma de pagamento', async () => {
     registrarMovimentacaoHolding(db, { ...aporte, conta_bancaria_id: null }, 'financeiro'),
     error => error?.code === 'dados_aporte_incompletos',
   )
+})
+
+test('movimento holding exige subcategoria e persiste a posição cadastrada na categoria cliente', async () => {
+  const { db, sqlite } = bancoDeTeste()
+  sqlite.exec("INSERT INTO categoria_movimentacao_cliente VALUES ('cat-cma', 'SEGUROS', NULL, 'outro', 'C.M.A', NULL)")
+  const movimento = {
+    holding_id: 'holding-1', socio_id: 'socio-1', aeronave_id: 'aeronave-1',
+    data_emissao: '2026-12-15', data_vencimento: '2027-01-15', periodicidade: 'ANUAL',
+    descricao: 'Certificado médico', fluxo: 'SAIDA', valor_centavos: 10000,
+    categoria_id: 'cat-cma', subcategoria_3: 'C.M.A',
+    rateios: [{ socio_id: 'socio-1', percentual: 100, valor_centavos: 10000 }],
+  }
+  await assert.rejects(registrarMovimentacaoHolding(db, { ...movimento, subcategoria_3: null }, 'financeiro'),
+    error => error?.code === 'subcategoria_cliente_obrigatoria')
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 0)
+
+  await registrarMovimentacaoHolding(db, movimento, 'financeiro')
+  const storedMovement = sqlite.prepare('SELECT categoria_id, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM movimentos_holding').get()
+  const storedRateio = sqlite.prepare('SELECT categoria_id, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4 FROM rateio_hold').get()
+  for (const stored of [storedMovement, storedRateio]) assert.deepEqual({ ...stored }, {
+    categoria_id: 'cat-cma', subcategoria_1: null, subcategoria_2: null, subcategoria_3: 'C.M.A', subcategoria_4: null,
+  })
+})
+
+test('movimento holding exige periodicidade para manutenção de aeronave', async () => {
+  const { db, sqlite } = bancoDeTeste()
+  sqlite.exec("INSERT INTO categoria_movimentacao_cliente VALUES ('cat-manutencao', 'MANUTENÇÃO AERONAVE', NULL, NULL, NULL, NULL)")
+  await assert.rejects(registrarMovimentacaoHolding(db, {
+    holding_id: 'holding-1', socio_id: 'socio-1', aeronave_id: 'aeronave-1',
+    data_emissao: '2026-12-15', data_vencimento: '2027-01-15', descricao: 'Manutenção programada',
+    fluxo: 'SAIDA', valor_centavos: 10000, categoria_id: 'cat-manutencao',
+    rateios: [{ socio_id: 'socio-1', percentual: 100, valor_centavos: 10000 }],
+  }, 'financeiro'), error => error?.code === 'periodicidade_categoria_obrigatoria')
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM movimentos_holding').get().n, 0)
 })
 
 test('rateio do aporte não aparece como cobrança no balanço da aeronave', async () => {

@@ -17,6 +17,7 @@ import {
 import { carregarDadosBalancoMensal, limitesMes } from './balancoMensalRoutes'
 import { calcularBalancoMensal } from './balancoMensal'
 import { baixarMovimentoHolding } from './baixarMovimentoHolding'
+import { categoriaExigePeriodicidade, mensagemErroCategoriaCliente, resolverCategoriaCliente } from './categoriaClienteSubcategorias'
 import { usuarioPodeGerenciarFinanceiro } from './financeiroAuth'
 
 type Row = Record<string, unknown>
@@ -126,10 +127,21 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
 
   const categoriaId = ehAporte ? null : nullable(data.categoria_id)
   let categoriaNome = ehAporte ? 'ENTRADA BANCARIA' : nullable(data.categoria_nome)
+  const categoriaSubcategorias = { subcategoria_1: null as string | null, subcategoria_2: null as string | null, subcategoria_3: null as string | null, subcategoria_4: null as string | null }
   if (categoriaId) {
-    const categoria = await db.prepare('SELECT id, nome FROM categoria_movimentacao_cliente WHERE id = ? LIMIT 1').bind(categoriaId).first<{ id: string; nome: string | null }>()
+    const resultado = await resolverCategoriaCliente(db, categoriaId, data)
+    if (resultado.erro === 'categoria_cliente_invalida') return fail('Categoria inválida para a holding', 'categoria_holding_invalida')
+    if (resultado.erro) fail(mensagemErroCategoriaCliente(resultado.erro), resultado.erro)
+    const categoria = resultado.categoria
     if (!categoria) return fail('Categoria inválida para a holding', 'categoria_holding_invalida')
-    categoriaNome = categoria.nome ?? categoriaNome
+    if (categoriaExigePeriodicidade(categoria.nome) && !text(data.periodicidade)) fail('Selecione a periodicidade para esta categoria', 'periodicidade_categoria_obrigatoria')
+    categoriaNome = categoria.nome
+    Object.assign(categoriaSubcategorias, {
+      subcategoria_1: categoria.subcategoria_1,
+      subcategoria_2: categoria.subcategoria_2,
+      subcategoria_3: categoria.subcategoria_3,
+      subcategoria_4: categoria.subcategoria_4,
+    })
   }
   const grupoCategoria = ehAporte ? 'APORTE CLIENTE' : nullable(data.grupo_categoria)
   const fornecedorId = nullable(data.fornecedor_id)
@@ -174,6 +186,10 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
       && existing.descricao === descricao && nullable(existing.numero_doc) === nullable(data.numero_doc)
       && existing.fornecedor_id === fornecedorId && nullable(existing.fornecedor_nome) === fornecedorNome
       && existing.categoria_id === categoriaId && nullable(existing.categoria_nome) === categoriaNome
+      && nullable(existing.subcategoria_1) === categoriaSubcategorias.subcategoria_1
+      && nullable(existing.subcategoria_2) === categoriaSubcategorias.subcategoria_2
+      && nullable(existing.subcategoria_3) === categoriaSubcategorias.subcategoria_3
+      && nullable(existing.subcategoria_4) === categoriaSubcategorias.subcategoria_4
       && nullable(existing.grupo_categoria) === grupoCategoria
       && (!ehAporte || (nullable(existing.conta_bancaria_id) === contaBancariaId
         && nullable(existing.forma_pagamento) === formaPagamento))
@@ -207,20 +223,24 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
   const status = fluxo === 'APORTE' ? 'APORTE_MENSAL' : 'EM_ABERTO'
   const statements: D1PreparedStatement[] = [db.prepare(`INSERT INTO movimentos_holding
     (id, holding_id, socio_id, aeronave_id, tipo_caixa, data_emissao, data_vencimento, periodicidade, descricao, numero_doc,
-     fornecedor_id, fornecedor_nome, categoria_id, categoria_nome, grupo_categoria, fluxo,
+     fornecedor_id, fornecedor_nome, categoria_id, categoria_nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4, grupo_categoria, fluxo,
      valor_centavos, status, data_pagamento, conta_bancaria_id, forma_pagamento, pago_diretamente, observacoes, criado_por, idempotency_key)
-    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`)
+    VALUES (?, ?, ?, ?, 'HOLD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?) `)
     .bind(movementId, holdingId, socioId, aeronaveId, dataEmissao, dataVencimento, periodicidade, descricao, nullable(data.numero_doc),
-      fornecedorId, fornecedorNome, categoriaId, categoriaNome, grupoCategoria, fluxo, valor,
+      fornecedorId, fornecedorNome, categoriaId, categoriaNome, categoriaSubcategorias.subcategoria_1, categoriaSubcategorias.subcategoria_2,
+      categoriaSubcategorias.subcategoria_3, categoriaSubcategorias.subcategoria_4, grupoCategoria, fluxo, valor,
       status, ehAporte ? dataEmissao : null, contaBancariaId, formaPagamento, nullable(data.observacoes), actor, idempotencyKey)]
   for (const line of preparadas) {
     statements.push(db.prepare(`INSERT INTO rateio_hold
       (id, movimento_id, aeronave_id, socio_id, data_emissao, data_vencimento, data_pagamento, categoria_id, categoria_nome,
+       subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4,
        tipo_rateio, percentual_sociedade, percentual_uso, valor_total_centavos, valor_rateado_centavos,
        valor_pago_real_centavos, status, descricao_despesa, fornecedor_id, fornecedor, observacoes)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 100, ?, ?, ?, ?, ?, ?, ?, ?) `)
       .bind(line.id, movementId, aeronaveId, line.socio, dataEmissao, dataVencimento, ehAporte ? dataEmissao : null,
-        categoriaId, categoriaNome, tipoRateio, line.percentual, valor, line.valor, ehAporte ? line.valor : 0,
+        categoriaId, categoriaNome, categoriaSubcategorias.subcategoria_1, categoriaSubcategorias.subcategoria_2,
+        categoriaSubcategorias.subcategoria_3, categoriaSubcategorias.subcategoria_4,
+        tipoRateio, line.percentual, valor, line.valor, ehAporte ? line.valor : 0,
         ehAporte ? 'RECEBIDO' : 'EM_ABERTO', descricao, fornecedorId, fornecedorNome, nullable(data.observacoes)))
   }
   try {

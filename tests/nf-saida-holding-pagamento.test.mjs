@@ -127,6 +127,7 @@ function banco() {
 const payload = (overrides = {}) => ({
   numero: '123', cotista_id: 'ca-hold', aeronave_id: 'av', valor_total: 1500,
   descricao_servico: 'Gestão mensal', categoria_receita_id: 'receita', categoria_id: 'despesa',
+  subcategoria_1: 'Gestão',
   data_emissao: '2026-11-20', data_vencimento: '2026-11-25', status: 'EM_ABERTO', idempotency_key: 'nova-nota', ...overrides,
 });
 const pago = (source, overrides = {}) => payload({ status: 'PAGO', data_pagamento: '2026-11-23', conta_bancaria_id: 'banco-share', forma_pagamento: 'PIX', comprovante_url: 'https://documentos.test/pagamento.pdf', saida_pagamento: source, ...overrides });
@@ -403,7 +404,7 @@ for (const holding of [false, true]) {
     const cotista = holding ? 'ca-hold' : 'ca-cliente';
     const comando = { lancamento_id: 'envio', data: '2026-11-24', descricao: 'Despesa direta', valor_centavos: 15000,
       idempotency_key: 'direta', tipo_caixa: holding ? 'HOLDING' : 'CLIENTE', aeronave_id: 'av', categoria_cliente_id: 'despesa',
-      cotista_aeronave_id: cotista, pago_diretamente: true, comprovante_url: 'pago.pdf' };
+      subcategoria_1: 'Gestão', cotista_aeronave_id: cotista, pago_diretamente: true, comprovante_url: 'pago.pdf' };
     const criado = await createDirectExternalExpense(db, comando, 'admin', { internal: true });
     const replay = await createDirectExternalExpense(db, comando, 'admin', { internal: true });
     assert.equal(replay.idempotent, true);
