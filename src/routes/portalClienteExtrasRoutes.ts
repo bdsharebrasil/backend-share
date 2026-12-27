@@ -392,6 +392,20 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
   ) pagamentos ON pagamentos.rateio_id = r.id`
   const pagoEfetivo = "COALESCE(pagamentos.pago_centavos, r.valor_pago_real_centavos, 0)"
   const ph = placeholders(3, meses.length)
+  // Anexo(s) do lançamento (recibo/NF/boleto/doc) para o ícone de visualização.
+  // As colunas variam por ambiente; a COALESCE usa só as que existem na tabela.
+  const colunasAnexo = async (tabela: string) => {
+    const schema = await db.prepare('SELECT name FROM pragma_table_info(?1)').bind(tabela)
+      .all<{ name: string }>().catch(() => ({ results: [] as { name: string }[] }))
+    const nomes = new Set((schema.results || []).map(col => String(col.name)))
+    const candidatas = ['url_recibo', 'url_nf', 'url_boleto', 'url_doc', 'documento_url', 'url_demonstrativo', 'comprovante_url']
+      .filter(col => nomes.has(col))
+    return candidatas.length
+      ? `COALESCE(${candidatas.map(col => `NULLIF(TRIM(r.${col}), '')`).join(', ')})`
+      : 'NULL'
+  }
+  const anexoCliente = await colunasAnexo('rateio_despesas')
+  const anexoHolding = await colunasAnexo('rateio_hold')
 
   if (user.cliente_id) {
     const [lancamentos, cotistas] = await Promise.all([
@@ -399,6 +413,7 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
         SELECT r.id, ${mesExpr} AS mes, r.data_emissao, r.data_vencimento, r.data_pagamento, r.descricao_despesa,
                r.categoria_nome, r.tipo_rateio, r.percentual_sociedade, r.percentual_uso,
                r.valor_total_centavos, r.valor_rateado_centavos, ${pagoEfetivo} AS valor_pago_real_centavos,
+               ${anexoCliente} AS anexo_url, ${anexoCliente} AS url_recibo,
                COALESCE(NULLIF(TRIM(pagador_cliente.razao_social), ''), NULLIF(TRIM(pagador_socio.nome), ''),
                  NULLIF(TRIM(pagador_cliente_direto.razao_social), ''), NULLIF(TRIM(pagador_socio_direto.nome), ''),
                  CASE WHEN NULLIF(TRIM(r.pago_por), '') IS NULL THEN NULL WHEN r.pago_diretamente = 1 THEN 'Pagamento direto' ELSE 'Cotista' END) AS pago_por,
@@ -440,7 +455,36 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
          GROUP BY ca.id
          ORDER BY eu DESC, total_centavos DESC`).bind(cotistaId, aeronaveId, ...meses).all<Record<string, unknown>>(),
     ])
-    return c.json({ tipo: 'CLIENTE', meses, lancamentos: lancamentos.results || [], cotistas: cotistas.results || [], conciliacao: await conciliacao() })
+    let listaLancamentos = lancamentos.results || []
+    if (!listaLancamentos.length) {
+      // Fallback: mesma fonte da aba Lançamentos (despesas do vínculo),
+      // filtrada pela aeronave e pelos meses selecionados.
+      try {
+        const fallback = await db.prepare(`
+          SELECT r.id, ${mesExpr} AS mes, r.data_emissao, r.data_vencimento, r.data_pagamento, r.descricao_despesa,
+                 r.categoria_nome, r.tipo_rateio, r.percentual_sociedade, r.percentual_uso,
+                 r.valor_total_centavos, r.valor_rateado_centavos, ${pagoEfetivo} AS valor_pago_real_centavos,
+                 ${anexoCliente} AS anexo_url, ${anexoCliente} AS url_recibo,
+                 r.pago_por, r.pago_diretamente,
+                 CASE WHEN pagamentos.rateio_id IS NULL THEN r.status
+                      WHEN ${pagoEfetivo} >= r.valor_rateado_centavos THEN 'PAGO'
+                      WHEN ${pagoEfetivo} > 0 THEN 'PAGO_PARCIAL'
+                      ELSE 'EM_ABERTO' END AS status,
+                 a.matricula_registro, r.aeronave_id
+            FROM rateio_despesas r
+            JOIN cotista_aeronave ca ON ca.id = r.cotista_id
+            LEFT JOIN aeronave a ON a.id = r.aeronave_id
+            ${eventosConfirmados}
+           WHERE ca.cliente_id = ?1 AND r.aeronave_id = ?2
+             AND UPPER(COALESCE(r.status, '')) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
+             AND ${mesExpr} IN (${ph})
+           ORDER BY date(r.data_emissao) DESC`).bind(user.cliente_id, aeronaveId, ...meses).all<Record<string, unknown>>()
+        listaLancamentos = fallback.results || []
+      } catch (error) {
+        console.warn('[portal/balanco] fallback de lançamentos indisponível', error)
+      }
+    }
+    return c.json({ tipo: 'CLIENTE', meses, lancamentos: listaLancamentos, cotistas: cotistas.results || [], conciliacao: await conciliacao() })
   }
 
   const [lancamentos, cotistas] = await Promise.all([
@@ -448,6 +492,7 @@ portalClienteExtrasRoutes.get('/api/portal/balanco', async c => {
       SELECT r.id, ${mesExpr} AS mes, r.data_emissao, r.data_vencimento, r.data_pagamento, r.descricao_despesa,
              r.categoria_nome, r.tipo_rateio, r.percentual_sociedade, r.percentual_uso,
              r.valor_total_centavos, r.valor_rateado_centavos, r.valor_pago_real_centavos,
+             ${anexoHolding} AS anexo_url, ${anexoHolding} AS url_recibo,
              COALESCE(NULLIF(TRIM(pagador_cliente.razao_social), ''), NULLIF(TRIM(pagador_socio.nome), ''),
                NULLIF(TRIM(pagador_cliente_direto.razao_social), ''), NULLIF(TRIM(pagador_socio_direto.nome), ''),
                CASE WHEN NULLIF(TRIM(r.pago_por), '') IS NULL THEN NULL WHEN r.pago_diretamente = 1 THEN 'Pagamento direto' ELSE 'Cotista' END) AS pago_por,

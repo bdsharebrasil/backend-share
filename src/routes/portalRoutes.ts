@@ -418,11 +418,23 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
       FROM ${paymentTable}
      GROUP BY rateio_id
   ) pagamentos ON pagamentos.rateio_id = r.id`
+  // Anexo(s) só com as colunas de URL que existem na tabela do ambiente.
+  const tabelaRateio = user.cliente_id ? 'rateio_despesas' : 'rateio_hold'
+  const esquemaRateio = await db.prepare('SELECT name FROM pragma_table_info(?1)').bind(tabelaRateio)
+    .all<{ name: string }>().catch(() => ({ results: [] as { name: string }[] }))
+  const colunasRateio = new Set((esquemaRateio.results || []).map(col => String(col.name)))
+  const candidatasAnexo = ['url_recibo', 'url_nf', 'url_boleto', 'url_doc', 'documento_url', 'url_demonstrativo', 'comprovante_url']
+    .filter(col => colunasRateio.has(col))
+  const anexoExpr = candidatasAnexo.length
+    ? `COALESCE(${candidatasAnexo.map(col => `NULLIF(TRIM(r.${col}), '')`).join(', ')})`
+    : 'NULL'
   const query = user.cliente_id
     ? `SELECT r.id, r.aeronave_id, r.data_emissao, r.data_vencimento, r.data_pagamento,
           r.descricao_despesa, r.categoria_nome, r.periodicidade, r.valor_rateado_centavos,
           ${valorPago} AS valor_pago_real_centavos,
           ${statusPagamento} AS status,
+          ${anexoExpr} AS anexo_url,
+          ${anexoExpr} AS url_recibo,
           'CLIENTE' AS tipo, a.matricula_registro
        FROM rateio_despesas r
        INNER JOIN cotista_aeronave ca ON ca.id = r.cotista_id
@@ -434,6 +446,8 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
           r.descricao_despesa, r.categoria_nome, r.periodicidade, r.valor_rateado_centavos,
           ${valorPago} AS valor_pago_real_centavos,
           ${statusPagamento} AS status,
+          ${anexoExpr} AS anexo_url,
+          ${anexoExpr} AS url_recibo,
           'HOLDING' AS tipo, a.matricula_registro
        FROM rateio_hold r
        INNER JOIN hold_socios hs ON hs.id = r.socio_id
@@ -553,16 +567,25 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
   const rateioJoin = user.cliente_id ? 'JOIN cotista_aeronave ca ON ca.id = r.cotista_id' : ''
   const rateioOwner = user.cliente_id ? 'ca.id = ?2' : 'r.socio_id = ?2'
   const rateioOwnerId = user.cliente_id ? String(vinculo.cotista_id || '') : String(user.socio_id || '')
-  const [voos, destinos, vooMaisLongo, categorias, usoCotista] = await Promise.all([
+  // Curiosidades seguem os meses selecionados no portal (parâmetro `meses`);
+  // sem ele, valem o ano inteiro consultado.
+  const mesesParam = String(c.req.query('meses') || '').split(',').map(s => s.trim())
+    .filter(s => /^\d{4}-\d{2}$/.test(s) && s.startsWith(`${ano}-`))
+  const mesesSlots = mesesParam.map((_, i) => `?${4 + i}`).join(',')
+  const filtroMeses = mesesParam.length ? ` AND substr(data_registro, 1, 7) IN (${mesesSlots})` : ''
+  const filtroMesesL = mesesParam.length ? ` AND substr(l.data_registro, 1, 7) IN (${mesesSlots})` : ''
+  const [voos, destinos, vooMaisLongo, categorias, usoCotista, curiosidadePeriodo, curiosidadeMensal, trechoMaisLongo] = await Promise.all([
     c.env.SHARE_DB.prepare(`SELECT COUNT(DISTINCT id) AS voos, COALESCE(SUM(COALESCE(tempo_total, tempo_voo, 0)), 0) AS horas,
-        COALESCE(SUM(COALESCE(tempo_voo, 0)), 0) AS tempo_voo_horas, COALESCE(SUM(COALESCE(pousos_total, 0)), 0) AS pousos
+        COALESCE(SUM(COALESCE(tempo_voo, 0)), 0) AS tempo_voo_horas, COALESCE(SUM(COALESCE(pousos_total, 0)), 0) AS pousos,
+        COALESCE(SUM(COALESCE(distancia_nm, 0)), 0) AS distancia_nm, COALESCE(SUM(COALESCE(horas_noturnas, 0)), 0) AS horas_noturnas
       FROM lancamentos_diario_bordo WHERE aeronave_id = ?1 AND date(data_registro) BETWEEN date(?2) AND date(?3)`).bind(aeronaveId, inicio, fim).first<Record<string, unknown>>(),
     c.env.SHARE_DB.prepare(`SELECT COALESCE(NULLIF(TRIM(l.aerodromo_chegada), ''), NULLIF(TRIM(l.trecho), ''), 'Não informado') AS destino, COUNT(*) AS quantidade
       FROM lancamentos_diario_bordo l JOIN aeronave a ON a.id = l.aeronave_id
      WHERE l.aeronave_id = ?1 AND date(l.data_registro) BETWEEN date(?2) AND date(?3)
+       ${filtroMesesL}
        AND TRIM(COALESCE(NULLIF(l.aerodromo_chegada, ''), NULLIF(l.trecho, ''), '')) <> ''
        AND (TRIM(COALESCE(a.base, '')) = '' OR UPPER(TRIM(COALESCE(NULLIF(l.aerodromo_chegada, ''), NULLIF(l.trecho, ''), ''))) <> UPPER(TRIM(a.base)))
-     GROUP BY destino ORDER BY quantidade DESC, destino LIMIT 5`).bind(aeronaveId, inicio, fim).all<Record<string, unknown>>(),
+     GROUP BY destino ORDER BY quantidade DESC, destino LIMIT 5`).bind(aeronaveId, inicio, fim, ...mesesParam).all<Record<string, unknown>>(),
     c.env.SHARE_DB.prepare(`SELECT data_registro, aerodromo_partida, aerodromo_chegada,
         COALESCE(NULLIF(tempo_voo, 0), tempo_total, 0) AS tempo_voo
       FROM lancamentos_diario_bordo WHERE aeronave_id = ?1 AND date(data_registro) BETWEEN date(?2) AND date(?3)
@@ -576,12 +599,40 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
       FROM lancamentos_diario_bordo l WHERE l.aeronave_id = ?1 AND date(l.data_registro) BETWEEN date(?2) AND date(?3)
         AND ((COALESCE(NULLIF(l.cliente_tomador_emprestimo_id, ''), l.cliente_id) = ?4 AND ?4 IS NOT NULL)
           OR (COALESCE(NULLIF(l.socio_tomador_emprestimo_id, ''), l.socio_id) = ?5 AND ?5 IS NOT NULL))`).bind(aeronaveId, inicio, fim, user.cliente_id, user.socio_id).first<Record<string, unknown>>()
+    ,
+    c.env.SHARE_DB.prepare(`SELECT COUNT(DISTINCT id) AS etapas,
+        COALESCE(SUM(COALESCE(NULLIF(tempo_voo, 0), tempo_total, 0)), 0) AS tempo_voo_horas,
+        COALESCE(SUM(COALESCE(tempo_total, tempo_voo, 0)), 0) AS tempo_total_horas,
+        COALESCE(SUM(COALESCE(pousos_total, 0)), 0) AS pousos,
+        COALESCE(SUM(COALESCE(distancia_nm, 0)), 0) AS distancia_nm,
+        COALESCE(SUM(COALESCE(horas_noturnas, 0)), 0) AS horas_noturnas,
+        COALESCE(SUM(COALESCE(horas_diurnas, 0)), 0) AS horas_diurnas
+      FROM lancamentos_diario_bordo WHERE aeronave_id = ?1 AND date(data_registro) BETWEEN date(?2) AND date(?3)${filtroMeses}`).bind(aeronaveId, inicio, fim, ...mesesParam).first<Record<string, unknown>>(),
+    c.env.SHARE_DB.prepare(`SELECT substr(data_registro, 1, 7) AS mes, COUNT(DISTINCT id) AS etapas,
+        COALESCE(SUM(COALESCE(NULLIF(tempo_voo, 0), tempo_total, 0)), 0) AS tempo_voo_horas,
+        COALESCE(SUM(COALESCE(pousos_total, 0)), 0) AS pousos,
+        COALESCE(SUM(COALESCE(distancia_nm, 0)), 0) AS distancia_nm,
+        COALESCE(SUM(COALESCE(horas_noturnas, 0)), 0) AS horas_noturnas
+      FROM lancamentos_diario_bordo WHERE aeronave_id = ?1 AND date(data_registro) BETWEEN date(?2) AND date(?3)
+      GROUP BY mes ORDER BY mes`).bind(aeronaveId, inicio, fim).all<Record<string, unknown>>(),
+    c.env.SHARE_DB.prepare(`SELECT data_registro, aerodromo_partida, aerodromo_chegada, trecho,
+        COALESCE(distancia_nm, 0) AS distancia_nm, COALESCE(NULLIF(tempo_voo, 0), tempo_total, 0) AS tempo_voo
+      FROM lancamentos_diario_bordo WHERE aeronave_id = ?1 AND date(data_registro) BETWEEN date(?2) AND date(?3)${filtroMeses}
+        AND COALESCE(distancia_nm, 0) > 0
+      ORDER BY distancia_nm DESC, COALESCE(NULLIF(tempo_voo, 0), tempo_total, 0) DESC LIMIT 1`).bind(aeronaveId, inicio, fim, ...mesesParam).first<Record<string, unknown>>(),
   ])
   // As duas visões são apuradas pela mesma fonte do Balanço: rateio por
   // emissão e horas atribuídas pelo diário (AC–COR / DEP–POU / TR/VT).
+  // O custo/hora exibido em "Minha aeronave" usa o MESMO período do
+  // Financeiro (meses selecionados); o ano inteiro fica em `anoCompleto`.
+  // Antes o dashboard apurava o ano todo e o Financeiro só os meses
+  // selecionados — por isso os valores divergiam.
+  const mesesCusto = mesesParam.length ? mesesParam : null
   const mesesAno = Array.from({ length: 12 }, (_, i) => `${ano}-${String(i + 1).padStart(2, '0')}`)
   const espelho = (await carregarCustosPortal(c.env.SHARE_DB, aeronaveId,
-    String(vinculo.cotista_id), user.cliente_id, user.socio_id, mesesAno, 12)).resposta
+    String(vinculo.cotista_id), user.cliente_id, user.socio_id, mesesCusto || mesesAno, 12)).resposta
+  const espelhoAno = mesesCusto ? (await carregarCustosPortal(c.env.SHARE_DB, aeronaveId,
+    String(vinculo.cotista_id), user.cliente_id, user.socio_id, mesesAno, 12)).resposta : espelho
   const aeronaveResumo = espelho.resumo.aeronave
   const cotaResumo = espelho.resumo.cotista
   const horas = aeronaveResumo.minutos_operacionais / 60
@@ -589,17 +640,37 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
   const horasUso = cotaResumo.minutos_operacionais / 60
   const percentualSociedade = Number(vinculo.percentual_sociedade || 0)
   const percentualUso = horas > 0 ? Number(((horasUso / horas) * 100).toFixed(1)) : 0
-  const valoresCustosMes = new Map(espelho.mensal.map(row => [row.mes, row.cotista.total_centavos]))
-  const horasVoadaMes = new Map(espelho.mensal.map(row => [row.mes, row.cotista.minutos_operacionais / 60]))
+  const valoresCustosMes = new Map(espelhoAno.mensal.map(row => [row.mes, row.cotista.total_centavos]))
+  const horasVoadaMes = new Map(espelhoAno.mensal.map(row => [row.mes, row.cotista.minutos_operacionais / 60]))
+  // Etapas/pousos/distância por mês (diário): antes o `mensal` só trazia
+  // horas e o front somava campos inexistentes, zerando duração média e etapas.
+  const curiosidadeMes = new Map((curiosidadeMensal.results || []).map(row => [String(row.mes || ''), row]))
   const mensal = Array.from({ length: 12 }, (_, index) => {
     const mes = `${ano}-${String(index + 1).padStart(2, '0')}`
     const valorCentavos = valoresCustosMes.get(mes) || 0
     const horasMesAtual = horasVoadaMes.get(mes) || 0
-    const resumoMes = espelho.mensal.find(item => item.mes === mes)?.cotista
+    const resumoMes = espelhoAno.mensal.find(item => item.mes === mes)?.cotista
+    const linha = curiosidadeMes.get(mes)
+    const etapasMes = Number(linha?.etapas || 0)
     return { mes, valorCentavos, horas: Number(horasMesAtual.toFixed(4)),
-      custoHoraCentavos: resumoMes?.custo_hora_centavos ?? 0 }
+      custoHoraCentavos: resumoMes?.custo_hora_centavos ?? 0,
+      voos: etapasMes, etapasRegistradas: etapasMes, etapas: etapasMes,
+      pousos: Number(linha?.pousos || 0),
+      tempoVooHoras: Number(Number(linha?.tempo_voo_horas || 0).toFixed(4)),
+      distanciaNm: Number(Number(linha?.distancia_nm || 0).toFixed(2)),
+      horasNoturnas: Number(Number(linha?.horas_noturnas || 0).toFixed(4)) }
   })
   const destinosMaisVisitados = (destinos.results || []).map(row => ({ destino: String(row.destino || 'Não informado'), quantidade: Number(row.quantidade || 0) }))
+  const etapasPeriodo = Number(curiosidadePeriodo?.etapas || 0)
+  const tempoVooPeriodo = Number(curiosidadePeriodo?.tempo_voo_horas || 0)
+  const tempoTotalPeriodo = Number(curiosidadePeriodo?.tempo_total_horas || 0)
+  const distanciaPeriodoNm = Number(curiosidadePeriodo?.distancia_nm || 0)
+  const horasNoturnasPeriodo = Number(curiosidadePeriodo?.horas_noturnas || 0)
+  // Mesma fórmula do Financeiro (resumoCustosPortal): total do período ÷
+  // minutos operacionais do período. `custoHoraCentavos` já vem assim;
+  // o fallback recalcula quando o motor retorna null (ex.: etapa sem tempo).
+  const custoHoraPeriodo = aeronaveResumo.custo_hora_centavos
+    ?? (horas > 0 && custoCentavos > 0 ? Math.round(custoCentavos / horas) : null)
   return c.json({
     aeronave: vinculo,
     ano,
@@ -612,10 +683,49 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
       horasVooCotista: Number((cotaResumo.minutos_voo / 60).toFixed(4)),
       custoTotalAeronaveCentavos: custoCentavos,
       custoCotistaCentavos: cotaResumo.total_centavos,
-      custoHoraAeronaveCentavos: aeronaveResumo.custo_hora_centavos,
-      custoHoraCotistaCentavos: cotaResumo.custo_hora_centavos,
+      custoHoraAeronaveCentavos: custoHoraPeriodo,
+      custoHoraCotistaCentavos: cotaResumo.custo_hora_centavos
+        ?? (horasUso > 0 && cotaResumo.total_centavos > 0 ? Math.round(cotaResumo.total_centavos / horasUso) : null),
+      // Período da apuração do custo/hora (mesmo do Financeiro) + ano completo p/ conferência.
+      custoHoraPeriodoMeses: mesesCusto || mesesAno,
+      custoHoraAeronaveAnoCentavos: espelhoAno.resumo.aeronave.custo_hora_centavos,
+      custoHoraCotistaAnoCentavos: espelhoAno.resumo.cotista.custo_hora_centavos,
       destinoMaisVisitado: destinosMaisVisitados[0]?.destino || 'Não informado',
-      custoHoraCentavos: aeronaveResumo.custo_hora_centavos ?? 0, custoTotalCentavos: custoCentavos,
+      custoHoraCentavos: custoHoraPeriodo ?? 0, custoTotalCentavos: custoCentavos,
+      vooMaisLongo: vooMaisLongo ? {
+        data: String(vooMaisLongo.data_registro || ''), origem: String(vooMaisLongo.aerodromo_partida || ''),
+        destino: String(vooMaisLongo.aerodromo_chegada || ''), horas: Number(Number(vooMaisLongo.tempo_voo || 0).toFixed(2)),
+      } : null,
+    },
+    // Agregado do período selecionado (`meses`) para os cards de Curiosidades.
+    // `duracaoMediaHoras` usa tempo de voo (DEP–POU); a total operacional
+    // (AC–COR) vai junto para conferência.
+    curiosidades: {
+      meses: mesesParam,
+      etapasRegistradas: etapasPeriodo,
+      voos: etapasPeriodo,
+      pousos: Number(curiosidadePeriodo?.pousos || 0),
+      tempoVooHoras: Number(tempoVooPeriodo.toFixed(4)),
+      tempoTotalHoras: Number(tempoTotalPeriodo.toFixed(4)),
+      duracaoMediaHoras: etapasPeriodo > 0 && tempoVooPeriodo > 0 ? Number((tempoVooPeriodo / etapasPeriodo).toFixed(4)) : null,
+      duracaoMediaTotalHoras: etapasPeriodo > 0 && tempoTotalPeriodo > 0 ? Number((tempoTotalPeriodo / etapasPeriodo).toFixed(4)) : null,
+      distanciaNm: Number(distanciaPeriodoNm.toFixed(2)),
+      distanciaKm: Number((distanciaPeriodoNm * 1.852).toFixed(2)),
+      horasNoturnas: Number(horasNoturnasPeriodo.toFixed(4)),
+      horasDiurnas: Number(Number(curiosidadePeriodo?.horas_diurnas || 0).toFixed(4)),
+      percentualNoturno: tempoVooPeriodo > 0 && horasNoturnasPeriodo > 0
+        ? Number(((horasNoturnasPeriodo / tempoVooPeriodo) * 100).toFixed(1)) : null,
+      destinoMaisVisitado: destinosMaisVisitados[0]?.destino || null,
+      destinosMaisVisitados,
+      trechoMaisLongo: trechoMaisLongo ? {
+        data: String(trechoMaisLongo.data_registro || ''),
+        origem: String(trechoMaisLongo.aerodromo_partida || ''),
+        destino: String(trechoMaisLongo.aerodromo_chegada || ''),
+        trecho: String(trechoMaisLongo.trecho || ''),
+        distanciaNm: Number(Number(trechoMaisLongo.distancia_nm || 0).toFixed(2)),
+        distanciaKm: Number((Number(trechoMaisLongo.distancia_nm || 0) * 1.852).toFixed(2)),
+        horas: Number(Number(trechoMaisLongo.tempo_voo || 0).toFixed(2)),
+      } : null,
       vooMaisLongo: vooMaisLongo ? {
         data: String(vooMaisLongo.data_registro || ''), origem: String(vooMaisLongo.aerodromo_partida || ''),
         destino: String(vooMaisLongo.aerodromo_chegada || ''), horas: Number(Number(vooMaisLongo.tempo_voo || 0).toFixed(2)),
