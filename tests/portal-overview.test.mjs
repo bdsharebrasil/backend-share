@@ -5,7 +5,8 @@ import { bancoPortal, chamarPortal } from './fixtures/portal-cotista.mjs'
 
 function prepararSaldo(sqlite) {
   const colunas = `id TEXT, aeronave_id TEXT, data_emissao TEXT, data_vencimento TEXT,
-    data_pagamento TEXT, descricao_despesa TEXT, categoria_nome TEXT, valor_rateado_centavos INTEGER,
+    data_pagamento TEXT, descricao_despesa TEXT, categoria_nome TEXT, periodicidade TEXT,
+    valor_rateado_centavos INTEGER,
     valor_pago_real_centavos INTEGER, status TEXT, baixas_json TEXT DEFAULT '[]'`
   sqlite.exec(`
     CREATE TABLE rateio_despesas (cotista_id TEXT, ${colunas});

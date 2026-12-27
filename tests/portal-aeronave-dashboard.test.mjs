@@ -16,12 +16,12 @@ test('dashboard calcula horas, pousos, custo-hora, meses e categorias no ano sol
   assert.match(source, /SUM\(COALESCE\(tempo_total, tempo_voo, 0\)\)/);
   assert.match(source, /SUM\(COALESCE\((?:l\.)?tempo_voo, 0\)\), 0\) AS tempo_voo_horas/);
   assert.match(source, /SUM\(COALESCE\(pousos_total, 0\)\)/);
-  assert.match(source, /custoHoraCentavos: aeronaveResumo\.custo_hora_centavos/);
+  assert.match(source, /custoHoraAeronaveCentavos: custoHoraPeriodo/);
   assert.match(source, /custoHoraCotistaCentavos: cotaResumo\.custo_hora_centavos/);
   assert.match(source, /custoTotalAeronaveCentavos: custoCentavos/);
   assert.match(source, /custoCotistaCentavos: cotaResumo\.total_centavos/);
   assert.match(source, /minutos_operacionais \/ 60/);
-  assert.match(source, /const valoresCustosMes = new Map\(espelho\.mensal/);
+  assert.match(source, /const valoresCustosMes = new Map\(espelhoAno\.mensal/);
   assert.match(source, /GROUP BY categoria ORDER BY valor_centavos DESC/);
 });
 
