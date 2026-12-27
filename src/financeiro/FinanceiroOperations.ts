@@ -96,7 +96,7 @@ export async function registrarMovimentacaoHolding(db: Database, data: Row, user
     fail('Dados da movimentação da holding inválidos', 'dados_movimento_holding_invalidos')
   }
   if (!(PERIODICIDADES_RATEIO as readonly string[]).includes(periodicidade)) fail('Periodicidade inválida', 'periodicidade_holding_invalida')
-  const tipoRateio = ehAporte ? 'FIXO' : text(data.tipo_rateio || 'EXTRA').toUpperCase()
+  const tipoRateio = ehAporte ? 'FIXO' : text(data.tipo_rateio || 'VOO_EMPRESTIMO').toUpperCase()
   if (!(TIPOS_RATEIO as readonly string[]).includes(tipoRateio)) fail('Tipo de rateio inválido', 'tipo_rateio_invalido')
 
   const holding = await db.prepare('SELECT id, aeronave_id FROM holdings WHERE id = ? LIMIT 1')

@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
-import { temposVooPortal, percentualVooCotistaPortal, voosDoCotistaPortal } from '../src/financeiro/portalHoras.ts'
+import { temposVooPortal, percentualVooCotistaPortal, voosDoCotistaPortal, horasManutencaoPorCotistaPortal } from '../src/financeiro/portalHoras.ts'
 import { resumoCustosPortal, grupoCustoPortal } from '../src/financeiro/portalCustos.ts'
 
 const ativos = [
@@ -35,6 +35,16 @@ test('empréstimo sempre pertence ao tomador, nunca ao cedente', () => {
   assert.equal(percentualVooCotistaPortal(voo, ativos[0], ativos), 100)
   assert.equal(percentualVooCotistaPortal(voo, ativos[1], ativos), 0)
   assert.equal(percentualVooCotistaPortal({ ...voo, cliente_tomador_emprestimo_id: null }, ativos[1], ativos), 0)
+})
+
+test('horas de manutenção do voo emprestado são atribuídas ao cedente, sem alterar o uso do tomador', () => {
+  const emprestimo = { ...base, id: 'emprestimo', cliente_id: 'cliente-b', socio_id: null,
+    voo_emprestado: 1, cliente_tomador_emprestimo_id: 'cliente-a' }
+  const horas = horasManutencaoPorCotistaPortal([emprestimo], ativos)
+  assert.equal(horas.get('cota-b'), 1.5)
+  assert.equal(horas.has('cota-a'), false)
+  // A visão de uso continua identificando o tomador para despesas operacionais.
+  assert.equal(percentualVooCotistaPortal(emprestimo, ativos[0], ativos), 100)
 })
 
 test('voo particular sem titular não é automaticamente atribuído à única cota', () => {

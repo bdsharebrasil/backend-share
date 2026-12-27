@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { classificarNaturezaCusto, obterClassificacaoNatureza, projetarCustoPeriodo } from "../shared/natureza-custo.ts";
 
 test("natureza não depende da forma de rateio nem da periodicidade", () => {
-  for (const tipo of ["FIXO", "VARIAVEL_POR_HORA", "VARIAVEL_POR_VOO", "VARIAVEL_POR_USO", "EXTRA"]) {
+  for (const tipo of ["FIXO", "VARIAVEL_POR_HORA", "VARIAVEL_POR_VOO", "VARIAVEL_POR_USO", "VOO_EMPRESTIMO"]) {
     assert.equal(classificarNaturezaCusto({ tipoRateio: tipo, tipo_rateio: tipo, grupoCategoria: tipo, categoria: "Sem categoria", periodicidade: "MENSAL" }), "naoClassificados");
     assert.equal(classificarNaturezaCusto({ tipoRateio: tipo, categoria: "MANUTENÇÃO" }), "variaveis");
   }

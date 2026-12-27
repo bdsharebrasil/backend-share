@@ -43,6 +43,7 @@ import { documentosRelatorio } from './financeiro/documentosRelatorio'
 import { enriquecerFornecedores } from './financeiro/repositories/contas'
 import { balancoMensalRoutes } from './financeiro/balancoMensalRoutes'
 import { dashboardCotistaRoutes } from './financeiro/dashboardCotistaRoutes'
+import { horasManutencaoPorCotistaPortal, type CotaVooPortal, type VooPortal } from './financeiro/portalHoras'
 import { dashboardShareRoutes } from './financeiro/dashboardShareRoutes'
 import { notasSaidaRoutes } from './financeiro/notasSaidaRoutes'
 import { recibosSaidaRoutes } from './financeiro/recibosSaidaRoutes'
@@ -397,7 +398,7 @@ financeiroRoutes.get('/extrato-bancario/pagamentos', async (c) => {
             WHEN '13_P2' THEN '13º salário — 2ª parcela'
             WHEN 'BENEFICIO' THEN 'Benefícios'
             WHEN 'HORAS_VOO' THEN 'Horas de voo'
-            WHEN 'EXTRA' THEN 'Extras'
+            WHEN 'VOO_EMPRESTIMO' THEN 'VOO EMPRESTIMO'
             WHEN 'RESCISAO' THEN 'Rescisão'
             WHEN 'ADIANTAMENTO' THEN 'Adiantamento'
             ELSE 'Folha de pagamento' END AS categoria_nome,
@@ -530,6 +531,32 @@ async function categoriaClienteDaOrigemRateio(db: D1Database, source: Record<str
   return String(body.categoria_id ?? source.categoria_id ?? '').trim() || null
 }
 
+async function linhasRateioPorHora(db: D1Database, aeronaveId: string, holding: boolean, dataEmissao: string, body: Record<string, unknown>) {
+  const mes = dataEmissao.slice(0, 7)
+  const inicio = String(body.periodo_inicio ?? `${mes}-01`).slice(0, 10)
+  const fim = String(body.periodo_fim ?? dataEmissao).slice(0, 10)
+  const dataValida = (value: string) => /^\d{4}-\d{2}-\d{2}$/.test(value) && Number.isFinite(Date.parse(`${value}T00:00:00Z`))
+  if (!dataValida(inicio) || !dataValida(fim) || inicio > fim) throw new Error('periodo_horas_invalido')
+  const [cotistas, voos] = await Promise.all([
+    db.prepare(`SELECT ca.id, ca.cliente_id, ca.socio_id, ca.percentual_sociedade, ca.status
+      FROM cotista_aeronave ca WHERE ca.aeronave_id = ? ORDER BY ca.id`).bind(aeronaveId).all<CotaVooPortal>(),
+    db.prepare(`SELECT v.id, v.data_registro, v.tempo_ac, v.tempo_cor, v.tempo_total, v.tempo_dep, v.tempo_pou, v.tempo_voo,
+        v.natureza_voo, v.voo_emprestado, v.cliente_id, v.socio_id,
+        v.cliente_tomador_emprestimo_id, v.socio_tomador_emprestimo_id
+      FROM lancamentos_diario_bordo v WHERE v.aeronave_id = ? AND date(v.data_registro) BETWEEN date(?) AND date(?)
+      ORDER BY v.data_registro, v.id`).bind(aeronaveId, inicio, fim).all<VooPortal>(),
+  ])
+  const pesos = horasManutencaoPorCotistaPortal(voos.results ?? [], cotistas.results ?? [], cota => holding ? String(cota.socio_id ?? '') : cota.id)
+  const positivos = [...pesos.entries()].filter(([, horas]) => horas > 0)
+  const totalHoras = positivos.reduce((soma, [, horas]) => soma + horas, 0)
+  if (!positivos.length || totalHoras <= 0) throw new Error('base_horas_manutencao_inexistente')
+  return {
+    linhas: positivos.map(([cotista_id, horas]) => ({ cotista_id, horas, percentual: horas / totalHoras * 100 })),
+    periodo: { inicio, fim },
+    total_horas: Number(totalHoras.toFixed(4)),
+  }
+}
+
 financeiroRoutes.get('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId/rateio-opcoes', async (c) => {
   try {
     const db = c.env.SHARE_DB
@@ -559,16 +586,14 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
     if (!origem) return c.json({ error: 'movimentacao_nao_encontrada' }, 404)
     if (origem.envioConvertido) return c.json({ error: 'rateio_ja_existente' }, 409)
     const body = await c.req.json<Record<string, unknown>>()
-    const linhas = Array.isArray(body.linhas) ? body.linhas as Array<Record<string, unknown>> : []
-    const total = linhas.reduce((sum, line) => sum + Number(line.percentual ?? 0), 0)
-    if (!linhas.length || Math.abs(total - 100) > 0.01) return c.json({ error: 'percentuais_devem_totalizar_100' }, 400)
+    let linhas = Array.isArray(body.linhas) ? body.linhas as Array<Record<string, unknown>> : []
     const aeronaveId = String(origem.source.aeronave_id ?? '').trim()
     const valorTotal = Number(origem.source.valor_centavos ?? origem.source.valor_rateado_centavos ?? 0)
     if (!aeronaveId || !Number.isInteger(valorTotal) || valorTotal <= 0) return c.json({ error: 'valor_ou_aeronave_invalidos' }, 400)
     const dataEmissao = String(origem.source.data_emissao ?? origem.source.data ?? new Date().toISOString().slice(0, 10)).slice(0, 10)
     const dataVencimento = String(body.data_vencimento ?? dataEmissao).slice(0, 10)
     const periodicidade = String(body.periodicidade ?? 'EVENTUAL').toUpperCase()
-    const tipoRateio = String(body.tipo_rateio ?? 'EXTRA').toUpperCase()
+    const tipoRateio = String(body.tipo_rateio ?? 'VOO_EMPRESTIMO').toUpperCase()
     const descricao = String(origem.source.descricao ?? origem.source.descricao_despesa ?? 'Despesa financeira')
     const categoriaClienteId = await categoriaClienteDaOrigemRateio(db, origem.source, body)
     const categoriaResultado = await resolverCategoriaCliente(db, categoriaClienteId, {
@@ -592,6 +617,20 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
       || String(origem.source.tipo_caixa ?? origem.source.tipo ?? '').trim().toUpperCase() === 'SHARE'
     const categoriaNome = categoriaCliente?.nome ?? (origemEhShare ? null : origem.source.categoria_nome ?? null)
     const subcategorias = categoriaCliente ?? { subcategoria_1: null, subcategoria_2: null, subcategoria_3: null, subcategoria_4: null }
+    let baseHoras: { periodo: { inicio: string; fim: string }; total_horas: number } | null = null
+    const categoriaNormalizada = String(categoriaNome ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toUpperCase()
+    if (tipoRateio === 'VARIAVEL_POR_HORA' && /MANUTENCAO|RESERVA/.test(categoriaNormalizada)) {
+      try {
+        const calculado = await linhasRateioPorHora(db, aeronaveId, origem.kind === 'holding', dataEmissao, body)
+        linhas = calculado.linhas
+        baseHoras = { periodo: calculado.periodo, total_horas: calculado.total_horas }
+      } catch (error) {
+        const code = error instanceof Error ? error.message : 'base_horas_manutencao_invalida'
+        return c.json({ error: code }, 409)
+      }
+    }
+    const total = linhas.reduce((sum, line) => sum + Number(line.percentual ?? 0), 0)
+    if (!linhas.length || Math.abs(total - 100) > 0.01) return c.json({ error: 'percentuais_devem_totalizar_100' }, 400)
     if (origem.origemTipo === 'abastecimentos') {
       const resultado = await createExpense(db, {
         idempotency_key: `abastecimento-rateio:${c.req.param('origemId')}`,
@@ -639,7 +678,7 @@ financeiroRoutes.post('/dashboard/financeiro/movimentacoes/:origemTipo/:origemId
       }
     }
     await db.batch(statements)
-    return c.json({ ok: true, rateio_ids: rateioIds }, 201)
+    return c.json({ ok: true, rateio_ids: rateioIds, ...(baseHoras ? { base_horas: baseHoras } : {}) }, 201)
   } catch (error) { return errorResponse(c, error) }
 })
 
@@ -986,7 +1025,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   if (Object.prototype.hasOwnProperty.call(body,'fornecedor_id')) comum.fornecedor_id=body.fornecedor_id || null
   if (Object.prototype.hasOwnProperty.call(body,'tipo_rateio')) {
     const tipo=String(body.tipo_rateio ?? '').trim().toUpperCase().replace(/\s+/g,'_')
-    if (!['FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','EXTRA'].includes(tipo)) throw new Error('tipo_rateio_invalido')
+    if (!['FIXO','VARIAVEL_POR_VOO','VARIAVEL_POR_HORA','VARIAVEL_POR_USO','VOO_EMPRESTIMO'].includes(tipo)) throw new Error('tipo_rateio_invalido')
     comum.tipo_rateio=tipo
   }
   if (Object.prototype.hasOwnProperty.call(body,'documento_numero') || Object.prototype.hasOwnProperty.call(body,'documento')) comum.documento_numero=body.documento_numero ?? body.documento ?? null

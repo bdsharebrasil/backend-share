@@ -7,7 +7,7 @@ export const normalizarCusto = (v: unknown) => String(v ?? '').normalize('NFD').
 const numero = (v: unknown) => Number.isFinite(Number(v)) ? Number(v) : 0
 const competencia = (r: Registro) => String(r.mes ?? '').slice(0, 7)
 
-/** Natureza econômica não é critério de rateio. Não transformar EXTRA ou FIXO do rateio em natureza. */
+/** Natureza econômica não é critério de rateio. Não transformar VOO_EMPRESTIMO ou FIXO do rateio em natureza. */
 export function grupoCustoPortal(r: Registro): GrupoCustoPortal {
   const natureza = normalizarCusto(r.natureza_custo)
   const categoria = normalizarCusto(r.categoria_nome)

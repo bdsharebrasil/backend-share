@@ -66,3 +66,43 @@ export function voosDoCotistaPortal(
     return porcentagem > 0 ? [{ ...v, percentualAtribuido: porcentagem }] : []
   })
 }
+
+/**
+ * Base de cobrança de manutenção por hora. Para voo emprestado, a hora é
+ * atribuída ao titular/cedente registrado em cliente_id ou socio_id; os campos
+ * *_tomador_emprestimo_id identificam quem usou a aeronave e não recebem esta
+ * cobrança. Voos TR/VT continuam divididos igualmente entre cotas ativas.
+ */
+export function horasManutencaoPorCotistaPortal(
+  voos: readonly VooPortal[],
+  cotistas: readonly CotaVooPortal[],
+  chaveCotista: (cotista: CotaVooPortal) => string = cotista => cotista.id,
+): Map<string, number> {
+  const horas = new Map<string, number>()
+  const adicionar = (cotista: CotaVooPortal, minutos: number) => {
+    const chave = texto(chaveCotista(cotista))
+    if (chave) horas.set(chave, (horas.get(chave) ?? 0) + minutos / 60)
+  }
+  for (const voo of voos) {
+    const minutos = temposVooPortal(voo).minutosOperacionais
+    if (minutos === null || minutos <= 0) continue
+    if (vooCompartilhadoPortal(voo)) {
+      const participantes = cotistas.filter(c =>
+        (c.status === null || ['ATIVO', 'ATIVA'].includes(normalizar(c.status)))
+        && Number(c.percentual_sociedade) > 0)
+      if (!participantes.length) continue
+      for (const cotista of participantes) adicionar(cotista, minutos / participantes.length)
+      continue
+    }
+    // Em voo cedido, cliente_id/socio_id representam o cotista titular que
+    // recebe a hora de manutenção; os campos tomador identificam o usuário.
+    const clienteTitular = texto(voo.cliente_id)
+    const socioTitular = texto(voo.socio_id)
+    if (!clienteTitular && !socioTitular) continue
+    for (const cotista of cotistas) {
+      if ((clienteTitular && cotista.cliente_id === clienteTitular)
+        || (socioTitular && cotista.socio_id === socioTitular)) adicionar(cotista, minutos)
+    }
+  }
+  return horas
+}

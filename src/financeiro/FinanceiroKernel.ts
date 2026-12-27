@@ -115,14 +115,15 @@ function escopoFinanceiro(command: Row): EscopoFinanceiro {
 }
 
 // Valores aceitos pelo CHECK de tipo_rateio em rateio_despesas e rateio_hold.
-const RATEIO_TYPES: readonly string[] = ['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'VARIAVEL_POR_USO', 'EXTRA']
+const RATEIO_TYPES: readonly string[] = ['FIXO', 'VARIAVEL_POR_VOO', 'VARIAVEL_POR_HORA', 'VARIAVEL_POR_USO', 'VOO_EMPRESTIMO']
 // Nomes usados pelo frontend para "dividir igualmente"; no banco viram FIXO.
 const RATEIO_EQUAL_ALIASES: readonly string[] = [
   'TODOS', 'TODOS_COTISTAS', 'TODOS_OS_COTISTAS', 'IGUAL', 'IGUALMENTE',
 ]
 
 const normalizeRateioType = (value: unknown): string => {
-  const type = upper(value || 'FIXO').replace(/[\s-]+/g, '_')
+  const typeOriginal = upper(value || 'FIXO').replace(/[\s-]+/g, '_')
+  const type = typeOriginal === 'EXTRA' ? 'VOO_EMPRESTIMO' : typeOriginal
   if (RATEIO_EQUAL_ALIASES.includes(type)) return 'FIXO'
   if (!RATEIO_TYPES.includes(type)) {
     throw new FinanceError(`Tipo de rateio inválido: ${type}`, 'tipo_rateio_invalido')
@@ -2722,7 +2723,7 @@ export async function settleShareRevenue(db: Database, lancamentoId: string, bod
       comprovante,
     })
     const tipoRateioInformado = body.tipo_rateio ?? body.tipoRateio
-    const tipoRateio = normalizeRateioType(tipoRateioInformado ?? lancamentoCliente.tipo_rateio ?? row.tipo_rateio ?? 'EXTRA')
+    const tipoRateio = normalizeRateioType(tipoRateioInformado ?? lancamentoCliente.tipo_rateio ?? row.tipo_rateio ?? 'VOO_EMPRESTIMO')
     descricaoEditada = nullableText(body.descricao)
     const dataEmissaoInformada = nullableText(body.data_emissao ?? body.dataEmissao)
     const dataVencimentoInformada = nullableText(body.data_vencimento ?? body.dataVencimento)
