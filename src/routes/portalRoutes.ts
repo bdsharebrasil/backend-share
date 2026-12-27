@@ -535,8 +535,17 @@ portalRoutes.get('/api/portal/financeiro/previsao', async c => {
     const resolved=categoriaCols.has('id')&&categoriaCols.has('nome')
       ? `CASE WHEN ${idPreenchido} THEN COALESCE(NULLIF(TRIM((SELECT cm.nome FROM categoria_movimentacao_cliente cm WHERE cm.id=${catId} LIMIT 1)),''), COALESCE(${catName},'')) ELSE COALESCE(${catName},'') END`
       : `CASE WHEN ${idPreenchido} THEN '' ELSE COALESCE(${catName},'') END`
-    const anoAtual=new Date().getFullYear(), inicio=Math.min(ano,anoAtual-1), fim=Math.max(ano,anoAtual)
-    const result=await db.prepare(`SELECT ${select}, ${resolved} AS categoria_resolvida FROM ${table} r WHERE r.aeronave_id=?1 AND ${owner} AND TRIM(COALESCE(r.data_emissao,''))<>'' AND substr(r.data_emissao,1,4)>=?3 AND substr(r.data_emissao,1,4)<=?4 AND UPPER(TRIM(COALESCE(${cols.has('status')?'r.status':"''"},''))) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')`).bind(aeronaveId,ownerId,String(inicio),String(fim)).all<Record<string,unknown>>()
+    // Janela rolante: últimos 12 meses completos anteriores ao mês atual.
+    // O parâmetro `ano` é mantido por compatibilidade, mas não limita mais a
+    // busca — na virada de ano (janeiro) os dados vêm dos 12 meses anteriores.
+    const referenciaMes=new Date().toISOString().slice(0,7)
+    const mesesJanela=mesesAte(referenciaMes,13).slice(0,12)
+    const fimMes=mesesJanela[mesesJanela.length-1]
+    // Grupos de renovação precisam de emissões anteriores à janela para
+    // estimar o próximo vencimento; buscamos desde 24 meses completos atrás.
+    const mesesBusca=mesesAte(referenciaMes,25).slice(0,24)
+    const inicioBusca=mesesBusca[0]
+    const result=await db.prepare(`SELECT ${select}, ${resolved} AS categoria_resolvida FROM ${table} r WHERE r.aeronave_id=?1 AND ${owner} AND TRIM(COALESCE(r.data_emissao,''))<>'' AND substr(r.data_emissao,1,7)>=?3 AND substr(r.data_emissao,1,7)<=?4 AND UPPER(TRIM(COALESCE(${cols.has('status')?'r.status':"''"},''))) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')`).bind(aeronaveId,ownerId,inicioBusca,fimMes).all<Record<string,unknown>>()
     rows.push(...(result.results||[]))
   }
   let vencimentos:Record<string,unknown>[]=[]
@@ -545,7 +554,7 @@ portalRoutes.get('/api/portal/financeiro/previsao', async c => {
     vencimentos=vr.results||[]
   }
   let horas:number|null=null
-  try { const custo=await carregarCustosPortal(db,aeronaveId,vinculo.cotista_id,user.cliente_id,user.socio_id,mesesAte(new Date().toISOString().slice(0,7),12),12); const m=custo.resposta.resumo.cotista.minutos_operacionais; horas=m>0?m/60:null } catch { horas=null }
+  try { const ref=new Date().toISOString().slice(0,7); const custo=await carregarCustosPortal(db,aeronaveId,vinculo.cotista_id,user.cliente_id,user.socio_id,mesesAte(ref,13).slice(0,12),12); const m=custo.resposta.resumo.cotista.minutos_operacionais; horas=m>0?m/60:null } catch { horas=null }
   const result=construirPrevisao({aeronaveId,ano,despesas:rows,vencimentos,horasCotista:horas})
   return c.json(result)
 })

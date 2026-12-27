@@ -7,7 +7,13 @@ const aeronave = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
 const aeronaveSemVinculo = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb'
 const segredo = 'segredo-de-rota-de-previsao'
 const anoAtual = new Date().getFullYear()
-const emissaoAtual = `${anoAtual}-01-01`
+// Emissão dois meses atrás: dentro dos últimos 12 meses completos em
+// qualquer época do ano (inclusive janeiro, na virada de ano).
+const emissaoAtual = (() => {
+  const agora = new Date()
+  const data = new Date(Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth() - 2, 10))
+  return data.toISOString().slice(0, 10)
+})()
 const vencimentoProximo = (() => {
   const agora = new Date()
   const data = new Date(Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth() + 6, 28))
@@ -130,8 +136,34 @@ test('rota autorizada usa rateio_hold da holding, associa vencimento e agrega o 
     assert.equal(payload.proximos_vencimentos.length, 1)
     assert.equal(payload.proximos_vencimentos[0].id, 'venc-garmin')
     assert.equal(payload.proximos_vencimentos[0].data_vencimento, vencimentoProximo)
-    assert.equal(payload.proximos_vencimentos[0].valor_cotista_centavos, null)
+    // Valor estimado: última emissão da cota (12000), somando parcelas.
+    assert.equal(payload.proximos_vencimentos[0].valor_cotista_centavos, 12000)
+    assert.equal(payload.proximos_vencimentos[0].valor_estimado, true)
     assert.doesNotMatch(JSON.stringify(payload), /despesa-outro-socio|Dado privado de outro sócio/)
+  } finally {
+    sqlite.close()
+  }
+})
+
+test('virada de ano: histórico de dezembro do ano anterior aparece na janela', async () => {
+  const { sqlite, db } = banco()
+  try {
+    // Dezembro mais recente já concluído: em janeiro é o do ano anterior;
+    // nos demais meses, o dezembro do ano anterior continua na janela de
+    // 12 meses completos até dezembro seguinte.
+    const dezembroRecente = `${new Date().getUTCFullYear() - 1}-12-10`
+    sqlite.prepare(`INSERT INTO rateio_despesas
+      (id,lancamento_id,aeronave_id,cotista_id,data_emissao,categoria_id,categoria_nome,periodicidade,status,valor_total_centavos,valor_rateado_centavos,descricao_despesa)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run('despesa-dezembro', 'mov-dez', aeronave, 'cota-cliente', dezembroRecente, 'cat-contabilidade', 'CONTABILIDADE', 'MENSAL', 'PAGO', 10000, 6000, 'Contabilidade dezembro')
+
+    const response = await chamar(db, 'user-cliente', 'cliente', aeronave, anoAtual + 1)
+    assert.equal(response.status, 200)
+    const payload = await response.json()
+    assert.equal(payload.historico_mensal.length, 12)
+    const linhaDezembro = payload.historico_mensal.find(item => item.mes === dezembroRecente.slice(0, 7))
+    assert.ok(linhaDezembro, 'dezembro deve estar na janela rolante')
+    assert.equal(linhaDezembro.valor_cotista_centavos, 6000)
+    assert.equal(payload.blocos.todo_mes.total_cotista_centavos, 6000)
   } finally {
     sqlite.close()
   }

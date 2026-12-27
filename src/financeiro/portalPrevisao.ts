@@ -276,6 +276,30 @@ function gruposRenovacao(linhas: Row[]) {
   return [...grupos.entries()].map(([chave, despesas]) => ({ chave, despesas }))
 }
 
+function comprovantesDaLinha(linha: Row) {
+  const urls = ['documento_url', 'url_recibo', 'url_nf', 'url_boleto', 'url_demonstrativo', 'url_doc']
+    .map(chave => String(linha[chave] ?? '').trim())
+    .filter(Boolean)
+  return [...new Set(urls)].map(url => ({ url, rotulo: 'Comprovante' }))
+}
+
+/**
+ * Último valor da cota de um grupo de renovação: soma as parcelas rateadas
+ * com a mesma data de emissão mais recente (sem duplicar a aeronave).
+ */
+function ultimoValorGrupo(despesas: Row[]) {
+  const ordenadas = [...despesas].sort((a, b) => String(b.data_emissao ?? '').localeCompare(String(a.data_emissao ?? '')))
+  const ultimaData = diaValido(ordenadas[0]?.data_emissao)
+  const daUltimaEmissao = ultimaData
+    ? ordenadas.filter(linha => diaValido(linha.data_emissao) === ultimaData)
+    : []
+  const valor = somarValores(daUltimaEmissao, 'valor_rateado_centavos')
+  const comprovantes = [...new Map(
+    daUltimaEmissao.flatMap(linha => comprovantesDaLinha(linha)).map(item => [item.url, item]),
+  ).values()]
+  return { valor_cotista_centavos: valor, comprovantes }
+}
+
 export function construirPrevisao(input: {
   aeronaveId: string
   ano: number
@@ -295,7 +319,13 @@ export function construirPrevisao(input: {
     despesas: [] as Row[],
   }])) as Record<BlocoPrevisao, { total_cotista_centavos: number | null; total_aeronave_centavos: number | null; despesas: Row[] }>
   const elegiveis = input.despesas.filter(linha => linhaElegivel(linha))
-  const linhasAno = elegiveis.filter(linha => mesDaLinha(linha)?.startsWith(`${input.ano}-`))
+  // Janela rolante dos últimos 12 meses completos anteriores à referência:
+  // independe do ano civil, por isso a virada de ano nunca esvazia a tela.
+  const mesesJanela = new Set(mesesHistoricos)
+  const linhasAno = elegiveis.filter(linha => {
+    const mes = mesDaLinha(linha)
+    return mes !== null && mesesJanela.has(mes)
+  })
   const revisao: Row[] = []
 
   const grupos = gruposRenovacao(elegiveis)
@@ -307,6 +337,7 @@ export function construirPrevisao(input: {
   const usadosVencimentos = new Set<string>()
   const dataPorGrupo = new Map<string, string>()
   const vencimentoCorrespondente = new Map<string, Row>()
+  const grupoPorVencimento = new Map<string, { chave: string; despesas: Row[] }>()
 
   for (const grupo of grupos) {
     const linhaReferencia = [...grupo.despesas].sort((a, b) => String(b.data_emissao ?? '').localeCompare(String(a.data_emissao ?? '')))[0]
@@ -322,6 +353,7 @@ export function construirPrevisao(input: {
       usadosVencimentos.add(id)
       dataPorGrupo.set(grupo.chave, String(melhor.vencimento.data_vencimento))
       vencimentoCorrespondente.set(grupo.chave, melhor.vencimento)
+      grupoPorVencimento.set(id, grupo)
       continue
     }
     const ultima = [...grupo.despesas].sort((a, b) => String(b.data_emissao ?? '').localeCompare(String(a.data_emissao ?? '')))[0]
@@ -334,9 +366,6 @@ export function construirPrevisao(input: {
     const grupo = classificacao.bloco === 'renovacoes'
       ? grupos.find(item => item.despesas.includes(linha))
       : undefined
-    const urls = ['documento_url', 'url_recibo', 'url_nf', 'url_boleto', 'url_demonstrativo', 'url_doc']
-      .map(chave => String(linha[chave] ?? '').trim())
-      .filter(Boolean)
     const despesa = {
       id: String(linha.id ?? ''),
       data_emissao: diaValido(linha.data_emissao),
@@ -349,7 +378,7 @@ export function construirPrevisao(input: {
       valor_cotista_centavos: centavos(linha.valor_rateado_centavos),
       total_aeronave_centavos: centavos(linha.valor_total_centavos),
       data_vencimento: grupo ? dataPorGrupo.get(grupo.chave) || null : diaValido(linha.data_vencimento),
-      comprovantes: [...new Set(urls)].map(url => ({ url, rotulo: 'Comprovante' })),
+      comprovantes: comprovantesDaLinha(linha),
     }
     blocos[classificacao.bloco].despesas.push(despesa)
     if (classificacao.revisar) revisao.push({ id: despesa.id, descricao: despesa.descricao ?? '', motivo: classificacao.revisar })
@@ -363,7 +392,7 @@ export function construirPrevisao(input: {
     blocos[chave].despesas.sort((a, b) => String(b.data_emissao ?? '').localeCompare(String(a.data_emissao ?? '')))
   }
 
-  const historico_mensal = Array.from({ length: 12 }, (_, indice) => `${input.ano}-${String(indice + 1).padStart(2, '0')}`)
+  const historico_mensal = mesesHistoricos
     .map(mes => {
       const linhasMes = elegiveis.filter(linha => mesDaLinha(linha) === mes)
       return {
@@ -373,22 +402,28 @@ export function construirPrevisao(input: {
       }
     })
 
-  const observacoesMensais = mesesHistoricos.flatMap(mes => {
+  // Média dos últimos 3 meses completos do calendário (mês sem gasto conta
+  // como zero); sem nenhum gasto mensal nesses 3 meses, não há base.
+  const tresMeses = mesesHistoricos.slice(-3)
+  const observacoesMensais = tresMeses.flatMap(mes => {
     const despesasMes = elegiveis.filter(linha => classificarPrevisao(linha).bloco === 'todo_mes' && mesDaLinha(linha) === mes)
-    if (!despesasMes.length) return []
+    if (!despesasMes.length) return [{ mes, total: 0 }]
     const total = somarValores(despesasMes, 'valor_rateado_centavos')
     return total === null ? [] : [{ mes, total }]
   })
   const mesesBase = observacoesMensais.slice(-3)
-  const mediaTodoMes = mesesBase.length
-    ? Math.round(mesesBase.reduce((soma, item) => soma + item.total, 0) / mesesBase.length)
+  const somaTresMeses = mesesBase.reduce((soma, item) => soma + item.total, 0)
+  const mediaTodoMes = mesesBase.length === 3 && somaTresMeses > 0
+    ? Math.round(somaTresMeses / 3)
     : null
 
   const renovacoes12Meses = elegiveis.filter(linha => {
     const mes = mesDaLinha(linha)
     return classificarPrevisao(linha).bloco === 'renovacoes' && mes !== null && mesesHistoricos.includes(mes)
   })
-  let renovacoesAnuais: number | null = null
+  // Sem renovação nos últimos 12 meses completos, o componente vale zero
+  // (com aviso explícito), em vez de esvaziar a reserva mensal.
+  let renovacoesAnuais: number | null = 0
   if (renovacoes12Meses.length) renovacoesAnuais = somarValores(renovacoes12Meses, 'valor_rateado_centavos')
 
   const despesasVoo12Meses = elegiveis.filter(linha => {
@@ -401,26 +436,33 @@ export function construirPrevisao(input: {
     ? Math.round(totalVooCotista / horasCotista)
     : null
 
-  const proximosVencimentos: Row[] = vencimentosValidos.map(vencimento => ({
-    id: String(vencimento.id),
-    data_vencimento: String(vencimento.data_vencimento),
-    descricao: String(vencimento.descricao ?? ''),
-    categoria: vencimento.categoria == null ? null : String(vencimento.categoria),
-    valor_cotista_centavos: null,
-    comprovantes: [],
-  }))
+  const proximosVencimentos: Row[] = vencimentosValidos.map(vencimento => {
+    const grupo = grupoPorVencimento.get(String(vencimento.id))
+    const ultimo = grupo ? ultimoValorGrupo(grupo.despesas) : null
+    return {
+      id: String(vencimento.id),
+      data_vencimento: String(vencimento.data_vencimento),
+      descricao: String(vencimento.descricao ?? ''),
+      categoria: vencimento.categoria == null ? null : String(vencimento.categoria),
+      valor_cotista_centavos: ultimo?.valor_cotista_centavos ?? null,
+      valor_estimado: ultimo !== null && ultimo.valor_cotista_centavos !== null,
+      comprovantes: ultimo?.comprovantes ?? [],
+    }
+  })
   for (const grupo of grupos) {
     if (vencimentoCorrespondente.has(grupo.chave)) continue
     const data = dataPorGrupo.get(grupo.chave)
     if (!data) continue
     const referencia = [...grupo.despesas].sort((a, b) => String(b.data_emissao ?? '').localeCompare(String(a.data_emissao ?? '')))[0]
+    const ultimo = ultimoValorGrupo(grupo.despesas)
     proximosVencimentos.push({
       id: `previsto-${grupo.chave}`,
       data_vencimento: data,
       descricao: String(referencia.descricao_despesa ?? categoriaDaLinha(referencia) ?? 'Renovação'),
       categoria: categoriaDaLinha(referencia) || null,
-      valor_cotista_centavos: null,
-      comprovantes: [],
+      valor_cotista_centavos: ultimo.valor_cotista_centavos,
+      valor_estimado: ultimo.valor_cotista_centavos !== null,
+      comprovantes: ultimo.comprovantes,
     })
   }
   const vencimentosNaJanela = proximosVencimentos
@@ -433,10 +475,23 @@ export function construirPrevisao(input: {
   const reservaMensal = mediaTodoMes !== null && renovacoesMensuradas !== null
     ? mediaTodoMes + Math.round(renovacoesMensuradas / 12)
     : null
+  const avisos: string[] = []
+  if (mediaTodoMes !== null && renovacoesAnuais === 0) {
+    avisos.push('Sem renovações registradas nos últimos 12 meses: a estimativa considera R$ 0 para renovações.')
+  }
+  if (mediaTodoMes === null) {
+    avisos.push('Sem despesas mensais nos últimos 3 meses completos: estimativa mensal indisponível.')
+  }
 
   return {
     aeronave_id: input.aeronaveId,
     ano: input.ano,
+    periodo_base: {
+      inicio: mesesHistoricos[0] ?? null,
+      fim: mesesHistoricos[mesesHistoricos.length - 1] ?? null,
+      meses: mesesHistoricos,
+    },
+    avisos,
     reserva_mensal_sugerida_centavos: reservaMensal,
     componentes: {
       media_todo_mes_centavos: mediaTodoMes,
