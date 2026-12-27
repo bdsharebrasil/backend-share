@@ -9,6 +9,7 @@ import { haversineKm } from "../lib/geo"
 import { buscarPosicoes, configurarProvedor, type PosicaoAeronave } from "../lib/adsbProvider"
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from "../lib/flightStatus"
 import { buscarAerodromosOficiais } from "../lib/aerodromosOficiais"
+import { parseNomesPassageiros, validarPassageirosAgendamento } from "../lib/pesoBalanceamento"
 
 type Bindings = { SHARE_DB: D1Database; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
 type Variables = Record<string, never>
@@ -46,7 +47,7 @@ export function portalHasFeature(user: PortalUser, feature: PortalFeature): bool
 }
 
 export function portalFeatureForPath(path: string): PortalFeature | null {
-  if (/^\/api\/portal\/(aerodromos|disponibilidade|solicitacoes|simulador)(\/|$)/.test(path) || path === '/api/portal/diario-bordo') return 'agendamento'
+  if (/^\/api\/portal\/(aerodromos|disponibilidade|solicitacoes|tomadores-emprestimo|simulador)(\/|$)/.test(path) || path === '/api/portal/diario-bordo') return 'agendamento'
   if (/^\/api\/portal\/(financeiro|balanco|abastecimentos|baixas|comprovantes)(\/|$)/.test(path)) return 'financeiro'
   if (/^\/api\/portal\/aeronave(\/|$)/.test(path)) return 'aeronave'
   if (path === '/api/portal/manutencao') return 'manutencao'
@@ -671,10 +672,40 @@ portalRoutes.get('/api/portal/overview', async c => {
 })
 portalRoutes.get('/api/portal/aerodromos', async c => {
   const query = (c.req.query('q') || '').trim().toLowerCase().slice(0, 60)
+  const semAcento = (value: unknown) =>
+    String(value ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase()
+  const termo = semAcento(query)
+  // 1) Fonte principal: tabela local `aerodromo` (mesma usada pelo simulador
+  //    e pelo agendamento interno). É rápida e não depende de API externa.
+  try {
+    const local = await c.env.SHARE_DB.prepare(
+      `SELECT id, nome, designativo_icao, coordenadas FROM aerodromo
+        WHERE trim(COALESCE(designativo_icao, '')) <> ''
+        ORDER BY designativo_icao LIMIT 5000`
+    ).all<{ id: string; nome: string; designativo_icao: string; coordenadas: string | null }>()
+    const rows = local.results || []
+    if (rows.length) {
+      const aerodromos = rows
+        .filter(item => !termo
+          || semAcento(item.designativo_icao).includes(termo)
+          || semAcento(item.nome).includes(termo))
+        .slice(0, 50)
+        .map(item => ({
+          id: item.designativo_icao,
+          nome: item.nome || item.designativo_icao,
+          designativo_icao: item.designativo_icao,
+          coordenadas: item.coordenadas || null,
+        }))
+      return c.json({ aerodromos, source: 'banco_local' })
+    }
+  } catch (error) {
+    log.error('[portal/aerodromos] falha ao consultar tabela aerodromo:', error instanceof Error ? error.message : String(error))
+  }
+  // 2) Fallback: APIs oficiais (AISWEB/REDEMET) quando a tabela está vazia.
   try {
     const { rows, source } = await buscarAerodromosOficiais(c, 'portal-aerodromos')
     const aerodromos = rows
-      .filter(item => !query || item.icao.toLowerCase().includes(query) || item.name.toLowerCase().includes(query))
+      .filter(item => !termo || semAcento(item.icao).includes(termo) || semAcento(item.name).includes(termo))
       .sort((a, b) => a.icao.localeCompare(b.icao))
       .slice(0, 50)
       .map(item => ({
@@ -686,8 +717,31 @@ portalRoutes.get('/api/portal/aerodromos', async c => {
     return c.json({ aerodromos, source })
   } catch (error) {
     log.error('[portal/aerodromos] falha ao consultar APIs oficiais:', error instanceof Error ? error.message : String(error))
-    return c.json({ error: 'falha_ao_consultar_aerodromos' }, 502)
+    return c.json({ aerodromos: [], source: 'indisponivel' })
   }
+})
+
+// Tomadores de voo de empréstimo: clientes e sócios/holdings pesquisáveis
+// para o campo "Quem vai usar a aeronave emprestada" no agendamento.
+portalRoutes.get('/api/portal/tomadores-emprestimo', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  const query = (c.req.query('q') || '').trim().toLowerCase().slice(0, 60)
+  const like = `%${query}%`
+  const db = c.env.SHARE_DB
+  const [clientes, socios] = await Promise.all([
+    query
+      ? db.prepare("SELECT id, razao_social AS nome, codigo_cliente FROM cliente WHERE lower(COALESCE(status, 'ativo')) NOT IN ('inativo', 'cancelado') AND (lower(razao_social) LIKE ?1 OR lower(COALESCE(codigo_cliente, '')) LIKE ?1) ORDER BY razao_social LIMIT 20").bind(like).all<{ id: string; nome: string; codigo_cliente: string | null }>()
+      : Promise.resolve({ results: [] as { id: string; nome: string; codigo_cliente: string | null }[] }),
+    query
+      ? db.prepare("SELECT hs.id, hs.nome, h.nome AS holding_nome FROM hold_socios hs LEFT JOIN holdings h ON h.id = hs.holding_id WHERE lower(hs.nome) LIKE ?1 ORDER BY hs.nome LIMIT 20").bind(like).all<{ id: string; nome: string; holding_nome: string | null }>()
+      : Promise.resolve({ results: [] as { id: string; nome: string; holding_nome: string | null }[] }),
+  ])
+  const tomadores = [
+    ...(clientes.results || []).map(item => ({ tipo: 'cliente' as const, id: item.id, nome: item.nome, detalhe: item.codigo_cliente || null })),
+    ...(socios.results || []).map(item => ({ tipo: 'socio' as const, id: item.id, nome: item.nome, detalhe: item.holding_nome || null })),
+  ]
+  return c.json({ tomadores })
 })
 
 function parseAeroportoCoordinates(value: unknown): { lat: number; lon: number } | null {
@@ -944,7 +998,10 @@ portalRoutes.get('/api/portal/solicitacoes', async c => {
   const user = await portalSession(c)
   if (!user?.cliente_id && !user?.socio_id) return c.json([])
   const result = await c.env.SHARE_DB.prepare(`SELECT s.id, s.aeronave_id, s.origem, s.destino, s.data_agendada, s.horario_previsto_agendamento,
-    s.dias_duracao, s.numero_passageiros, s.voo_emprestado,
+    s.dias_duracao, s.numero_passageiros, s.voo_emprestado, s.passageiros_json,
+    s.cliente_emprestimo_id, s.socio_emprestimo_id,
+    COALESCE(ce.razao_social, hs2.nome) AS tomador_emprestimo_nome,
+    CASE WHEN s.cliente_emprestimo_id IS NOT NULL THEN 'cliente' WHEN s.socio_emprestimo_id IS NOT NULL THEN 'socio' END AS tomador_emprestimo_tipo,
     CASE WHEN lower(trim(COALESCE(s.status, ''))) = 'pendente'
       AND EXISTS (SELECT 1 FROM jornadas_voo j WHERE j.solicitacao_id = s.id)
       AND NOT EXISTS (SELECT 1 FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND lower(trim(COALESCE(j.status, ''))) <> 'encerrada')
@@ -983,9 +1040,14 @@ portalRoutes.get('/api/portal/solicitacoes', async c => {
     FROM solicitacoes_reserva_voo s
     LEFT JOIN aeronave a ON a.id = s.aeronave_id LEFT JOIN cliente c ON c.id = s.cliente_id
     LEFT JOIN hold_socios hs ON hs.id = s.socio_id LEFT JOIN tripulacao t ON t.id = s.piloto_id
+    LEFT JOIN cliente ce ON ce.id = s.cliente_emprestimo_id LEFT JOIN hold_socios hs2 ON hs2.id = s.socio_emprestimo_id
     LEFT JOIN tripulacao_freelancer tf ON tf.id = s.piloto_id
     WHERE s.cliente_id = ?1 OR s.socio_id = ?2 ORDER BY s.criado_em DESC`).bind(user?.cliente_id, user?.socio_id).all<Record<string, unknown>>()
-  return c.json(result.results.map(row => ({ ...row, mensagem_confirmacao: portalConfirmationMessage(row) })))
+  return c.json(result.results.map(row => ({
+    ...row,
+    mensagem_confirmacao: portalConfirmationMessage(row),
+    passageiros: parseNomesPassageiros(row.passageiros_json),
+  })))
 })
 
 portalRoutes.post('/api/portal/solicitacoes', async c => {
@@ -1003,6 +1065,31 @@ portalRoutes.post('/api/portal/solicitacoes', async c => {
   const numeroPassageiros = body.numero_passageiros == null ? 1 : Number(body.numero_passageiros)
   if (!Number.isInteger(diasDuracao) || diasDuracao < 1 || diasDuracao > MAX_RESERVATION_DAYS) return c.json({ error: 'dias_duracao_invalido' }, 400)
   if (!Number.isInteger(numeroPassageiros) || numeroPassageiros < 1 || numeroPassageiros > MAX_RESERVATION_PASSENGERS) return c.json({ error: 'numero_passageiros_invalido' }, 400)
+  // Nomes de passageiros (opcional): quando preenchidos, são validados e
+  // persistidos em passageiros_json para alimentar o peso e balanceamento.
+  const listaPassageiros = validarPassageirosAgendamento(body.passageiros ?? [], numeroPassageiros)
+  if (!listaPassageiros.ok) return c.json({ error: listaPassageiros.error }, 400)
+  // Voo de empréstimo: quem usa a aeronave emprestada (cliente ou sócio/holding).
+  // Aceita voo_emprestado (sim/nao) e, por compatibilidade, os campos do
+  // agendamento interno (cliente_emprestimo_id / socio_emprestimo_id) e os
+  // tomadores do diário de bordo (cliente_tomador_emprestimo_id etc.).
+  const vooEmprestadoBruto = String(body.voo_emprestado || 'nao').trim().toLowerCase()
+  const clienteEmprestimoId = String(body.cliente_emprestimo_id || body.cliente_tomador_emprestimo_id || '').trim() || null
+  const socioEmprestimoId = String(body.socio_emprestimo_id || body.socio_tomador_emprestimo_id || '').trim() || null
+  if (clienteEmprestimoId && socioEmprestimoId) return c.json({ error: 'selecione_apenas_um_cedente' }, 400)
+  const querEmprestimo = vooEmprestadoBruto === 'sim' || vooEmprestadoBruto === '1' || vooEmprestadoBruto === 'true'
+  if (querEmprestimo && !clienteEmprestimoId && !socioEmprestimoId) return c.json({ error: 'tomador_emprestimo_obrigatorio' }, 400)
+  const vooEmprestado = clienteEmprestimoId || socioEmprestimoId ? 'sim' : 'nao'
+  if (clienteEmprestimoId && clienteEmprestimoId === (clientId || user?.cliente_id || '')) return c.json({ error: 'cedente_deve_ser_diferente_do_titular' }, 400)
+  if (socioEmprestimoId && socioEmprestimoId === (user?.socio_id || '')) return c.json({ error: 'cedente_deve_ser_diferente_do_titular' }, 400)
+  if (clienteEmprestimoId) {
+    const cedente = await c.env.SHARE_DB.prepare('SELECT id FROM cliente WHERE id = ?1').bind(clienteEmprestimoId).first<{ id: string }>()
+    if (!cedente) return c.json({ error: 'cliente_emprestimo_nao_encontrado' }, 400)
+  }
+  if (socioEmprestimoId) {
+    const cedente = await c.env.SHARE_DB.prepare('SELECT id FROM hold_socios WHERE id = ?1').bind(socioEmprestimoId).first<{ id: string }>()
+    if (!cedente) return c.json({ error: 'socio_emprestimo_nao_encontrado' }, 400)
+  }
   const dataFim = portalReservationEnd(dataAgendada, diasDuracao)
   const aircraft = await c.env.SHARE_DB.prepare("SELECT DISTINCT a.id, a.status FROM aeronave a JOIN cotista_aeronave ca ON ca.aeronave_id = a.id WHERE a.id = ?1 AND lower(a.status) = 'ativa' AND (ca.cliente_id = ?2 OR ca.socio_id = ?3)").bind(String(body.aeronave_id), user?.cliente_id, user?.socio_id).first<{ id: string; status: string }>()
   if (!aircraft) return c.json({ error: 'aeronave_indisponivel' }, 409)
@@ -1012,7 +1099,7 @@ portalRoutes.post('/api/portal/solicitacoes', async c => {
   if (duplicada) return c.json(respostaReservaDuplicada(duplicada), 409)
   const conflict = await c.env.SHARE_DB.prepare("SELECT id FROM solicitacoes_reserva_voo WHERE aeronave_id = ?1 AND excluida_em IS NULL AND lower(trim(COALESCE(status, ''))) IN ('pendente', 'aprovada', 'acionado', 'decolado', 'em_voo', 'em_solo') AND date(data_agendada) <= date(?2) AND date(data_agendada, '+' || (COALESCE(dias_duracao, 1) - 1) || ' days') >= date(?3) LIMIT 1").bind(aircraft.id, dataFim, dataAgendada).first<{ id: string }>()
   if (conflict) return c.json({ error: 'aeronave_indisponivel_no_periodo' }, 409)
-  const gravacao = await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, status, observacoes, criado_em, atualizado_em) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP WHERE NOT EXISTS (${RESERVA_DUPLICADA_SQL})`).bind(id, clientId, user?.socio_id || null, String(body.aeronave_id), String(body.voo_emprestado || 'nao'), String(body.origem), String(body.destino), dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, body.observacoes ? String(body.observacoes) : null, ...parametrosDuplicidade).run()
+  const gravacao = await c.env.SHARE_DB.prepare(`INSERT INTO solicitacoes_reserva_voo (id, cliente_id, socio_id, cliente_emprestimo_id, socio_emprestimo_id, aeronave_id, voo_emprestado, origem, destino, data_agendada, horario_previsto_agendamento, dias_duracao, numero_passageiros, passageiros_json, status, observacoes, criado_em, atualizado_em) SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pendente', ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP WHERE NOT EXISTS (${RESERVA_DUPLICADA_SQL})`).bind(id, clientId, user?.socio_id || null, clienteEmprestimoId, socioEmprestimoId, String(body.aeronave_id), vooEmprestado, String(body.origem), String(body.destino), dataAgendada, horarioPrevisto, diasDuracao, numeroPassageiros, JSON.stringify(listaPassageiros.nomes), body.observacoes ? String(body.observacoes) : null, ...parametrosDuplicidade).run()
   if (!gravacao.meta.changes) {
     const conflito = await buscarReservaDuplicada(c.env.SHARE_DB, parametrosDuplicidade)
     return c.json(conflito ? respostaReservaDuplicada(conflito) : { error: 'reserva_duplicada_cotista' }, 409)
