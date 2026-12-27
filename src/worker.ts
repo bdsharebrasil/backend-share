@@ -62,6 +62,7 @@ import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada
 import { calcularDiasPeriodoAgendamento, normalizarHorarioAgendamento, remarcarHorarioAgendamento } from './lib/schedule'
 import { AGENDAMENTO_SOBREPOE_PERIODO_SQL } from './lib/agendamentoPeriodoSql'
 import { checkRateLimit, clientIp } from './lib/cache'
+import { buscarAerodromosOficiais } from './lib/aerodromosOficiais'
 import { getShareBrasilObject, normalizarPastaUpload, salvarArquivoShareBrasil, shareBrasilBucket, shareBrasilFileName } from './lib/storage'
 import { nextPortalFlightSequence } from './lib/flightSequence'
 import { uuid, arrayBufferToBase64 } from './lib/strings'
@@ -3281,9 +3282,23 @@ app.get('/api/sharebrasil/aniversariantes/:id/foto', async c => {
 })
 app.get('/api/interno/aerodromos', async c => {
   if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
-  const q = (c.req.query('q') || '').trim(); const termo = `%${q}%`
-  const rows = await c.env.SHARE_DB.prepare("SELECT id, nome, designativo_icao, coordenadas FROM aerodromo WHERE (?1 = '%%' OR upper(designativo_icao) LIKE upper(?1) OR upper(nome) LIKE upper(?1)) ORDER BY designativo_icao").bind(termo).all()
-  return c.json({ aerodromos: rows.results })
+  const q = (c.req.query('q') || '').trim().toLowerCase().slice(0, 60)
+  try {
+    const { rows, source } = await buscarAerodromosOficiais(c, 'interno-aerodromos')
+    const aerodromos = rows
+      .filter(item => !q || item.icao.toLowerCase().includes(q) || item.name.toLowerCase().includes(q))
+      .sort((a, b) => a.icao.localeCompare(b.icao))
+      .map(item => ({
+        id: item.icao,
+        nome: item.name,
+        designativo_icao: item.icao,
+        coordenadas: item.lat !== null && item.lon !== null ? `${item.lat},${item.lon}` : null,
+      }))
+    return c.json({ aerodromos, source })
+  } catch (error) {
+    log.error('[interno/aerodromos] falha ao consultar APIs oficiais:', error instanceof Error ? error.message : String(error))
+    return c.json({ error: 'falha_ao_consultar_aerodromos' }, 502)
+  }
 })
 type AerodromoPayload = { nome?: string; designativo_icao?: string; coordenadas?: string | null }
 const HEMISFERIOS_NEGATIVOS = new Set(['S', 'W'])

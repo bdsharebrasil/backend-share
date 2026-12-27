@@ -8,8 +8,9 @@ import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada
 import { haversineKm } from "../lib/geo"
 import { buscarPosicoes, configurarProvedor, type PosicaoAeronave } from "../lib/adsbProvider"
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from "../lib/flightStatus"
+import { buscarAerodromosOficiais } from "../lib/aerodromosOficiais"
 
-type Bindings = { SHARE_DB: D1Database; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
+type Bindings = { SHARE_DB: D1Database; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
 type Variables = Record<string, never>
 
 export const portalRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -669,10 +670,24 @@ portalRoutes.get('/api/portal/overview', async c => {
   })
 })
 portalRoutes.get('/api/portal/aerodromos', async c => {
-  const query = (c.req.query('q') || '').trim().toLowerCase()
-  const pattern = `%${query.replaceAll('%', '\\%').replaceAll('_', '\\_')}%`
-  const result = await c.env.SHARE_DB.prepare("SELECT id, nome, designativo_icao, coordenadas FROM aerodromo WHERE lower(nome) LIKE ?1 ESCAPE '\\' OR lower(designativo_icao) LIKE ?1 ESCAPE '\\' ORDER BY designativo_icao LIMIT 50").bind(pattern).all<{ id: string; nome: string; designativo_icao: string; coordenadas: string | null }>()
-  return c.json({ aerodromos: result.results })
+  const query = (c.req.query('q') || '').trim().toLowerCase().slice(0, 60)
+  try {
+    const { rows, source } = await buscarAerodromosOficiais(c, 'portal-aerodromos')
+    const aerodromos = rows
+      .filter(item => !query || item.icao.toLowerCase().includes(query) || item.name.toLowerCase().includes(query))
+      .sort((a, b) => a.icao.localeCompare(b.icao))
+      .slice(0, 50)
+      .map(item => ({
+        id: item.icao,
+        nome: item.name,
+        designativo_icao: item.icao,
+        coordenadas: item.lat !== null && item.lon !== null ? `${item.lat},${item.lon}` : null,
+      }))
+    return c.json({ aerodromos, source })
+  } catch (error) {
+    log.error('[portal/aerodromos] falha ao consultar APIs oficiais:', error instanceof Error ? error.message : String(error))
+    return c.json({ error: 'falha_ao_consultar_aerodromos' }, 502)
+  }
 })
 
 function parseAeroportoCoordinates(value: unknown): { lat: number; lon: number } | null {

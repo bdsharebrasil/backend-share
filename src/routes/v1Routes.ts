@@ -1,4 +1,5 @@
 import { Hono, type Context } from 'hono'
+import { buscarAerodromosOficiais } from '../lib/aerodromosOficiais'
 
 /**
  * API versionada consumida pelo app mobile (Expo).
@@ -13,7 +14,7 @@ import { Hono, type Context } from 'hono'
  * pode mudar de forma incompatível.
  */
 
-export type V1Bindings = { SHARE_DB: D1Database }
+export type V1Bindings = { SHARE_DB: D1Database; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV?: KVNamespace }
 
 type AerodromoV1 = {
   id: string
@@ -40,11 +41,6 @@ function decodificarCursor(valor: string): string | null {
   } catch {
     return null
   }
-}
-
-/** Escapa curingas do LIKE para que a busca seja literal. */
-function escaparLike(termo: string): string {
-  return termo.replace(/[\\%_]/g, caractere => `\\${caractere}`)
 }
 
 function lerLimite(bruto: string | undefined): number {
@@ -99,20 +95,13 @@ export function criarV1Routes(legado: Hono<any>) {
       cursor = decodificado.toUpperCase()
     }
 
-    const termo = `%${escaparLike(busca.toUpperCase())}%`
     try {
-      const resultado = await c.env.SHARE_DB.prepare(
-        `SELECT id, nome, designativo_icao, coordenadas
-           FROM aerodromo
-          WHERE (?1 = '' OR upper(designativo_icao) LIKE ?2 ESCAPE '\\' OR upper(nome) LIKE ?2 ESCAPE '\\')
-            AND (?3 = '' OR upper(designativo_icao) > ?3)
-          ORDER BY upper(designativo_icao) ASC
-          LIMIT ?4`,
-      )
-        .bind(busca, termo, cursor, limite + 1)
-        .all<AerodromoV1>()
-
-      const linhas = resultado.results ?? []
+      const { rows } = await buscarAerodromosOficiais(c, 'v1-aerodromos')
+      const linhas: AerodromoV1[] = rows
+        .filter(item => (!busca || item.icao.includes(busca.toUpperCase()) || item.name.toUpperCase().includes(busca.toUpperCase())) && (!cursor || item.icao > cursor))
+        .sort((a, b) => a.icao.localeCompare(b.icao))
+        .map(item => ({ id: item.icao, nome: item.name, designativo_icao: item.icao, coordenadas: item.lat !== null && item.lon !== null ? `${item.lat},${item.lon}` : null }))
+        .slice(0, limite + 1)
       const pagina = linhas.slice(0, limite)
       const ultimo = pagina[pagina.length - 1]
       const proximoCursor =
@@ -122,7 +111,7 @@ export function criarV1Routes(legado: Hono<any>) {
 
       return c.json({ data: pagina, next_cursor: proximoCursor })
     } catch (erro: any) {
-      console.error('[v1/aerodromos] falha ao consultar D1:', erro?.message ?? erro)
+      console.error('[v1/aerodromos] falha ao consultar APIs oficiais:', erro?.message ?? erro)
       return c.json({ error: 'falha_ao_consultar_aerodromos' }, 502)
     }
   })

@@ -28,6 +28,13 @@ export interface RedemetWeather {
   observedAt: string | null
 }
 
+export interface RedemetAirport {
+  icao: string
+  name: string
+  lat: number | null
+  lon: number | null
+}
+
 function redemetDateHour(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0')
   return `${date.getUTCFullYear()}${pad(date.getUTCMonth() + 1)}${pad(date.getUTCDate())}${pad(date.getUTCHours())}`
@@ -57,6 +64,27 @@ async function fetchRedemetJson(url: URL, timeoutMs = 12_000): Promise<any> {
   // Nunca logar a URL: ela contém api_key.
   if (data.status === false) throw new Error(`REDMET recusou a consulta: ${String(data.message ?? 'erro')}`)
   return data
+}
+
+/** Lista localidades brasileiras usando o endpoint oficial REDEMET/status. */
+export async function fetchRedemetAirports(apiKey: string): Promise<RedemetAirport[]> {
+  const key = apiKey.trim()
+  if (!key) throw new Error('REDEMET_API_KEY ausente')
+  const url = new URL(`${REDEMET_BASE_URL}/aerodromos/status`)
+  url.search = new URLSearchParams({ api_key: key, pais: 'BRASIL' }).toString()
+  const payload = await fetchRedemetJson(url)
+  const rows = Array.isArray(payload?.data) ? payload.data : []
+  return rows.map((row: any): RedemetAirport | null => {
+    const icao = String(row?.[0] ?? '').trim().toUpperCase()
+    if (!/^[A-Z0-9]{4}$/.test(icao)) return null
+    const lat = Number(row?.[2]), lon = Number(row?.[3])
+    return {
+      icao,
+      name: String(row?.[1] ?? icao).trim() || icao,
+      lat: Number.isFinite(lat) && Math.abs(lat) <= 90 ? lat : null,
+      lon: Number.isFinite(lon) && Math.abs(lon) <= 180 ? lon : null,
+    }
+  }).filter((item: RedemetAirport | null): item is RedemetAirport => item !== null)
 }
 
 /** Última mensagem (mais recente) de uma lista `data.data[]` da REDMET. */
