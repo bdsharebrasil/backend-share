@@ -44,7 +44,8 @@ test('aplica as combinações explícitas de categorias e subcategorias', () => 
     [linha('HORAS DE VOO', { subcategoria_1: 'FREELANCER' }), 'quando_voce_voa'],
     [linha('DESPESAS AERONAVE', { subcategoria_1: 'COMISSARIA' }), 'quando_voce_voa'],
     [linha('SEGUROS'), 'renovacoes'],
-    [linha('ASSINATURAS', { periodicidade: 'MENSAL' }), 'todo_mes'],
+    // Assinaturas são gasto anual mesmo com periodicidade mensal cadastrada.
+    [linha('ASSINATURAS', { periodicidade: 'MENSAL' }), 'renovacoes'],
     [linha('ASSINATURAS', { periodicidade: 'ANUAL' }), 'renovacoes'],
     [linha('TAXA FISTEL'), 'renovacoes'],
     [linha('MANUTENÇÃO AERONAVE', { periodicidade: 'A CADA 50 H' }), 'quando_voce_voa'],
@@ -66,7 +67,8 @@ test('aplica regras gerais, subcategorias ambíguas e revisão de hangaragem', (
   assert.equal(hangar.bloco, 'eventuais')
   assert.match(hangar.revisar, /Hangaragem/)
   const duas = classificarPrevisao(linha('HANGARAGEM', { subcategoria_1: 'HANGAR FIXO MENSAL', subcategoria_2: 'DIÁRIA HANGAR' }))
-  assert.equal(duas.bloco, 'eventuais')
+  // Diária/rampa prevalece mesmo com mais de uma subcategoria preenchida.
+  assert.equal(duas.bloco, 'quando_voce_voa')
   assert.match(duas.revisar, /Mais de uma/)
   const tripulanteAmbiguo = classificarPrevisao(linha('TRIPULANTES', { subcategoria_1: 'TRIPULAÇÃO CLIENTE', subcategoria_2: 'OUTRA' }))
   assert.equal(tripulanteAmbiguo.bloco, 'todo_mes')
@@ -145,4 +147,44 @@ test('vencimentos exibidos respeitam a janela dos próximos 12 meses e nulabilid
   assert.equal(previsao.reserva_mensal_sugerida_centavos, null)
   assert.equal(previsao.componentes.media_todo_mes_centavos, null)
   assert.equal(previsao.componentes.renovacoes_anuais_centavos, null)
+})
+
+test('diária e rampa são custo de quando voa em qualquer categoria/subcategoria', () => {
+  const casos = [
+    linha('HANGARAGEM', { subcategoria_1: 'SERVIÇOS DE RAMPA' }),
+    linha('HANGARAGEM', { subcategoria_1: 'DIÁRIA HANGAR' }),
+    linha('HANGARAGEM', { subcategoria_1: 'HANGAR FIXO MENSAL', subcategoria_2: 'SERVIÇOS DE RAMPA' }),
+    linha('ADM E TRIP SHARE BRASIL', { subcategoria_1: 'N.F DIÁRIAS DE VOO' }),
+    linha('DESPESAS DE VIAGEM', { subcategoria_1: 'DIÁRIA' }),
+    linha('OUTRA', { descricao_despesa: 'Serviços de rampa no aeródromo' }),
+  ]
+  for (const despesa of casos) assert.equal(classificarPrevisao(despesa).bloco, 'quando_voce_voa', despesa.categoria_nome)
+  // Hangar fixo mensal continua em todo mês.
+  assert.equal(classificarPrevisao(linha('HANGARAGEM', { subcategoria_1: 'HANGAR FIXO MENSAL' })).bloco, 'todo_mes')
+})
+
+test('seguros, assinaturas e taxa FISTEL são anuais independentemente da periodicidade', () => {
+  const casos = [
+    linha('SEGUROS', { periodicidade: 'MENSAL' }),
+    linha('SEGURO', { periodicidade: 'MENSAL' }),
+    linha('ASSINATURAS', { periodicidade: 'MENSAL' }),
+    linha('ASSINATURAS'),
+    linha('TAXA FISTEL', { periodicidade: 'MENSAL' }),
+    linha('TAXAS', { subcategoria_1: 'FISTEL' }),
+    linha('TAXAS', { descricao_despesa: 'Taxa FISTEL anual' }),
+  ]
+  for (const despesa of casos) assert.equal(classificarPrevisao(despesa).bloco, 'renovacoes', despesa.categoria_nome)
+})
+
+test('item da previsão carrega categoria mesmo com ID sem cadastro ou só subcategoria', () => {
+  const previsao = construirPrevisao({
+    aeronaveId: 'air', ano: 2026, atual: '2026-06-15',
+    despesas: [
+      linha('COMBUSTÍVEIS', { id: 'comb-1', categoria_id: 'sem-mapa', categoria_resolvida: '' }),
+      linha('', { id: 'sub-1', categoria_nome: '', subcategoria_1: 'HANGAR FIXO MENSAL' }),
+    ],
+  })
+  const itens = Object.values(previsao.blocos).flatMap(bloco => bloco.despesas)
+  assert.equal(itens.find(item => item.id === 'comb-1').categoria, null)
+  assert.equal(itens.find(item => item.id === 'sub-1').categoria, 'HANGAR FIXO MENSAL')
 })

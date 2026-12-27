@@ -65,6 +65,18 @@ const subcategoriaDaLinha = (linha: Row) => {
 }
 const estaEm = (valor: string, lista: readonly string[]) => lista.includes(valor)
 const nomeEh = (categoria: string, lista: readonly string[]) => lista.includes(categoria)
+const contemTermo = (texto: string, termos: readonly string[]) => termos.some(termo => texto.includes(termo))
+
+/** Diária/rampa é custo de quando voa, em qualquer categoria/subcategoria. */
+const DIARIA_RAMPA_TERMOS = ['DIARIA', 'DIARIAS', 'RAMPA'] as const
+const ehDiariasRampa = (linha: Row, categoria: string) => {
+  const texto = normalizarPrevisao([
+    categoria,
+    ...valoresSubcategoria(linha),
+    linha.descricao_despesa ?? '',
+  ].join(' '))
+  return contemTermo(texto, DIARIA_RAMPA_TERMOS)
+}
 
 function deveExcluir(linha: Row, categoria: string) {
   const texto = normalizarPrevisao(`${linha.status ?? ''} ${categoria} ${linha.descricao_despesa ?? ''}`)
@@ -95,6 +107,11 @@ export function classificarPrevisao(linha: Row): Classificacao {
 
   if (deveExcluir(linha, categoria)) return { bloco: null, revisar: null }
 
+  // Diária e rampa nascem quando há voo — nunca em custo mensal fixo.
+  // Vale para qualquer categoria (hangaragem, ADM e trip, despesas de viagem
+  // etc.) e mesmo quando há mais de uma subcategoria preenchida.
+  if (ehDiariasRampa(linha, categoria)) return { bloco: 'quando_voce_voa', revisar }
+
   if (hangaragem) {
     if (estaEm(subcategoria, MAPA_PREVISAO.todoMes.subcategorias.hangaragem)) return { bloco: 'todo_mes', revisar }
     if (estaEm(subcategoria, MAPA_PREVISAO.quandoVoceVoa.subcategorias.hangaragem)) return { bloco: 'quando_voce_voa', revisar }
@@ -121,9 +138,14 @@ export function classificarPrevisao(linha: Row): Classificacao {
   if ((categoria === 'DESPESAS AERONAVE' || categoria === 'DESPESAS DE AERONAVE')
     && estaEm(subcategoria, MAPA_PREVISAO.quandoVoceVoa.subcategorias.despesasAeronave)) return { bloco: 'quando_voce_voa', revisar }
 
-  if (categoria === 'SEGUROS' || categoria === 'TAXA FISTEL'
-    || (categoria === 'TAXAS' && subcategoria === 'FISTEL')) return { bloco: 'renovacoes', revisar }
-  if (categoria === 'ASSINATURAS') return { bloco: periodicidade === 'MENSAL' ? 'todo_mes' : 'renovacoes', revisar }
+  // Seguros, assinaturas e taxa FISTEL são gastos anuais (renovações),
+  // independentemente da periodicidade cadastrada no lançamento.
+  if (categoria === 'SEGUROS' || categoria === 'SEGURO' || categoria === 'TAXA FISTEL'
+    || categoria === 'ASSINATURAS' || categoria === 'ASSINATURA'
+    || (categoria === 'TAXAS' && (subcategoria === 'FISTEL' || subcategorias.some(valor => normalizarPrevisao(valor) === 'FISTEL')))
+    || (categoria === 'TAXAS' && contemTermo(normalizarPrevisao(linha.descricao_despesa ?? ''), ['FISTEL']))) {
+    return { bloco: 'renovacoes', revisar }
+  }
 
   if (nomeEh(categoria, MAPA_PREVISAO.aliases.manutencao)) {
     if (estaEm(periodicidade, MAPA_PREVISAO.manutencao.periodicidadeVoo)) return { bloco: 'quando_voce_voa', revisar }
@@ -319,7 +341,11 @@ export function construirPrevisao(input: {
       id: String(linha.id ?? ''),
       data_emissao: diaValido(linha.data_emissao),
       descricao: linha.descricao_despesa == null ? null : String(linha.descricao_despesa),
+      // Categoria sempre presente no item: resolvida por ID, nome avulso ou
+      // subcategoria — para o front nunca cair em "Sem categoria" à toa.
+      categoria: categoriaDaLinha(linha) || valoresSubcategoria(linha)[0] || null,
       subcategoria: valoresSubcategoria(linha).length === 1 ? valoresSubcategoria(linha)[0] : null,
+      subcategorias: valoresSubcategoria(linha),
       valor_cotista_centavos: centavos(linha.valor_rateado_centavos),
       total_aeronave_centavos: centavos(linha.valor_total_centavos),
       data_vencimento: grupo ? dataPorGrupo.get(grupo.chave) || null : diaValido(linha.data_vencimento),

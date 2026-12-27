@@ -515,8 +515,11 @@ portalRoutes.get('/api/portal/financeiro/previsao', async c => {
     const catId=cols.has('categoria_id')?'r.categoria_id':"NULL"
     const catName=cols.has('categoria_nome')?'r.categoria_nome':'NULL'
     const idPreenchido=`NULLIF(TRIM(COALESCE(${catId},'')),'') IS NOT NULL`
+    // ID presente resolve pelo cadastro; se o ID não apontar para categoria
+    // conhecida, usa o nome avulso (categoria_nome) em vez de '' — assim a
+    // despesa não perde a categoria por uma referência quebrada.
     const resolved=categoriaCols.has('id')&&categoriaCols.has('nome')
-      ? `CASE WHEN ${idPreenchido} THEN COALESCE((SELECT cm.nome FROM categoria_movimentacao_cliente cm WHERE cm.id=${catId} LIMIT 1),'') ELSE COALESCE(${catName},'') END`
+      ? `CASE WHEN ${idPreenchido} THEN COALESCE(NULLIF(TRIM((SELECT cm.nome FROM categoria_movimentacao_cliente cm WHERE cm.id=${catId} LIMIT 1)),''), COALESCE(${catName},'')) ELSE COALESCE(${catName},'') END`
       : `CASE WHEN ${idPreenchido} THEN '' ELSE COALESCE(${catName},'') END`
     const anoAtual=new Date().getFullYear(), inicio=Math.min(ano,anoAtual-1), fim=Math.max(ano,anoAtual)
     const result=await db.prepare(`SELECT ${select}, ${resolved} AS categoria_resolvida FROM ${table} r WHERE r.aeronave_id=?1 AND ${owner} AND TRIM(COALESCE(r.data_emissao,''))<>'' AND substr(r.data_emissao,1,4)>=?3 AND substr(r.data_emissao,1,4)<=?4 AND UPPER(TRIM(COALESCE(${cols.has('status')?'r.status':"''"},''))) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')`).bind(aeronaveId,ownerId,String(inicio),String(fim)).all<Record<string,unknown>>()
