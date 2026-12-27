@@ -1,7 +1,9 @@
 import { parcelasDoRateio } from '../financeiro/baixasRateio'
 import { Hono, Context } from "hono"
 import { carregarCustosPortal, mesesAte, premissasHistoricasPortal, calcularCamadasPortal } from "../financeiro/portalCustos"
-import { construirPrevisao } from "../financeiro/portalPrevisao"
+import { anoReferenciaPrevisao, construirPrevisao } from "../financeiro/portalPrevisao"
+import { montarRelatorioGeral, type CustoBruto, type VooMes } from "../financeiro/relatorioGeralCotista"
+import { buildLancamentoSemRateioPredicate } from "../financeiro/cotistaDashboard"
 import { checkRateLimit, clientIp } from "../lib/cache"
 import { normalizarHorarioAgendamento } from "../lib/schedule"
 import { buscarReservaDuplicada, RESERVA_DUPLICADA_SQL, respostaReservaDuplicada, type ReservaDuplicadaParametros } from "../lib/reservaDuplicada"
@@ -553,9 +555,83 @@ portalRoutes.get('/api/portal/financeiro/previsao', async c => {
     const vr=await db.prepare('SELECT id,categoria,descricao,data_vencimento FROM aeronave_vencimentos WHERE aeronave_id=?1').bind(aeronaveId).all<Record<string,unknown>>()
     vencimentos=vr.results||[]
   }
+  // Totais da aeronave inteira no ano de referência, montados com as mesmas
+  // fontes do "Resumo Geral" (dashboardCotistaRoutes /cotista/relatorio-geral):
+  // rateios de todas as cotas agrupados sem duplicar, lançamentos sem rateio,
+  // rateio holding e movimentos holding sem rateio. Só agregados saem daqui —
+  // nenhuma linha ou valor individual de outro cotista é exposto.
+  let resumoGeralAeronave:{ total_centavos:number|null; custo_hora_centavos:number|null; media_mensal_centavos:number|null; h_ttl:number|null }|null=null
+  let horasAeronaveAno:number|null=null
+  let referenciaPrevisao:{ ano:number; parcial:boolean; meses_fechados:number }|null=null
+  try {
+    const hojeIso=new Date().toISOString().slice(0,10)
+    const schemas=await Promise.all(['rateio_despesas','rateio_hold','lancamentos','movimentos_holding','lancamentos_diario_bordo','abastecimentos'].map(t=>schema(t)))
+    const [colsRateio,colsRateioHold,colsLanc,colsMovHold,colsDiario,colsAbast]=schemas
+    const schemaMapa=new Map<string,Set<string>>([['lancamentos',colsLanc],['rateio_despesas',colsRateio]])
+    const anosMovimento=new Set<number>()
+    // Anos com movimento da aeronave inteira (só meses): decide o ano de
+    // referência — último ano fechado; ano em andamento parcial quando já
+    // houver meses fechados com movimento.
+    const somarAno=(linhas:Record<string,unknown>[]|undefined)=>{
+      for(const l of linhas||[]){ const m=String(l.mes??'').slice(0,7); const y=Number(m.slice(0,4)); if(/^\d{4}-\d{2}$/.test(m)&&Number.isInteger(y)) anosMovimento.add(y) }
+    }
+    const naoCanc=(temStatus:boolean,alias:string)=>temStatus?`UPPER(COALESCE(${alias}.status,''))<>'CANCELADO'`:'1=1'
+    if(colsRateio.has('aeronave_id')&&colsRateio.has('data_emissao')&&colsRateio.has('valor_rateado_centavos')){
+      somarAno((await db.prepare(`SELECT DISTINCT substr(data_emissao,1,7) AS mes FROM rateio_despesas WHERE aeronave_id=?1 AND ${naoCanc(colsRateio.has('status'),'rateio_despesas')}`).bind(aeronaveId).all<Record<string,unknown>>()).results)
+    }
+    if(colsRateioHold.has('aeronave_id')&&colsRateioHold.has('data_emissao')){
+      somarAno((await db.prepare(`SELECT DISTINCT substr(data_emissao,1,7) AS mes FROM rateio_hold WHERE aeronave_id=?1 AND ${naoCanc(colsRateioHold.has('status'),'rateio_hold')}`).bind(aeronaveId).all<Record<string,unknown>>()).results)
+    }
+    if(colsDiario.has('aeronave_id')&&colsDiario.has('data_registro')&&colsDiario.has('tempo_total')){
+      somarAno((await db.prepare(`SELECT DISTINCT substr(data_registro,1,7) AS mes FROM lancamentos_diario_bordo WHERE aeronave_id=?1`).bind(aeronaveId).all<Record<string,unknown>>()).results)
+    }
+    const referencia=anoReferenciaPrevisao(hojeIso,anosMovimento)
+    referenciaPrevisao=referencia
+    const inicioAno=`${referencia.ano}-01-01`, fimAno=`${referencia.ano}-12-31`
+    const custos:CustoBruto[]=[]
+    if(colsRateio.has('aeronave_id')&&colsRateio.has('data_emissao')&&colsRateio.has('valor_rateado_centavos')&&colsRateio.has('lancamento_id')){
+      const sel=(col:string,alias:string)=>colsRateio.has(col)?`MIN(r.${col}) AS ${alias}`:`NULL AS ${alias}`
+      const rr=await db.prepare(`SELECT MIN(r.data_emissao) AS data, ${sel('categoria_nome','categoria')}, ${sel('tipo_rateio','tipo_rateio')}, ${sel('periodicidade','periodicidade')}, ${sel('descricao_despesa','descricao')}, SUM(r.valor_rateado_centavos) AS rateado FROM rateio_despesas r WHERE r.aeronave_id=?1 AND ${naoCanc(colsRateio.has('status'),'r')} AND date(r.data_emissao)>=date(?2) AND date(r.data_emissao)<=date(?3) GROUP BY COALESCE(r.lancamento_id,r.id)`).bind(aeronaveId,inicioAno,fimAno).all<Record<string,unknown>>()
+      for(const r of rr.results||[]) custos.push({data:String(r.data??''),categoria:r.categoria as string|null,tipo_rateio:r.tipo_rateio as string|null,periodicidade:r.periodicidade as string|null,descricao:r.descricao as string|null,valor_centavos:Number(r.rateado)||0})
+    }
+    if(colsLanc.has('aeronave_id')&&colsLanc.has('data_emissao')&&colsLanc.has('valor_centavos')&&colsLanc.has('fluxo')&&colsRateio.has('id')){
+      const predicado=buildLancamentoSemRateioPredicate(schemaMapa)
+      const excluiEmprestado=colsAbast.has('voo_emprestado')&&colsLanc.has('abastecimentos_id')?" AND NOT EXISTS (SELECT 1 FROM abastecimentos ab WHERE ab.id=l.abastecimentos_id AND ab.voo_emprestado=1)":''
+      const ll=await db.prepare(`SELECT l.data_emissao AS data, ${colsLanc.has('categoria_nome')?'l.categoria_nome':'NULL'} AS categoria, ${colsLanc.has('grupo_categoria')?'l.grupo_categoria':'NULL'} AS grupo, ${colsLanc.has('periodicidade')?'l.periodicidade':'NULL'} AS periodicidade, ${colsLanc.has('descricao')?'l.descricao':'NULL'} AS descricao, l.valor_centavos FROM lancamentos l WHERE l.aeronave_id=?1 AND UPPER(COALESCE(l.fluxo,''))='SAIDA' AND ${naoCanc(colsLanc.has('status'),'l')} AND date(l.data_emissao)>=date(?2) AND date(l.data_emissao)<=date(?3) AND ${predicado}${excluiEmprestado}`).bind(aeronaveId,inicioAno,fimAno).all<Record<string,unknown>>()
+      for(const r of ll.results||[]) custos.push({data:String(r.data??''),categoria:r.categoria as string|null,grupo:r.grupo as string|null,periodicidade:r.periodicidade as string|null,descricao:r.descricao as string|null,valor_centavos:Number(r.valor_centavos)||0})
+    }
+    const holdingColumn=colsRateioHold.has('movimento_id')?'movimento_id':'movimento_holding_id'
+    if(colsRateioHold.has('aeronave_id')&&colsRateioHold.has('data_emissao')&&colsRateioHold.has('valor_rateado_centavos')&&colsRateioHold.has(holdingColumn)){
+      const sel=(col:string,alias:string)=>colsRateioHold.has(col)?`MIN(r.${col}) AS ${alias}`:`NULL AS ${alias}`
+      const rr=await db.prepare(`SELECT MIN(r.data_emissao) AS data, ${sel('categoria_nome','categoria')}, ${sel('tipo_rateio','tipo_rateio')}, ${sel('periodicidade','periodicidade')}, ${sel('descricao_despesa','descricao')}, SUM(r.valor_rateado_centavos) AS rateado FROM rateio_hold r WHERE r.aeronave_id=?1 AND ${naoCanc(colsRateioHold.has('status'),'r')} AND date(r.data_emissao)>=date(?2) AND date(r.data_emissao)<=date(?3) GROUP BY COALESCE(r.${holdingColumn},r.id)`).bind(aeronaveId,inicioAno,fimAno).all<Record<string,unknown>>()
+      for(const r of rr.results||[]) custos.push({data:String(r.data??''),categoria:r.categoria as string|null,tipo_rateio:r.tipo_rateio as string|null,periodicidade:r.periodicidade as string|null,descricao:r.descricao as string|null,valor_centavos:Number(r.rateado)||0})
+    }
+    if(colsMovHold.has('aeronave_id')&&colsMovHold.has('data_emissao')&&colsMovHold.has('valor_centavos')&&colsRateioHold.has(holdingColumn)){
+      const mm=await db.prepare(`SELECT mh.data_emissao AS data, ${colsMovHold.has('categoria_nome')?'mh.categoria_nome':'NULL'} AS categoria, ${colsMovHold.has('grupo_categoria')?'mh.grupo_categoria':'NULL'} AS grupo, ${colsMovHold.has('periodicidade')?'mh.periodicidade':'NULL'} AS periodicidade, ${colsMovHold.has('descricao')?'mh.descricao':'NULL'} AS descricao, mh.valor_centavos FROM movimentos_holding mh WHERE mh.aeronave_id=?1 AND ${colsMovHold.has('tipo_caixa')?"mh.tipo_caixa='HOLD' AND":""} UPPER(COALESCE(${colsMovHold.has('fluxo')?'mh.fluxo':"''"},''))='SAIDA' AND ${naoCanc(colsMovHold.has('status'),'mh')} AND date(mh.data_emissao)>=date(?2) AND date(mh.data_emissao)<=date(?3) AND NOT EXISTS (SELECT 1 FROM rateio_hold rh WHERE rh.${holdingColumn}=mh.id AND ${naoCanc(colsRateioHold.has('status'),'rh')})`).bind(aeronaveId,inicioAno,fimAno).all<Record<string,unknown>>()
+      for(const r of mm.results||[]) custos.push({data:String(r.data??''),categoria:r.categoria as string|null,grupo:r.grupo as string|null,periodicidade:r.periodicidade as string|null,descricao:r.descricao as string|null,valor_centavos:Number(r.valor_centavos)||0})
+    }
+    let voos:VooMes[]=[]
+    if(colsDiario.has('aeronave_id')&&colsDiario.has('data_registro')&&colsDiario.has('tempo_total')){
+      const vv=await db.prepare(`SELECT substr(data_registro,1,7) AS mes, COALESCE(SUM(${colsDiario.has('tempo_voo')?'tempo_voo':'0'}),0) AS h_voo, COALESCE(SUM(tempo_total),0) AS h_ttl, COALESCE(SUM(${colsDiario.has('pousos_total')?'pousos_total':'0'}),0) AS pousos, COALESCE(SUM(${colsDiario.has('distancia_nm')?'distancia_nm':'0'}),0) AS distancia_nm, COALESCE(SUM(${colsDiario.has('litros_combustivel_abastecido')?'litros_combustivel_abastecido':'0'}),0) AS litros, COUNT(DISTINCT date(data_registro)) AS dias_voo FROM lancamentos_diario_bordo WHERE aeronave_id=?1 AND date(data_registro)>=date(?2) AND date(data_registro)<=date(?3) GROUP BY substr(data_registro,1,7)`).bind(aeronaveId,inicioAno,fimAno).all<Record<string,unknown>>()
+      voos=(vv.results||[]).map(r=>({mes:String(r.mes??''),h_voo:Number(r.h_voo)||0,h_ttl:Number(r.h_ttl)||0,pousos:Number(r.pousos)||0,distancia_nm:Number(r.distancia_nm)||0,litros:Number(r.litros)||0,dias_voo:Number(r.dias_voo)||0}))
+    }
+    horasAeronaveAno=voos.reduce((s,v)=>s+(Number(v.h_ttl)||0),0)||null
+    let nCotas=1
+    try { const cc=await db.prepare('SELECT COUNT(*) AS n FROM cotista_aeronave WHERE aeronave_id=?1').bind(aeronaveId).first<{n:number}>(); nCotas=Math.max(1,Number(cc?.n||1)) } catch { nCotas=1 }
+    const relatorio=montarRelatorioGeral(custos,voos,referencia.ano,nCotas)
+    const totalAeronave=Number(relatorio.total.total)||0
+    const hTtl=Number(relatorio.total.operacional.h_ttl)||0
+    resumoGeralAeronave={
+      total_centavos:custos.length||hTtl>0?totalAeronave:null,
+      custo_hora_centavos:hTtl>0?Math.round(totalAeronave/hTtl):null,
+      media_mensal_centavos:referencia.meses_fechados>0?Math.round(totalAeronave/referencia.meses_fechados):null,
+      h_ttl:hTtl>0?hTtl:null,
+    }
+    if(horasAeronaveAno===null&&hTtl>0) horasAeronaveAno=hTtl
+  } catch { resumoGeralAeronave=null; horasAeronaveAno=null }
   let horas:number|null=null
   try { const ref=new Date().toISOString().slice(0,7); const custo=await carregarCustosPortal(db,aeronaveId,vinculo.cotista_id,user.cliente_id,user.socio_id,mesesAte(ref,13).slice(0,12),12); const m=custo.resposta.resumo.cotista.minutos_operacionais; horas=m>0?m/60:null } catch { horas=null }
-  const result=construirPrevisao({aeronaveId,ano,despesas:rows,vencimentos,horasCotista:horas})
+  const result=construirPrevisao({aeronaveId,ano,despesas:rows,vencimentos,horasCotista:horas,horasAeronaveAno,resumoGeralAeronave,referencia:referenciaPrevisao})
   return c.json(result)
 })
 

@@ -191,13 +191,6 @@ function mesDaLinha(linha: Row) {
   const data = diaValido(linha.data_emissao)
   return data ? data.slice(0, 7) : null
 }
-function mesesCompletosAnteriores(hoje: string, quantidade: number) {
-  const [ano, mes] = hoje.slice(0, 7).split('-').map(Number)
-  return Array.from({ length: quantidade }, (_, index) => {
-    const data = new Date(Date.UTC(ano, mes - 1 - (index + 1), 1))
-    return `${data.getUTCFullYear()}-${String(data.getUTCMonth() + 1).padStart(2, '0')}`
-  }).reverse()
-}
 function mesesPeriodicidade(valor: unknown): number | null {
   const periodicidade = normalizarPrevisao(valor)
   const mapa: Record<string, number> = { MENSAL: 1, BIMESTRAL: 2, TRIMESTRAL: 3, SEMESTRAL: 6, ANUAL: 12 }
@@ -300,27 +293,63 @@ function ultimoValorGrupo(despesas: Row[]) {
   return { valor_cotista_centavos: valor, comprovantes }
 }
 
+/**
+ * Ano de referência do planejamento (mesma base do Resumo Geral da aeronave):
+ * o último ano fechado. Se o ano em andamento já tiver meses fechados com
+ * movimento, ele é usado como ano parcial (dividido pelos meses fechados,
+ * com aviso). Mês corrente nunca entra.
+ */
+export function anoReferenciaPrevisao(hoje: string, anosComMovimento: ReadonlySet<number>) {
+  const anoAtual = Number(hoje.slice(0, 4))
+  const mesAtual = Number(hoje.slice(5, 7))
+  const mesesFechadosAnoAtual = mesAtual - 1
+  if (mesesFechadosAnoAtual > 0 && anosComMovimento.has(anoAtual)) {
+    return { ano: anoAtual, parcial: true, meses_fechados: mesesFechadosAnoAtual }
+  }
+  return { ano: anoAtual - 1, parcial: false, meses_fechados: 12 }
+}
+
 export function construirPrevisao(input: {
   aeronaveId: string
   ano: number
   despesas: Row[]
   vencimentos?: Row[]
   horasCotista?: number | null
+  /** H TTL da aeronave no ano de referência (Σ tempo_total do diário de bordo). */
+  horasAeronaveAno?: number | null
+  /** Total anual da aeronave segundo o Resumo Geral (para conferência). */
+  resumoGeralAeronave?: { total_centavos?: number | null; custo_hora_centavos?: number | null; media_mensal_centavos?: number | null; h_ttl?: number | null } | null
+  /** Ano de referência já decidido pela rota a partir do movimento da aeronave inteira. */
+  referencia?: { ano: number; parcial: boolean; meses_fechados: number } | null
   atual?: string
 }) {
   const hoje = hojeValido(input.atual)
   const inicioJanela = hoje
   const fimJanela = adicionarMeses(hoje, 12)
-  const mesesHistoricos = mesesCompletosAnteriores(hoje, 12)
+  const elegiveisTodas = input.despesas.filter(linha => linhaElegivel(linha))
+  const anosComMovimento = new Set<number>()
+  for (const linha of elegiveisTodas) {
+    const mes = mesDaLinha(linha)
+    if (mes) anosComMovimento.add(Number(mes.slice(0, 4)))
+  }
+  const referencia = input.referencia && Number.isInteger(input.referencia.ano) && input.referencia.meses_fechados > 0
+    ? input.referencia
+    : anoReferenciaPrevisao(hoje, anosComMovimento)
+  const anoReferencia = referencia.ano
+  const mesesFechados = referencia.meses_fechados
+  const mesesAnoReferencia = Array.from({ length: 12 }, (_, i) => `${anoReferencia}-${String(i + 1).padStart(2, '0')}`)
+  const mesesHistoricos = mesesFechados >= 12
+    ? mesesAnoReferencia
+    : mesesAnoReferencia.slice(0, mesesFechados)
   const chaves: BlocoPrevisao[] = ['todo_mes', 'renovacoes', 'quando_voce_voa', 'eventuais']
   const blocos = Object.fromEntries(chaves.map(chave => [chave, {
     total_cotista_centavos: null as number | null,
     total_aeronave_centavos: null as number | null,
     despesas: [] as Row[],
   }])) as Record<BlocoPrevisao, { total_cotista_centavos: number | null; total_aeronave_centavos: number | null; despesas: Row[] }>
-  const elegiveis = input.despesas.filter(linha => linhaElegivel(linha))
-  // Janela rolante dos últimos 12 meses completos anteriores à referência:
-  // independe do ano civil, por isso a virada de ano nunca esvazia a tela.
+  const elegiveis = elegiveisTodas
+  // Linhas do ano de referência (fechado ou parcial até o último mês fechado):
+  // é a mesma base de cálculo do Resumo Geral da aeronave.
   const mesesJanela = new Set(mesesHistoricos)
   const linhasAno = elegiveis.filter(linha => {
     const mes = mesDaLinha(linha)
@@ -402,38 +431,56 @@ export function construirPrevisao(input: {
       }
     })
 
-  // Média dos últimos 3 meses completos do calendário (mês sem gasto conta
-  // como zero); sem nenhum gasto mensal nesses 3 meses, não há base.
-  const tresMeses = mesesHistoricos.slice(-3)
-  const observacoesMensais = tresMeses.flatMap(mes => {
-    const despesasMes = elegiveis.filter(linha => classificarPrevisao(linha).bloco === 'todo_mes' && mesDaLinha(linha) === mes)
-    if (!despesasMes.length) return [{ mes, total: 0 }]
-    const total = somarValores(despesasMes, 'valor_rateado_centavos')
-    return total === null ? [] : [{ mes, total }]
-  })
-  const mesesBase = observacoesMensais.slice(-3)
-  const somaTresMeses = mesesBase.reduce((soma, item) => soma + item.total, 0)
-  const mediaTodoMes = mesesBase.length === 3 && somaTresMeses > 0
-    ? Math.round(somaTresMeses / 3)
+  // Médias do Resumo Geral: total do ano de referência ÷ meses fechados.
+  // A classificação em blocos é a da previsão; os totais da aeronave por
+  // bloco saem de valor_total sem duplicar (mesma despesa em vários cotistas).
+  const divisorMeses = mesesFechados > 0 ? mesesFechados : null
+  const mediaDoBloco = (chave: BlocoPrevisao) => {
+    const total = blocos[chave].total_cotista_centavos
+    return total !== null && divisorMeses !== null && divisorMeses > 0
+      ? Math.round(total / divisorMeses)
+      : null
+  }
+  const mediaTodoMes = mediaDoBloco('todo_mes')
+  const renovacoesAnuais = blocos.renovacoes.total_cotista_centavos ?? 0
+  const renovacoesMensal = divisorMeses !== null && divisorMeses > 0
+    ? Math.round(renovacoesAnuais / divisorMeses)
     : null
 
-  const renovacoes12Meses = elegiveis.filter(linha => {
-    const mes = mesDaLinha(linha)
-    return classificarPrevisao(linha).bloco === 'renovacoes' && mes !== null && mesesHistoricos.includes(mes)
-  })
-  // Sem renovação nos últimos 12 meses completos, o componente vale zero
-  // (com aviso explícito), em vez de esvaziar a reserva mensal.
-  let renovacoesAnuais: number | null = 0
-  if (renovacoes12Meses.length) renovacoesAnuais = somarValores(renovacoes12Meses, 'valor_rateado_centavos')
-
-  const despesasVoo12Meses = elegiveis.filter(linha => {
-    const mes = mesDaLinha(linha)
-    return classificarPrevisao(linha).bloco === 'quando_voce_voa' && mes !== null && mesesHistoricos.includes(mes)
-  })
-  const totalVooCotista = somarValores(despesasVoo12Meses, 'valor_rateado_centavos')
+  const despesasVooAno = linhasAno.filter(linha => classificarPrevisao(linha).bloco === 'quando_voce_voa')
+  const totalVooCotista = somarValores(despesasVooAno, 'valor_rateado_centavos')
+  const totalVooAeronave = somarTotalAeronaveSemDuplicar(despesasVooAno)
   const horasCotista = horas(input.horasCotista)
+  const horasAeronaveAno = horas(input.horasAeronaveAno)
+  // Total da aeronave do Resumo Geral (rateios de todas as cotas + lançamentos
+  // sem rateio): é o total que bate com o quadro. Sem ele (uso interno/testes),
+  // cai para a soma deduplicada de valor_total das linhas da cota.
+  const resumoTotalAeronave = input.resumoGeralAeronave
+    ? centavos(input.resumoGeralAeronave.total_centavos)
+    : null
+  // Custo por hora da aeronave: total anual do Resumo Geral ÷ H TTL da
+  // aeronave no ano (mesma conta do custo/hora do quadro). O custo/hora da
+  // cota usa o rateado do cotista ÷ horas operacionais atribuídas ao cotista.
+  const custoHoraAeronave = resumoTotalAeronave !== null && horasAeronaveAno !== null && horasAeronaveAno > 0
+    ? Math.round(resumoTotalAeronave / horasAeronaveAno)
+    : totalVooAeronave !== null && horasAeronaveAno !== null && horasAeronaveAno > 0
+      ? Math.round(totalVooAeronave / horasAeronaveAno)
+      : null
   const custoHora = totalVooCotista !== null && horasCotista !== null && horasCotista > 0
     ? Math.round(totalVooCotista / horasCotista)
+    : null
+
+  // Totais do ano de referência: aeronave (o que bate com o Resumo Geral) e
+  // cota do cotista (pelos rateios lançados), lado a lado.
+  const totaisAno = {
+    aeronave_centavos: resumoTotalAeronave ?? somarTotalAeronaveSemDuplicar(linhasAno),
+    cotista_centavos: somarValores(linhasAno, 'valor_rateado_centavos'),
+  }
+  const mediaMensalAeronave = totaisAno.aeronave_centavos !== null && divisorMeses !== null && divisorMeses > 0
+    ? Math.round(totaisAno.aeronave_centavos / divisorMeses)
+    : null
+  const mediaMensalCotista = totaisAno.cotista_centavos !== null && divisorMeses !== null && divisorMeses > 0
+    ? Math.round(totaisAno.cotista_centavos / divisorMeses)
     : null
 
   const proximosVencimentos: Row[] = vencimentosValidos.map(vencimento => {
@@ -471,21 +518,34 @@ export function construirPrevisao(input: {
       return data !== null && data >= inicioJanela && data <= fimJanela
     })
     .sort((a, b) => String(a.data_vencimento).localeCompare(String(b.data_vencimento)))
-  const renovacoesMensuradas = renovacoesAnuais
-  const reservaMensal = mediaTodoMes !== null && renovacoesMensuradas !== null
-    ? mediaTodoMes + Math.round(renovacoesMensuradas / 12)
+  // Reserva mensal da cota: média mensal do cotista (todo mês + renovações
+  // rateadas pelo divisor de meses fechados).
+  const reservaMensal = mediaTodoMes !== null && renovacoesMensal !== null
+    ? mediaTodoMes + renovacoesMensal
     : null
   const avisos: string[] = []
+  if (referencia.parcial) {
+    avisos.push(`Ano de ${anoReferencia} em andamento: valores divididos por ${mesesFechados} meses fechados.`)
+  }
   if (mediaTodoMes !== null && renovacoesAnuais === 0) {
-    avisos.push('Sem renovações registradas nos últimos 12 meses: a estimativa considera R$ 0 para renovações.')
+    avisos.push(`Sem renovações registradas em ${anoReferencia}: a estimativa considera R$ 0 para renovações.`)
   }
   if (mediaTodoMes === null) {
-    avisos.push('Sem despesas mensais nos últimos 3 meses completos: estimativa mensal indisponível.')
+    avisos.push(`Sem despesas mensais em ${anoReferencia}: estimativa mensal indisponível.`)
   }
 
   return {
     aeronave_id: input.aeronaveId,
-    ano: input.ano,
+    ano: anoReferencia,
+    ano_referencia: anoReferencia,
+    ano_parcial: referencia.parcial,
+    meses_fechados: mesesFechados,
+    resumo_geral_aeronave: input.resumoGeralAeronave ? {
+      total_centavos: totaisAno.aeronave_centavos,
+      custo_hora_centavos: custoHoraAeronave,
+      media_mensal_centavos: mediaMensalAeronave,
+      h_ttl: horasAeronaveAno,
+    } : null,
     periodo_base: {
       inicio: mesesHistoricos[0] ?? null,
       fim: mesesHistoricos[mesesHistoricos.length - 1] ?? null,
@@ -493,11 +553,22 @@ export function construirPrevisao(input: {
     },
     avisos,
     reserva_mensal_sugerida_centavos: reservaMensal,
+    totais_ano: {
+      aeronave_centavos: totaisAno.aeronave_centavos,
+      cotista_centavos: totaisAno.cotista_centavos,
+      media_mensal_aeronave_centavos: mediaMensalAeronave,
+      media_mensal_cotista_centavos: mediaMensalCotista,
+      h_ttl_aeronave: horasAeronaveAno,
+      horas_cotista: horasCotista,
+    },
     componentes: {
       media_todo_mes_centavos: mediaTodoMes,
       renovacoes_anuais_centavos: renovacoesAnuais,
+      renovacoes_mensal_centavos: renovacoesMensal,
       custo_hora_centavos: custoHora,
+      custo_hora_aeronave_centavos: custoHoraAeronave,
       horas_cotista_12m: horasCotista,
+      horas_aeronave_ano: horasAeronaveAno,
     },
     blocos,
     proximos_vencimentos: vencimentosNaJanela,

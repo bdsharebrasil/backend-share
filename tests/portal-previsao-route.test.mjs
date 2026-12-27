@@ -14,6 +14,15 @@ const emissaoAtual = (() => {
   const data = new Date(Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth() - 2, 10))
   return data.toISOString().slice(0, 10)
 })()
+// Emissão no ano de referência do Resumo Geral: se o ano atual já tem meses
+// fechados com movimento, é parcial (ano atual); em janeiro, é o ano anterior.
+const emissaoAnoReferencia = (() => {
+  const agora = new Date()
+  const mes = agora.getUTCMonth() // 0 = janeiro → ano anterior fechado
+  const ano = mes === 0 ? agora.getUTCFullYear() - 1 : agora.getUTCFullYear()
+  const mesRef = mes === 0 ? 11 : Math.max(0, mes - 1) // dezembro ou último mês fechado
+  return `${ano}-${String(mesRef + 1).padStart(2, '0')}-10`
+})()
 const vencimentoProximo = (() => {
   const agora = new Date()
   const data = new Date(Date.UTC(agora.getUTCFullYear(), agora.getUTCMonth() + 6, 28))
@@ -120,10 +129,10 @@ test('rota autorizada usa rateio_hold da holding, associa vencimento e agrega o 
   try {
     sqlite.prepare(`INSERT INTO rateio_hold
       (id,movimento_id,aeronave_id,socio_id,data_emissao,categoria_id,categoria_nome,periodicidade,status,valor_total_centavos,valor_rateado_centavos,descricao_despesa,url_recibo)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('despesa-holding', 'mov-holding', aeronave, 'socio-a', emissaoAtual, 'cat-assinatura', 'ASSINATURAS', 'ANUAL', 'PAGO', 20000, 12000, 'Assinatura Garmin anual', 'https://docs.example/holding.pdf')
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run('despesa-holding', 'mov-holding', aeronave, 'socio-a', emissaoAnoReferencia, 'cat-assinatura', 'ASSINATURAS', 'ANUAL', 'PAGO', 20000, 12000, 'Assinatura Garmin anual', 'https://docs.example/holding.pdf')
     sqlite.prepare(`INSERT INTO rateio_hold
       (id,movimento_id,aeronave_id,socio_id,data_emissao,categoria_id,categoria_nome,periodicidade,status,valor_total_centavos,valor_rateado_centavos,descricao_despesa)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run('despesa-outro-socio', 'mov-holding', aeronave, 'socio-b', emissaoAtual, 'cat-assinatura', 'ASSINATURAS', 'ANUAL', 'PAGO', 20000, 8000, 'Dado privado de outro sócio')
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run('despesa-outro-socio', 'mov-holding', aeronave, 'socio-b', emissaoAnoReferencia, 'cat-assinatura', 'ASSINATURAS', 'ANUAL', 'PAGO', 20000, 8000, 'Dado privado de outro sócio')
     sqlite.prepare('INSERT INTO aeronave_vencimentos VALUES (?,?,?,?,?,?)').run(aeronave, 'venc-garmin', 'GARMIN', 'Assinatura Garmin anual', vencimentoProximo, null)
 
     const response = await chamar(db, 'user-holding', 'holding')
@@ -139,18 +148,23 @@ test('rota autorizada usa rateio_hold da holding, associa vencimento e agrega o 
     // Valor estimado: última emissão da cota (12000), somando parcelas.
     assert.equal(payload.proximos_vencimentos[0].valor_cotista_centavos, 12000)
     assert.equal(payload.proximos_vencimentos[0].valor_estimado, true)
+    // Resumo Geral da aeronave: total 20000 (12000 + 8000 somados na API),
+    // sem expor a linha do outro sócio.
+    assert.equal(payload.totais_ano.aeronave_centavos, 20000)
+    assert.equal(payload.totais_ano.cotista_centavos, 12000)
+    assert.equal(payload.resumo_geral_aeronave.total_centavos, 20000)
     assert.doesNotMatch(JSON.stringify(payload), /despesa-outro-socio|Dado privado de outro sócio/)
   } finally {
     sqlite.close()
   }
 })
 
-test('virada de ano: histórico de dezembro do ano anterior aparece na janela', async () => {
+test('virada de ano: dezembro do ano anterior fechado entra no ano de referência', async () => {
   const { sqlite, db } = banco()
   try {
-    // Dezembro mais recente já concluído: em janeiro é o do ano anterior;
-    // nos demais meses, o dezembro do ano anterior continua na janela de
-    // 12 meses completos até dezembro seguinte.
+    // Dezembro do ano anterior: ano fechado quando estamos em janeiro; nos
+    // demais meses o ano atual é parcial e dezembro anterior fica fora dos
+    // blocos — mas o histórico deve cobrir o ano de referência decidido pela API.
     const dezembroRecente = `${new Date().getUTCFullYear() - 1}-12-10`
     sqlite.prepare(`INSERT INTO rateio_despesas
       (id,lancamento_id,aeronave_id,cotista_id,data_emissao,categoria_id,categoria_nome,periodicidade,status,valor_total_centavos,valor_rateado_centavos,descricao_despesa)
@@ -159,11 +173,24 @@ test('virada de ano: histórico de dezembro do ano anterior aparece na janela', 
     const response = await chamar(db, 'user-cliente', 'cliente', aeronave, anoAtual + 1)
     assert.equal(response.status, 200)
     const payload = await response.json()
-    assert.equal(payload.historico_mensal.length, 12)
-    const linhaDezembro = payload.historico_mensal.find(item => item.mes === dezembroRecente.slice(0, 7))
-    assert.ok(linhaDezembro, 'dezembro deve estar na janela rolante')
-    assert.equal(linhaDezembro.valor_cotista_centavos, 6000)
-    assert.equal(payload.blocos.todo_mes.total_cotista_centavos, 6000)
+    const mesAtual = new Date().getUTCMonth() // 0 = janeiro
+    if (mesAtual === 0) {
+      // Janeiro: ano de referência = ano anterior fechado (12 meses).
+      assert.equal(payload.ano_referencia, anoAtual - 1)
+      assert.equal(payload.ano_parcial, false)
+      assert.equal(payload.historico_mensal.length, 12)
+      const linhaDezembro = payload.historico_mensal.find(item => item.mes === dezembroRecente.slice(0, 7))
+      assert.ok(linhaDezembro, 'dezembro do ano fechado deve estar no histórico')
+      assert.equal(linhaDezembro.valor_cotista_centavos, 6000)
+      assert.equal(payload.blocos.todo_mes.total_cotista_centavos, 6000)
+      assert.equal(payload.totais_ano.cotista_centavos, 6000)
+      assert.equal(payload.totais_ano.aeronave_centavos, 10000)
+    } else {
+      // Ano atual parcial sem movimento no ano: cai para o ano anterior fechado.
+      assert.equal(payload.ano_referencia, anoAtual - 1)
+      assert.equal(payload.historico_mensal.length, 12)
+      assert.equal(payload.blocos.todo_mes.total_cotista_centavos, 6000)
+    }
   } finally {
     sqlite.close()
   }

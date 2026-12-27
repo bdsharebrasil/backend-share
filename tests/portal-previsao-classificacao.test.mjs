@@ -93,12 +93,12 @@ test('não classifica entradas/estornos e cada despesa elegível entra em um ún
   const listadas = Object.values(previsao.blocos).flatMap(bloco => bloco.despesas)
   assert.equal(listadas.length, 4)
   assert.equal(new Set(listadas.map(item => item.id)).size, 4)
-  // Janela rolante: jan/2026 é o último mês completo antes de fev/2026.
+  // Ano parcial 2026: só jan/2026 fechado entra no histórico.
   assert.equal(previsao.historico_mensal.at(-1).mes, '2026-01')
   assert.equal(previsao.historico_mensal.at(-1).valor_cotista_centavos, 400)
 })
 
-test('usa os últimos 12 meses completos e calcula médias e totais com os meses completos observados', () => {
+test('ano parcial: total do ano ÷ meses fechados e custo/hora pela H TTL', () => {
   const despesas = [
     linha('CONTABILIDADE', { id: 'mensal-mar', data_emissao: '2026-03-04', valor_rateado_centavos: 1000, valor_total_centavos: 4000 }),
     linha('CONTABILIDADE', { id: 'mensal-mai', data_emissao: '2026-05-04', valor_rateado_centavos: 2000, valor_total_centavos: 5000 }),
@@ -108,18 +108,32 @@ test('usa os últimos 12 meses completos e calcula médias e totais com os meses
     linha('COMBUSTÍVEIS', { id: 'combustivel', data_emissao: '2026-04-10', valor_rateado_centavos: 500, valor_total_centavos: 2000 }),
   ]
   const previsao = construirPrevisao({
-    aeronaveId: 'air', ano: 2026, despesas, horasCotista: 4, atual: '2026-06-15',
+    aeronaveId: 'air', ano: 2026, despesas, horasCotista: 4, horasAeronaveAno: 20, atual: '2026-06-15',
     vencimentos: [{ id: 'v-seguro', categoria: 'OUTRO', descricao: 'Seguro Cessna', data_vencimento: '2026-08-20' }],
   })
-  // Janela jul/2025..mai/2026: inclui dez/2025 (9000) nos mensais.
-  assert.equal(previsao.blocos.todo_mes.total_cotista_centavos, 12000)
-  assert.equal(previsao.blocos.todo_mes.despesas.length, 3)
-  assert.equal(previsao.blocos.renovacoes.total_cotista_centavos, 25000)
-  // Últimos 3 meses completos (mar/abri/mai): 1000 + 0 + 2000, dividido por 3.
-  assert.equal(previsao.componentes.media_todo_mes_centavos, 1000)
-  assert.equal(previsao.componentes.renovacoes_anuais_centavos, 25000)
-  assert.equal(previsao.reserva_mensal_sugerida_centavos, 3083)
+  // Ano de referência 2026 parcial (jan–mai fechados): 2025 fica fora dos blocos.
+  assert.equal(previsao.ano_referencia, 2026)
+  assert.equal(previsao.ano_parcial, true)
+  assert.equal(previsao.meses_fechados, 5)
+  assert.ok(previsao.avisos.some(aviso => /em andamento.*5 meses fechados/.test(aviso)))
+  assert.equal(previsao.blocos.todo_mes.total_cotista_centavos, 3000)
+  assert.equal(previsao.blocos.todo_mes.despesas.length, 2)
+  assert.equal(previsao.blocos.renovacoes.total_cotista_centavos, 13000)
+  // Média mensal = total do ano ÷ meses fechados (3000 ÷ 5).
+  assert.equal(previsao.componentes.media_todo_mes_centavos, 600)
+  assert.equal(previsao.componentes.renovacoes_anuais_centavos, 13000)
+  assert.equal(previsao.componentes.renovacoes_mensal_centavos, 2600)
+  assert.equal(previsao.reserva_mensal_sugerida_centavos, 3200)
   assert.equal(previsao.componentes.custo_hora_centavos, 125)
+  // Custo/hora da aeronave = total voo aeronave (2000) ÷ H TTL do ano (20).
+  assert.equal(previsao.componentes.custo_hora_aeronave_centavos, 100)
+  assert.equal(previsao.componentes.horas_aeronave_ano, 20)
+  // Totais do ano: cotista pelos rateios; aeronave por valor_total sem duplicar.
+  assert.equal(previsao.totais_ano.cotista_centavos, 16500)
+  assert.equal(previsao.totais_ano.aeronave_centavos, 76000)
+  assert.equal(previsao.totais_ano.media_mensal_cotista_centavos, 3300)
+  assert.equal(previsao.totais_ano.media_mensal_aeronave_centavos, 15200)
+  assert.equal(previsao.totais_ano.h_ttl_aeronave, 20)
   assert.equal(previsao.historico_mensal.find(item => item.mes === '2026-03').valor_cotista_centavos, 1000)
   assert.equal(previsao.historico_mensal.find(item => item.mes === '2026-04').valor_cotista_centavos, 13500)
   assert.equal(previsao.proximos_vencimentos.length, 1)
@@ -208,8 +222,12 @@ test('janeiro: em 15/01/2027 a janela é jan..dez/2026 e não fica vazia', () =>
     linha('COMBUSTÍVEIS', { id: 'comb-dez', data_emissao: '2026-12-10', valor_rateado_centavos: 1000 }),
   ]
   const previsao = construirPrevisao({
-    aeronaveId: 'air', ano: 2027, despesas, horasCotista: 10, atual: '2027-01-15',
+    aeronaveId: 'air', ano: 2027, despesas, horasCotista: 10, horasAeronaveAno: 100, atual: '2027-01-15',
   })
+  // Último ano fechado: 2026, divisor 12.
+  assert.equal(previsao.ano_referencia, 2026)
+  assert.equal(previsao.ano_parcial, false)
+  assert.equal(previsao.meses_fechados, 12)
   assert.equal(previsao.periodo_base.inicio, '2026-01')
   assert.equal(previsao.periodo_base.fim, '2026-12')
   assert.equal(previsao.historico_mensal.length, 12)
@@ -218,11 +236,18 @@ test('janeiro: em 15/01/2027 a janela é jan..dez/2026 e não fica vazia', () =>
   assert.equal(previsao.historico_mensal.find(item => item.mes === '2026-12').valor_cotista_centavos, 7000)
   assert.equal(previsao.blocos.todo_mes.total_cotista_centavos, 12000)
   assert.equal(previsao.blocos.todo_mes.despesas.length, 3)
-  // Média dos últimos 3 meses completos (out/nov/dez): (3000+3000+6000)/3.
-  assert.equal(previsao.componentes.media_todo_mes_centavos, 4000)
+  // Média mensal = total do ano ÷ 12 (12000 ÷ 12).
+  assert.equal(previsao.componentes.media_todo_mes_centavos, 1000)
   assert.equal(previsao.componentes.renovacoes_anuais_centavos, 12000)
-  assert.equal(previsao.reserva_mensal_sugerida_centavos, 5000)
+  assert.equal(previsao.componentes.renovacoes_mensal_centavos, 1000)
+  assert.equal(previsao.reserva_mensal_sugerida_centavos, 2000)
   assert.equal(previsao.componentes.custo_hora_centavos, 100)
+  // Custo/hora da aeronave = total voo aeronave (valor_total 200) ÷ H TTL 2026 (100).
+  assert.equal(previsao.componentes.custo_hora_aeronave_centavos, 2)
+  // valor_total default da linha() é 200 por despesa (6 despesas = 1200).
+  assert.equal(previsao.totais_ano.aeronave_centavos, 1200)
+  assert.equal(previsao.totais_ano.cotista_centavos, 25700)
+  assert.equal(previsao.totais_ano.media_mensal_cotista_centavos, 2142)
   assert.equal(previsao.blocos.eventuais.total_cotista_centavos, 700)
   assert.equal(previsao.blocos.eventuais.despesas.length, 1)
   assert.equal(previsao.proximos_vencimentos.length, 1)
@@ -231,7 +256,7 @@ test('janeiro: em 15/01/2027 a janela é jan..dez/2026 e não fica vazia', () =>
   assert.equal(previsao.proximos_vencimentos[0].valor_cotista_centavos, 12000)
 })
 
-test('sem renovação nos 12 meses completos, reserva conta zero e avisa', () => {
+test('sem renovação no ano de referência, reserva conta zero e avisa', () => {
   const despesas = [
     linha('CONTABILIDADE', { id: 'm-1', data_emissao: '2026-10-05', valor_rateado_centavos: 3000 }),
     linha('CONTABILIDADE', { id: 'm-2', data_emissao: '2026-11-05', valor_rateado_centavos: 3000 }),
@@ -240,9 +265,10 @@ test('sem renovação nos 12 meses completos, reserva conta zero e avisa', () =>
   const previsao = construirPrevisao({
     aeronaveId: 'air', ano: 2027, despesas, atual: '2027-01-15',
   })
-  assert.equal(previsao.componentes.media_todo_mes_centavos, 3000)
+  // Total do ano 9000 ÷ 12.
+  assert.equal(previsao.componentes.media_todo_mes_centavos, 750)
   assert.equal(previsao.componentes.renovacoes_anuais_centavos, 0)
-  assert.equal(previsao.reserva_mensal_sugerida_centavos, 3000)
+  assert.equal(previsao.reserva_mensal_sugerida_centavos, 750)
   assert.ok(previsao.avisos.some(aviso => /Sem renovações/.test(aviso)))
 })
 
