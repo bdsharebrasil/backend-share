@@ -191,6 +191,46 @@ test("dashboard Cotista filtra rateio_despesas por cotista_aeronave_id", () => {
   );
 });
 
+test("despesa legada de envios separados aparece como uma linha só com % e valor de cada cotista", () => {
+  const rows = consolidarRateiosLancamentos([
+    { id: "r-power-1", lancamento_id: "envio-1", origem_rateio: "rateio_despesas", participante_id: "cotista-1", participante_nome: "Cotista 1", percentual_uso: 33.33333333333333, valor_rateado_centavos: 15767, valor_total_centavos: 47300, valor_pago_real_centavos: 0, status: "EM_ABERTO", grupo_envio_legado: "4c54a8a5-dd27-4225-8c4e-5888442aa537" },
+    { id: "r-power-2", lancamento_id: "envio-2", origem_rateio: "rateio_despesas", participante_id: "cotista-2", participante_nome: "Cotista 2", percentual_uso: 33.33333333333333, valor_rateado_centavos: 15767, valor_total_centavos: 47300, valor_pago_real_centavos: 0, status: "EM_ABERTO", grupo_envio_legado: "4c54a8a5-dd27-4225-8c4e-5888442aa537" },
+    { id: "r-power-3", lancamento_id: "envio-3", origem_rateio: "rateio_despesas", participante_id: "cotista-3", participante_nome: "Cotista 3", percentual_uso: 33.33333333333333, valor_rateado_centavos: 15766, valor_total_centavos: 47300, valor_pago_real_centavos: 0, status: "EM_ABERTO", grupo_envio_legado: "4c54a8a5-dd27-4225-8c4e-5888442aa537" },
+  ]);
+
+  assert.equal(rows.length, 1, "os três envios da mesma operação viram um único item");
+  assert.equal(rows[0].id, "grupo-legado:4c54a8a5-dd27-4225-8c4e-5888442aa537");
+  assert.equal(rows[0].lancamento_id, null, "item legado não é um lançamento-pai");
+  assert.equal(rows[0].grupo_envio_legado, "4c54a8a5-dd27-4225-8c4e-5888442aa537");
+  assert.equal(rows[0].valor_rateado_centavos, 47300);
+  assert.equal(rows[0].rateio_linhas.length, 3);
+  assert.deepEqual(rows[0].rateio_linhas.map((item) => item.valor_rateado_centavos), [15767, 15767, 15766]);
+  assert.ok(rows[0].rateio_linhas.every((item) => Math.abs(item.percentual_uso - 33.33333333333333) < 0.0001));
+});
+
+test("projeção do UNION expõe grupo_envio_legado na mesma posição nas quatro fontes", () => {
+  const query = source.match(/const rows = await listarTodos\(db, `([\s\S]*?)`, \.\.\.paramsCliente/);
+  assert.ok(query, "consulta consolidada do dashboard deve existir");
+  const branches = query[1].split(/\bUNION ALL\b/i);
+  assert.equal(branches.length, 4);
+  branches.forEach((branch, index) => {
+    // A fonte de cliente projeta a coluna via selecionarColunaOpcional (o nome
+    // aparece na lista de colunas e no alias); as demais usam NULL AS ...
+    assert.ok(branch.includes("grupo_envio_legado"), `fonte ${index + 1} deve projetar grupo_envio_legado`);
+    const aliasPos = Math.max(branch.indexOf("AS grupo_envio_legado"), branch.indexOf("'grupo_envio_legado')"));
+    const baixaPos = branch.indexOf("AS baixa_direta");
+    const totalPos = branch.indexOf("AS valor_total_centavos");
+    assert.ok(baixaPos !== -1 && totalPos !== -1 && aliasPos > baixaPos && aliasPos < totalPos,
+      `fonte ${index + 1}: grupo_envio_legado deve ficar entre baixa_direta e valor_total_centavos`);
+  });
+  assert.match(source, /grupoEnvioLegado: row\.grupo_envio_legado \? String\(row\.grupo_envio_legado\) : null/);
+});
+
+test("baixa do grupo legado resolve contexto e edição pelo grupo_envio_legado", () => {
+  assert.match(financeRoutes, /id\.startsWith\('grupo-legado:'\)\) return \{ id, origem: 'rateio_despesas_pai' \}/);
+  assert.match(financeRoutes, /grupo_envio_legado = \? AND UPPER\(COALESCE\(status,''\)\) <> 'CANCELADO'/);
+});
+
 test("dashboard Cotista consolida as linhas pelo lançamento pai e preserva os detalhes", () => {
   const rows = consolidarRateiosLancamentos([
     { id: "rateio-1", lancamento_id: "pai-1", origem_rateio: "rateio_despesas", participante_id: "cotista-1", participante_nome: "Cotista 1", percentual_uso: 50, valor_rateado_centavos: 300000, valor_pago_real_centavos: 0, status: "EM_ABERTO" },
@@ -225,7 +265,7 @@ test("dashboard marca o lançamento pago quando o total está quitado apesar de 
 });
 
 test("ações do lançamento consolidado reconhecem o ID-pai e atualizam o grupo de rateios", () => {
-  assert.match(financeRoutes, /SELECT lancamento_id AS id, "rateio_despesas_pai" AS origem FROM rateio_despesas WHERE lancamento_id = \? LIMIT 1/);
+  assert.match(financeRoutes, /SELECT lancamento_id AS id, 'rateio_despesas_pai' AS origem FROM rateio_despesas WHERE lancamento_id = \? LIMIT 1/);
   assert.match(financeRoutes, /const colunaId = atualizarGrupoRateio \? 'lancamento_id' : 'id'/);
   assert.match(financeRoutes, /atualizacoesDescricaoVinculada\(db, origem, id, String\(body\.descricao\)\.trim\(\), lancamentoPaiId\)/);
   assert.match(financeRoutes, /valor_pago_real_centavos = valor_rateado_centavos/);

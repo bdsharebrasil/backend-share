@@ -860,6 +860,7 @@ financeiroRoutes.get('/salarios/resumo', async (c) => {
 })
 
 async function entidadeLancamentoFinanceiro(db: D1Database, id: string) {
+  if (id.startsWith('grupo-legado:')) return { id, origem: 'rateio_despesas_pai' }
   const rateio = await db.prepare("SELECT id, 'rateio_despesas' AS origem FROM rateio_despesas WHERE id = ?").bind(id).first<Record<string, unknown>>()
   if (rateio) return rateio
   const rateioPai = await db.prepare("SELECT lancamento_id AS id, 'rateio_despesas_pai' AS origem FROM rateio_despesas WHERE lancamento_id = ? LIMIT 1").bind(id).first<Record<string, unknown>>()
@@ -939,9 +940,14 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
   const tabela = holding ? 'rateio_hold' : 'rateio_despesas'
   const coluna = holding ? 'movimento_id' : 'lancamento_id'
   const tabelaPai = holding ? 'movimentos_holding' : 'lancamentos'
+  // Despesa legada agrupada (sem lançamento-pai): os rateios são resolvidos
+  // pelo grupo_envio_legado; cada linha é atualizada pelo próprio id.
+  const grupoLegado = !holding && id.startsWith('grupo-legado:') ? id.slice('grupo-legado:'.length) : null
   const individual = ehRateioPai ? null : await db.prepare(`SELECT * FROM ${tabela} WHERE id = ?`).bind(id).first<Record<string, unknown>>()
   const paiId = ehRateioPai ? id : String(individual?.[coluna] ?? '')
-  const rows = paiId
+  const rows = grupoLegado
+    ? await listar(db, `SELECT * FROM ${tabela} WHERE grupo_envio_legado = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO' ORDER BY id`, grupoLegado)
+    : paiId
     ? await listar(db, `SELECT * FROM ${tabela} WHERE ${coluna} = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO' ORDER BY id`, paiId)
     : individual && individual.status !== 'CANCELADO' ? [individual] : []
   if (!rows.length) {
@@ -1067,7 +1073,7 @@ async function editarGrupoRateado(db: D1Database, id: string, origem: string, eh
     return {ok:true,sem_alteracoes:true,lancamento_id:paiId || id,rateios:rows}
   }
   await db.batch(statements)
-  return {ok:true,lancamento_id:paiId || id,rateios:await listar(db,`SELECT * FROM ${tabela} WHERE ${paiId?coluna:'id'} = ? ORDER BY id`,paiId||id)}
+  return {ok:true,lancamento_id:paiId || id,rateios:await listar(db,`SELECT * FROM ${tabela} WHERE ${grupoLegado ? 'grupo_envio_legado' : paiId?coluna:'id'} = ? ORDER BY id`,grupoLegado || paiId||id)}
 }
 
 // Explicit correction of a confirmed duplicate, never an implicit side effect of editing.

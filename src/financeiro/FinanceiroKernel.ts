@@ -4862,6 +4862,33 @@ async function programacaoPagamentoDoEnvio(
 }
 
 export async function contextoBaixaCotista(db: Database, entityId: string): Promise<Row> {
+  // Despesa legada agrupada (fluxo antigo, um envio por cotista): o card usa o
+  // id sintético "grupo-legado:<uuid>". A baixa opera sobre todos os rateios
+  // do grupo, sem lançamento-pai. A programação de pagador é reaproveitada dos
+  // envios originais (primeiro pagador programado encontrado no grupo).
+  const grupoLegadoId = entityId.startsWith('grupo-legado:') ? entityId.slice('grupo-legado:'.length) : null
+  if (grupoLegadoId) {
+    const rows = (await db.prepare("SELECT * FROM rateio_despesas WHERE grupo_envio_legado = ? AND COALESCE(status, '') <> 'CANCELADO' ORDER BY id").bind(grupoLegadoId).all<Row>()).results || []
+    if (!rows.length) throw new FinanceError('Lançamento vinculado não encontrado', 'lancamento_nao_encontrado', 404)
+    if (upper(rows[0].status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
+    let programacao: Row | null = null
+    for (const row of rows) {
+      programacao = await programacaoPagamentoDoEnvio(db, row, rows)
+      if (programacao?.pagador_cotista_id) break
+    }
+    return {
+      natureza: 'PAGAMENTO_DIRETO',
+      conta_id: null,
+      envio_id: null,
+      envio_lancamento_id: null,
+      grupo_envio_legado: grupoLegadoId,
+      lancamento: { ...rows[0], id: null, descricao: rows[0].descricao_despesa ?? rows[0].descricao,
+        aeronave_id: rows[0].aeronave_id, valor_centavos: rows.reduce((sum, r) => sum + Number(r.valor_rateado_centavos || 0), 0) },
+      rateios: rows,
+      cotista_id: rows[0].cotista_id,
+      programacao_pagamento: programacao,
+    }
+  }
   const allocation = await db.prepare('SELECT * FROM rateio_despesas WHERE id = ?').bind(entityId).first<Row>()
   const referenciaId = nullableText(allocation?.lancamento_id) ?? entityId
   const lancamento = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(referenciaId).first<Row>()
@@ -5167,6 +5194,7 @@ export async function settleCotista(
     envio_id: null
     envio_lancamento_id: null
     movimento_id: null
+    grupo_envio_legado?: null
   },
 ): Promise<Row> {
   const carregarContexto = () => fechamento
@@ -5193,7 +5221,8 @@ export async function settleCotista(
   const movimentoId = nullableText(initial.movimento_id)
   const tabela = movimentoId ? 'rateio_hold' : 'rateio_despesas'
   const aeronaveId = nullableText(lancamento.aeronave_id)
-  const key = movimentoId ? chaveBaixaDiretaHolding(movimentoId) : `direto:${lancamentoId ?? envioLancamentoId ?? entityId}`
+  const grupoLegado = nullableText(initial.grupo_envio_legado)
+  const key = movimentoId ? chaveBaixaDiretaHolding(movimentoId) : grupoLegado ? `direto:grupo-legado:${grupoLegado}` : `direto:${lancamentoId ?? envioLancamentoId ?? entityId}`
   const revision = cardContext?.revision ?? await readSettlementRevision(db, key)
   const context = cardContext ?? await carregarContexto()
   if (context.natureza !== 'PAGAMENTO_DIRETO' || nullableText(context.movimento_id) !== movimentoId
@@ -5374,6 +5403,16 @@ export async function settleCotista(
       AND (SELECT COALESCE(SUM(valor_pago_real_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO') >=
         (SELECT COALESCE(SUM(valor_rateado_centavos), 0) FROM rateio_despesas WHERE lancamento_id = ? AND COALESCE(status, '') <> 'CANCELADO')`)
       .bind(envioId ?? envioLancamentoId, envioLancamentoId, envioLancamentoId, envioLancamentoId))
+  // Grupo legado sem lançamento-pai: encerra os envios originais da operação
+  // quando a soma paga cobre o total rateado do grupo.
+  if (grupoLegado && totalRateadoGrupo > 0 && totalPagoGrupo + novoTotalGrupo >= totalRateadoGrupo) {
+    statements.push(db.prepare(`UPDATE rateio_despesas SET status = CASE
+      WHEN COALESCE(pago_diretamente, 0) = 1 THEN 'PAGO_DIRETAMENTE' ELSE 'PAGO' END
+      WHERE grupo_envio_legado = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'`).bind(grupoLegado))
+    statements.push(db.prepare(`UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP
+      WHERE id IN (SELECT lancamento_id FROM rateio_despesas WHERE grupo_envio_legado = ?)
+        AND status IN ('CONVERTIDO', 'APROVADO', 'EMAIL_ENVIADO')`).bind(grupoLegado))
+  }
   if (movimentoId) {
     const column = holdingMovementColumn(schema)
     const quitado = `SELECT id FROM movimentos_holding WHERE id = ? AND status = 'PAGO' AND pago_diretamente = 1`
