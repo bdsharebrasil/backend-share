@@ -255,8 +255,10 @@ enviosPagamentoRoutes.get('/envios-pagamento/despesas-origem', async (c) => {
         ORDER BY date(a.data) DESC, a.id DESC LIMIT 100`).bind(...([aeronaveId, ...(numeroVoo ? [numeroVoo] : [])] as string[])).all<Record<string, unknown>>()
       const abastecimentos = result.results ?? []
       const ids = abastecimentos.map((item) => String(item.id ?? '')).filter(Boolean)
-      const anexosRateio = ids.length
-        ? await db.prepare(`SELECT aa.abastecimento_id,
+      const anexosRateioRows: Record<string, unknown>[] = []
+      for (let i = 0; i < ids.length; i += 50) {
+        const loteIds = ids.slice(i, i + 50)
+        const anexosRateio = await db.prepare(`SELECT aa.abastecimento_id,
               COALESCE((SELECT ca.id FROM cotista_aeronave ca
                 WHERE ca.aeronave_id = a.aeronave_id
                   AND ((aa.cotista_tipo = 'cliente' AND ca.cliente_id = aa.cotista_id)
@@ -265,11 +267,12 @@ enviosPagamentoRoutes.get('/envios-pagamento/despesas-origem', async (c) => {
               aa.numero_comanda, aa.numero_nf, aa.comanda_url, aa.nota_url, aa.boleto_url
             FROM abastecimento_rateio_anexos aa
             JOIN abastecimentos a ON a.id = aa.abastecimento_id
-            WHERE aa.abastecimento_id IN (${ids.map(() => '?').join(',')}) ORDER BY aa.criado_em ASC, aa.id ASC`)
-            .bind(...ids).all<Record<string, unknown>>().catch(() => ({ results: [] }))
-        : { results: [] }
+            WHERE aa.abastecimento_id IN (${loteIds.map(() => '?').join(',')}) ORDER BY aa.criado_em ASC, aa.id ASC`)
+          .bind(...loteIds).all<Record<string, unknown>>().catch(() => ({ results: [] }))
+        anexosRateioRows.push(...(anexosRateio.results ?? []))
+      }
       const porAbastecimento = new Map<string, Record<string, unknown>[]>()
-      for (const anexo of anexosRateio.results ?? []) {
+      for (const anexo of anexosRateioRows) {
         const key = String(anexo.abastecimento_id ?? '')
         const lista = porAbastecimento.get(key) ?? []
         lista.push(anexo)
