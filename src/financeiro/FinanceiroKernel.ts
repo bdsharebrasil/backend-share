@@ -5292,8 +5292,19 @@ export async function settleCotista(
     const idsEsperados = rateioPagador ? [String(rateioPagador.id)] : rateios.map(a => a.rateio_id)
     if (old.length) {
       if (old.some(o => o.pagador_cotista_id !== p.pagador_cotista_id || o.data_pagamento !== p.data_pagamento || o.tipo_pagador !== 'COTISTA')
-        || old.length !== idsEsperados.length
-        || !idsEsperados.every(rateioId => old.some(o => o.idempotency_key === `DIRETO-COTISTA:${requestKey}:${rateioId}` && Number(o.valor_centavos) === (rateioPagador ? amount : rateios.find(a => a.rateio_id === rateioId)?.valor_centavos)))) {
+        // Pagador único concentra o desembolso na própria linha; as demais
+        // cotas só registram a quitação com valor 0. A repetição é idempotente
+        // quando cada parcela confere com o valor gravado na sua linha.
+        || old.some(o => {
+          const rateioId = String(o.idempotency_key).slice(idempotencyPrefix.length)
+          const esperado = rateioPagador
+            ? (rateioId === String(rateioPagador.id) ? amount : 0)
+            : rateios.find(a => a.rateio_id === rateioId)?.valor_centavos
+          return esperado === undefined || Number(o.valor_centavos) !== esperado
+        })
+        || (rateioPagador
+          ? !old.some(o => o.idempotency_key === `${idempotencyPrefix}${rateioPagador.id}`)
+          : old.length !== idsEsperados.length)) {
         throw new FinanceError('Chave de pagamento reutilizada com outros dados', 'idempotencia_conflitante', 409)
       }
       continue
@@ -5363,7 +5374,20 @@ export async function settleCotista(
           if (!responsabilidade || responsabilidade.id === rateioDestino.id) continue
           // A linha continua responsável apenas pelo seu valor rateado, mas o
           // pagador deve aparecer nela também. O desembolso real não é
-          // duplicado: permanece concentrado na linha do pagador.
+          // duplicado: permanece concentrado na linha do pagador. Cada cota
+          // liquidada recebe a parcela da baixa (valor 0,00, sem desembolso
+          // nesta linha) para que o histórico não fique vazio na cota alheia.
+          if (!rateiosComAnterior.has(String(responsabilidade.id))) {
+            const anteriorResponsabilidade = parcelaAnterior(responsabilidade, null, Boolean(movimentoId))
+            if (anteriorResponsabilidade) statements.push(registrarParcela(db, tabela, anteriorResponsabilidade))
+            rateiosComAnterior.add(String(responsabilidade.id))
+          }
+          statements.push(registrarParcela(db, tabela, {
+            id: id(), rateio_id: responsabilidade.id, conta_receber_id: null, tipo_pagador: 'COTISTA', pagador_cotista_id: p.pagador_cotista_id,
+            valor_centavos: 0, data_pagamento: p.data_pagamento, conta_bancaria_id: null,
+            comprovante_url: nullableText(p.comprovante_url), forma_pagamento: nullableText(p.forma_pagamento), observacoes: nullableText(p.observacoes),
+            status: 'CONFIRMADO', idempotency_key: `DIRETO-COTISTA:${requestKey}:${responsabilidade.id}`, criado_por: userId,
+          }))
           statements.push(updateStatement(db, schema, tabela, {
             valor_pago_real_centavos: 0,
             status: movimentoId ? 'PAGO' : 'PAGO_DIRETAMENTE',
