@@ -12,8 +12,9 @@ import { buscarPosicoes, configurarProvedor, type PosicaoAeronave } from "../lib
 import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from "../lib/flightStatus"
 import { buscarAerodromosOficiais } from "../lib/aerodromosOficiais"
 import { parseNomesPassageiros, validarPassageirosAgendamento } from "../lib/pesoBalanceamento"
+import { getShareBrasilObject, shareBrasilBucket } from '../lib/storage'
 
-type Bindings = { SHARE_DB: D1Database; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
+type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES: R2Bucket; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
 type Variables = Record<string, never>
 
 export const portalRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
@@ -52,6 +53,7 @@ export function portalFeatureForPath(path: string): PortalFeature | null {
   if (/^\/api\/portal\/(aerodromos|disponibilidade|solicitacoes|tomadores-emprestimo|simulador)(\/|$)/.test(path) || path === '/api/portal/diario-bordo') return 'agendamento'
   if (/^\/api\/portal\/(financeiro|balanco|abastecimentos|baixas|comprovantes)(\/|$)/.test(path)) return 'financeiro'
   if (/^\/api\/portal\/aeronave(\/|$)/.test(path)) return 'aeronave'
+  if (/^\/api\/portal\/documentos(\/|$)/.test(path)) return 'aeronave'
   if (path === '/api/portal/manutencao') return 'manutencao'
   return null
 }
@@ -483,6 +485,72 @@ portalRoutes.get('/api/portal/financeiro', async c => {
   const despesas = await despesasFinanceirasPortal(c.env.SHARE_DB, user)
   const { mesCentavos: _mesCentavos, ...resumo } = resumirDespesasPortal(despesas)
   return c.json({ tipo: user.cliente_id ? 'CLIENTE' : 'HOLDING', despesas, resumo })
+})
+
+// Leituras do Portal limitadas à aeronave e ao vínculo da sessão autenticada.
+portalRoutes.get('/api/portal/documentos', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'aeronave')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const db = c.env.SHARE_DB
+  const vinculo = await db.prepare('SELECT id FROM cotista_aeronave WHERE aeronave_id = ?1 AND (cliente_id = ?2 OR socio_id = ?3) LIMIT 1').bind(aeronaveId, user.cliente_id, user.socio_id).first()
+  if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
+  const rows = await db.prepare(`SELECT d.id, d.nome, d.descricao, d.tipo_arquivo, d.tamanho_arquivo, d.tipo_documento, d.data_validade, d.criado_em, d.atualizado_em, d.aeronave_id
+    FROM documentos_aeronave d WHERE d.aeronave_id = ?1
+      AND NOT EXISTS (SELECT 1 FROM ctm_historico h WHERE h.modulo='documentos' AND h.registro_id=d.id AND h.acao='ARQUIVAR')
+    ORDER BY CASE WHEN d.data_validade IS NULL OR trim(d.data_validade)='' THEN 1 ELSE 0 END, date(d.data_validade), lower(d.nome)`).bind(aeronaveId).all<Record<string, unknown>>()
+  c.header('Cache-Control', 'private, no-store')
+  return c.json({ documentos: (rows.results || []).map(row => ({ ...row, arquivo_url: `/api/portal/documentos/${encodeURIComponent(String(row.id))}/arquivo?aeronave_id=${encodeURIComponent(aeronaveId)}` })) })
+})
+
+portalRoutes.get('/api/portal/documentos/:id/arquivo', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'aeronave')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const doc = await c.env.SHARE_DB.prepare(`SELECT d.caminho_arquivo, d.nome, d.tipo_arquivo FROM documentos_aeronave d
+    JOIN cotista_aeronave ca ON ca.aeronave_id=d.aeronave_id AND (ca.cliente_id=?3 OR ca.socio_id=?4)
+    WHERE d.id=?1 AND d.aeronave_id=?2 AND NOT EXISTS (SELECT 1 FROM ctm_historico h WHERE h.modulo='documentos' AND h.registro_id=d.id AND h.acao='ARQUIVAR') LIMIT 1`)
+    .bind(c.req.param('id'), aeronaveId, user.cliente_id, user.socio_id).first<{ caminho_arquivo: string; nome: string; tipo_arquivo: string }>()
+  if (!doc) return c.notFound()
+  const object = await getShareBrasilObject(shareBrasilBucket(c), doc.caminho_arquivo)
+  if (!object) return c.notFound()
+  return new Response(object.body, { headers: { 'Content-Type': doc.tipo_arquivo || 'application/octet-stream', 'Content-Disposition': `inline; filename="${String(doc.nome || 'documento').replace(/["\\\r\n]/g, '_')}"`, 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } })
+})
+
+portalRoutes.get('/api/portal/financeiro/relatorios-viagem', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'financeiro')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const db = c.env.SHARE_DB
+  const vinculo = await db.prepare('SELECT id FROM cotista_aeronave WHERE aeronave_id=?1 AND (cliente_id=?2 OR socio_id=?3) LIMIT 1').bind(aeronaveId, user.cliente_id, user.socio_id).first()
+  if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
+  const rows = await db.prepare(`SELECT r.id, r.numero_relatorio, r.numero_voo, r.data_inicio, r.data_fim, r.rota, r.total_valor, r.despesas, r.status, r.pdf_path, r.pdf_url
+    FROM relatorio_despesa_viagem r WHERE r.aeronave_id=?1 AND ((?2 IS NOT NULL AND r.cliente_id=?2) OR (?3 IS NOT NULL AND r.socio_id=?3))
+    ORDER BY date(r.data_inicio) DESC, r.criado_em DESC LIMIT 500`).bind(aeronaveId, user.cliente_id, user.socio_id).all<Record<string, unknown>>()
+  c.header('Cache-Control', 'private, no-store')
+  const relatorios = (rows.results || []).map(row => {
+    let despesas: unknown[] = []
+    try { const parsed = typeof row.despesas === 'string' ? JSON.parse(row.despesas) : row.despesas; if (Array.isArray(parsed)) despesas = parsed } catch { /* dados legados inválidos */ }
+    return { ...row, despesas, pdf_url: row.pdf_path || row.pdf_url ? `/api/portal/financeiro/relatorios-viagem/${encodeURIComponent(String(row.id))}/pdf?aeronave_id=${encodeURIComponent(aeronaveId)}` : null }
+  })
+  return c.json({ relatorios })
+})
+
+portalRoutes.get('/api/portal/financeiro/relatorios-viagem/:id/pdf', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'financeiro')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const row = await c.env.SHARE_DB.prepare(`SELECT r.pdf_path FROM relatorio_despesa_viagem r JOIN cotista_aeronave ca ON ca.aeronave_id=r.aeronave_id AND (ca.cliente_id=?3 OR ca.socio_id=?4)
+    WHERE r.id=?1 AND r.aeronave_id=?2 AND ((?3 IS NOT NULL AND r.cliente_id=?3) OR (?4 IS NOT NULL AND r.socio_id=?4)) LIMIT 1`)
+    .bind(c.req.param('id'), aeronaveId, user.cliente_id, user.socio_id).first<{ pdf_path: string | null }>()
+  if (!row?.pdf_path) return c.notFound()
+  const object = await getShareBrasilObject(shareBrasilBucket(c), row.pdf_path)
+  if (!object) return c.notFound()
+  return new Response(object.body, { headers: { 'Content-Type': 'application/pdf', 'Content-Disposition': 'inline', 'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff' } })
 })
 
 // Indicadores financeiros consolidados: somente para a aeronave do vínculo autenticado.
