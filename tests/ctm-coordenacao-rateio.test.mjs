@@ -11,6 +11,19 @@ test('uso considera apenas duração atribuída e não distribui voos sem identi
   assert.deepEqual(ratear(o,cotas,[{cliente_id:'a',tempo_voo:1},{cliente_id:'b',tempo_voo:3}]).linhas.map(l=>l.centavos),[2500,7500,0])
   assert.ok(ratear(o,cotas,[{tempo_voo:2}]).aviso)
 })
+test('rateio por horas retorna detalhamento mensal por cotista usado na porcentagem',()=>{
+  const o={tipo_rateio:'horas',total_pecas:100,relatorio_voo_de:'2026-05-16',relatorio_voo_ate:'2026-06-30'}
+  const voos=[
+    {data_registro:'2026-05-20',cliente_id:'a',tempo_voo:3},
+    {data_registro:'2026-06-12',cliente_id:'b',tempo_voo:1},
+  ]
+  const r=ratear(o,cotas.slice(0,2),voos)
+  assert.deepEqual(r.linhas.map(l=>[l.base,l.percentual,l.centavos]),[[180,75,7500],[60,25,2500]])
+  assert.deepEqual(r.horas_mensais.map(m=>[m.mes,m.linhas.map(l=>[l.id,l.base]),m.total]),[
+    ['2026-05',[['a',180],['b',0]],180],
+    ['2026-06',[['a',0],['b',60]],60],
+  ])
+})
 test('escolhe a primeira previsão conhecida e preserva ausência de leitura',()=>{
   const r={item:'Inspeção',ultima_execucao_data:'2026-01-31',intervalo_meses:1,intervalo_horas:25,ultima_execucao_horas:100}
   assert.equal(prever(r,false,120,1,'2026-02-01').data,'2026-02-06')

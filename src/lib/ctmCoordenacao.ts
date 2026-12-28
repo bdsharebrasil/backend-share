@@ -8,11 +8,18 @@ export function ratear(ordem: Linha, cotas: Array<CotaVooPortal & {nome:string}>
   if (uso && (!ordem.relatorio_voo_de || !ordem.relatorio_voo_ate || ordem.relatorio_voo_de > ordem.relatorio_voo_ate)) return {aviso:'Revise o período de uso na OAS.'}
   const ativas = cotas.filter(c => ['', 'ATIVO', 'ATIVA'].includes(String(c.status || '').trim().toUpperCase()))
   const bases = ativas.map(c => ({id:c.id, nome:c.nome, base:uso ? 0 : Number(c.percentual_sociedade)}))
+  const mensal = new Map<string, Map<string, number>>()
   if (uso) for (const voo of voos) {
     const minutos = temposVooPortal(voo).minutosVoo
     const partes = ativas.map(c => percentualVooCotistaPortal(voo,c,ativas))
     if (minutos == null || Math.abs(partes.reduce((a,b)=>a+b,0)-100)>0.001) return {aviso:'Há voo sem duração ou sem atribuição completa.'}
-    bases.forEach((c,i)=>{ c.base += minutos * partes[i] / 100 })
+    const mes = String(voo.data_registro ?? voo.mes ?? '').slice(0,7)
+    const basesMes = /^\d{4}-(0[1-9]|1[0-2])$/.test(mes) ? mensal.get(mes) ?? new Map<string, number>() : null
+    bases.forEach((c,i)=>{
+      const atribuida=minutos*partes[i]/100
+      c.base+=atribuida
+      if(basesMes){basesMes.set(c.id,(basesMes.get(c.id)??0)+atribuida);mensal.set(mes,basesMes)}
+    })
   }
   const soma = bases.reduce((a,b)=>a+b.base,0)
   if (!(soma>0) || bases.some(c=>!Number.isFinite(c.base) || c.base<0) || (!uso && Math.abs(soma-100)>0.05)) return {aviso:uso?'Sem horas atribuídas no período.':'Confira as cotas da matrícula.'}
@@ -23,7 +30,11 @@ export function ratear(ordem: Linha, cotas: Array<CotaVooPortal & {nome:string}>
   })
   const sobra=total-linhas.reduce((a,b)=>a+b.centavos,0)
   linhas.sort((a,b)=>b.resto-a.resto || a.id.localeCompare(b.id)).slice(0,sobra).forEach(l=>l.centavos++)
-  return {linhas, total, uso}
+  const horas_mensais=uso?[...mensal].sort(([a],[b])=>a.localeCompare(b)).map(([mes,basesMes])=>{
+    const linhas=bases.map(c=>({id:c.id,nome:c.nome,base:basesMes.get(c.id)??0}))
+    return {mes,linhas,total:linhas.reduce((soma,linha)=>soma+linha.base,0)}
+  }):[]
+  return {linhas, total, uso, horas_mensais}
 }
 
 export function prever(r:Linha, componente:boolean, horas:number|null, horasDia:number|null, hoje:string) {
