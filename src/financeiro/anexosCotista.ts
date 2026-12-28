@@ -89,6 +89,15 @@ async function fontes(db: D1Database, id: string): Promise<Source[]> {
     const { results } = await db.prepare(`SELECT * FROM ${table} WHERE ${where} ORDER BY id`).bind(value).all<Row>()
     return (results ?? []).map(row => ({ table, row, columns }))
   }
+  // Despesa legada agrupada (sem lançamento-pai): fontes são as linhas do grupo.
+  if (id.startsWith('grupo-legado:') && schema.get('rateio_despesas')?.has('grupo_envio_legado')) {
+    const grupo = id.slice('grupo-legado:'.length)
+    const children = await read('rateio_despesas', `grupo_envio_legado = ? AND UPPER(COALESCE(status,'')) <> 'CANCELADO'`, grupo)
+    if (children.length) {
+      if (children.some(s => str(s.row.status).toUpperCase() === 'CANCELADO')) throw new Error('lancamento_nao_editavel')
+      return children
+    }
+  }
   for (const [table, parent, column] of [
     ['rateio_despesas', 'lancamentos', 'lancamento_id'],
     ['rateio_hold', 'movimentos_holding', holdingMovementColumn(schema)],

@@ -216,8 +216,17 @@ export function calcularCompensacaoBalanco(rows: Record<string, unknown>[], part
 /**
  * Apresenta um único lançamento-pai no extrato, mantendo cada rateio como detalhe.
  * A lista original continua disponível para os cálculos de compensação por cotista.
+ *
+ * Despesas de cliente criadas pelo fluxo antigo (um envio por cotista) não têm
+ * lançamento-pai: cada rateio aponta para o seu próprio envio. Quando a
+ * migration 20261228 marca essas linhas com `grupo_envio_legado` (prefixo da
+ * chave de idempotência da operação), elas são exibidas como uma linha só,
+ * sem alterar `lancamento_id` — a baixa continua operando rateio a rateio.
  */
-export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
+export function consolidarRateiosLancamentos(
+  rows: Record<string, unknown>[],
+  gruposLegados?: Map<string, string>,
+) {
   const resultado: Record<string, unknown>[] = []
   const agrupados = new Map<string, Record<string, unknown>>()
 
@@ -227,7 +236,10 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
       continue
     }
 
-    const lancamentoId = String(row.lancamento_id)
+    // Agrupamento legado: várias linhas de envios distintos da mesma operação
+    // viram um único item de exibição identificado pelo grupo.
+    const grupoLegado = gruposLegados?.get(String(row.id)) || (row.grupo_envio_legado ? String(row.grupo_envio_legado) : null)
+    const lancamentoId = grupoLegado ? `grupo-legado:${grupoLegado}` : String(row.lancamento_id)
     let grupo = agrupados.get(lancamentoId)
     if (!grupo) {
       grupo = {
@@ -243,6 +255,11 @@ export function consolidarRateiosLancamentos(rows: Record<string, unknown>[]) {
         percentual_uso: null,
         pago_diretamente: 0,
         pago_por: null,
+      }
+      if (grupoLegado) {
+        // O item exibido não é um lançamento: a baixa usa os IDs dos rateios.
+        grupo.lancamento_id = null
+        grupo.grupo_envio_legado = grupoLegado
       }
       agrupados.set(lancamentoId, grupo)
       resultado.push(grupo)
