@@ -438,6 +438,41 @@ test('um cotista pode registrar pagamento integral da despesa 50/50 em sua próp
   assert.equal(grupo.valor_pago_real_centavos, 1000000);
 });
 
+test('um único cotista paga 100% da despesa rateada em três cotas em uma vez', async () => {
+  const db = banco();
+  db.sqlite.exec(`
+    DELETE FROM rateio_despesas;
+    INSERT INTO cotista_aeronave VALUES ('tunna','av');
+    INSERT INTO rateio_despesas (id,lancamento_id,cotista_id,aeronave_id,valor_rateado_centavos,valor_pago_real_centavos,status) VALUES
+      ('r-tunna','l','tunna','av',15766,0,'EM_ABERTO'),
+      ('r-b','l','b','av',15767,0,'EM_ABERTO'),
+      ('r-c','l','c','av',15767,0,'EM_ABERTO');
+    UPDATE lancamentos SET valor_centavos = 47300 WHERE id = 'l';
+  `);
+  await settleCotista(db, 'l', {
+    pagamentos: [{
+      idempotency_key: 'pagamento-unico-tunna-47300',
+      tipo_pagador: 'COTISTA',
+      pagador_cotista_id: 'tunna',
+      valor_centavos: 47300,
+      data_pagamento: '2026-01-26',
+      forma_pagamento: 'PIX',
+      rateios: [
+        { rateio_id: 'r-tunna', valor_centavos: 15766 },
+        { rateio_id: 'r-b', valor_centavos: 15767 },
+        { rateio_id: 'r-c', valor_centavos: 15767 },
+      ],
+    }],
+  }, 'usuario');
+  const rateios = db.sqlite.prepare('SELECT id, cotista_id, valor_rateado_centavos, valor_pago_real_centavos, pago_por, status FROM rateio_despesas ORDER BY cotista_id').all();
+  assert.deepEqual(rateios.map(({ id, valor_rateado_centavos, valor_pago_real_centavos, pago_por, status }) => [id, valor_rateado_centavos, valor_pago_real_centavos, pago_por, status]), [
+    ['r-b', 15767, 0, 'tunna', 'PAGO_DIRETAMENTE'],
+    ['r-c', 15767, 0, 'tunna', 'PAGO_DIRETAMENTE'],
+    ['r-tunna', 15766, 47300, 'tunna', 'PAGO_DIRETAMENTE'],
+  ]);
+  assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status, 'PAGO');
+});
+
 test('envio sem lançamento só conclui após os dois cotistas, inclusive saldo nulo', async () => {
   const db=banco(false);await settleCotista(db,'l',baixa('a'),'usuario');
   assert.equal(db.sqlite.prepare('SELECT status FROM envio_despesas').get().status,'EMAIL_ENVIADO');
