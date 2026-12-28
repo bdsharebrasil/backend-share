@@ -417,8 +417,16 @@ export async function createPaymentRequest(db: D1Database, input: PaymentRequest
   if (duplicata) throw new DuplicatePaymentError(duplicata)
   const id = crypto.randomUUID()
   const solicitacaoCompraId = input.tipo === 'share' && userId ? crypto.randomUUID() : null
-  // O fluxo de cliente não define pagador antes da baixa; os demais preservam o responsável informado.
-  const pagador = input.tipo === 'cliente' ? null : input.cotista_pagador_id || (input.tipo !== 'share' ? cotistaId : null)
+  // A programação do envio (pagador único definido nos anexos) é preservada
+  // como intenção para a baixa; ela não significa pagamento já realizado.
+  const pagadorProgramado = input.cotista_pagador_id
+    || (input.tipo === 'cliente' && input.rateio_linhas.length > 1
+      ? (() => {
+          const exclusivos = [...new Set(input.anexos.map((anexo) => anexo.cotista_id).filter(Boolean))]
+          return exclusivos.length === 1 ? exclusivos[0] : null
+        })()
+      : null)
+  const pagador = pagadorProgramado || (input.tipo !== 'share' && input.tipo !== 'cliente' ? cotistaId : null)
   const statements = [
     db.prepare(`INSERT INTO envio_despesas (id, tipo, descricao, valor, valor_total_despesa, data_despesa, vencimento, aeronave_id, observacoes, status, criado_por, grupo_categoria, tipo_caixa, pago_diretamente, pago_por, fornecedor_id, categoria_id, categoria_cliente_id, rateio_linhas_json, anexos_json, periodicidade, tipo_rateio, colaborador_id, abastecimento_json, solicitacao_compra_id, criado_em, fornecedor, categoria_nome, subcategoria_1, subcategoria_2, subcategoria_3, subcategoria_4) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDENTE', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, ?, ?, ?, ?, ?, ?)`)
       .bind(id, input.tipo, input.descricao, input.valor_centavos / 100, input.valor_total_despesa_centavos != null ? input.valor_total_despesa_centavos / 100 : null, input.data_despesa, input.data_vencimento, aeronaveId, input.observacoes, userId, ehHolding ? 'CAIXA HOLDING' : input.tipo === 'cliente' ? 'CAIXA CLIENTE' : input.tipo === 'reembolso' ? 'DESPESAS REEMBOLSÁVEIS' : 'DESPESAS EMPRESA', ehHolding ? 'HOLDING' : input.tipo === 'cliente' ? 'CLIENTE' : 'SHARE', 0, pagador, input.fornecedor_id, input.categoria_id, input.categoria_cliente_id, JSON.stringify(input.rateio_linhas), JSON.stringify(input.anexos), input.periodicidade, input.tipo_rateio, input.colaborador_id, input.abastecimento ? JSON.stringify(input.abastecimento) : null, solicitacaoCompraId, input.fornecedor, input.categoria_nome, input.subcategoria_1, input.subcategoria_2, input.subcategoria_3, input.subcategoria_4),
@@ -487,8 +495,18 @@ export async function convertPaymentRequest(
   }
   const linhasRecebidas = JSON.parse(String(request.rateio_linhas_json || '[]')) as Row[]
   // O envio representa uma obrigação ainda em aberto. A baixa real é que registra o pagamento.
+  // Para cliente, preserva apenas a programação do pagador (pago_por) quando houver;
+  // pago_diretamente e valor pago real permanecem zerados até a baixa.
+  const pagadorProgramadoCliente = request.tipo === 'cliente'
+    ? String(request.pago_por || linhasRecebidas.find((linha) => linha.pago_por)?.pago_por || '').trim() || null
+    : null
   const linhas: Row[] = request.tipo === 'cliente'
-    ? linhasRecebidas.map((linha) => ({ ...linha, pago_por: null, pago_diretamente: false, valor_pago_real_centavos: 0 }))
+    ? linhasRecebidas.map((linha) => ({
+        ...linha,
+        pago_por: pagadorProgramadoCliente,
+        pago_diretamente: false,
+        valor_pago_real_centavos: 0,
+      }))
     : linhasRecebidas
   const anexos = JSON.parse(String(request.anexos_json || '[]'))
   const cotistaAeronaveId = String(linhas[0]?.cotista_id || request.cotista_id || '').trim() || null
@@ -513,7 +531,9 @@ export async function convertPaymentRequest(
   const valorCentavos = Math.round(Number(request.valor || 0) * 100)
   const totalDespesa = Number(request.valor_total_despesa || 0)
   const totalDespesaCentavos = totalDespesa > 0 ? Math.round(totalDespesa * 100) : null
-  const pagador = request.tipo === 'cliente' ? null : String(request.pago_por || linhas[0]?.cotista_id || cotistaAeronaveId || '').trim() || null
+  const pagador = request.tipo === 'cliente'
+    ? pagadorProgramadoCliente
+    : String(request.pago_por || linhas[0]?.cotista_id || cotistaAeronaveId || '').trim() || null
   const noRelatorio = request.tipo === 'reembolso' && Boolean(request.solicitacao_relatorio_id)
   if (noRelatorio && ehHolding) throw new Error('adiantamento_share_voo_holding_nao_suportado')
   const semRateio = request.tipo === 'share' || (request.tipo === 'reembolso' && !ehHolding)
