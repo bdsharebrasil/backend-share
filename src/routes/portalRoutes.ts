@@ -13,6 +13,7 @@ import { jornadaOperacionalDisponivel, statusAgendamentoComJornadaSql } from "..
 import { buscarAerodromosOficiais } from "../lib/aerodromosOficiais"
 import { parseNomesPassageiros, validarPassageirosAgendamento } from "../lib/pesoBalanceamento"
 import { getShareBrasilObject, shareBrasilBucket } from '../lib/storage'
+import { dashboardCotistaRoutes } from '../financeiro/dashboardCotistaRoutes'
 
 type Bindings = { SHARE_DB: D1Database; SHARE_FILES?: R2Bucket; FILES: R2Bucket; AISWEB_API_KEY?: string; AISWEB_API_PASS?: string; REDEMET_API_KEY?: string; REDMET_API_KEY?: string; CACHE_KV: KVNamespace; RATE_LIMITER: DurableObjectNamespace; CLIENT_SESSION_SECRET?: string; CLIENT_SESSION_TTL_SECONDS?: string; INTERNAL_TOKEN?: string; ADSB_PROVIDER?: string; TELEGRAM_BOT_TOKEN?: string }
 type Variables = Record<string, never>
@@ -592,6 +593,42 @@ portalRoutes.get('/api/portal/financeiro/custos', async c => {
   c.header('Cache-Control', 'private, no-store')
   const dados = await carregarCustosPortal(c.env.SHARE_DB, aeronaveId, vinculo.cotista_id, user.cliente_id, user.socio_id, meses)
   return c.json({ ...dados.resposta, vinculo, premissas: premissasHistoricasPortal(dados.rateios, dados.voos) })
+})
+
+/** Relatório geral da Análise de custos, com a linha consolidada e a tabela por cotista. */
+portalRoutes.get('/api/portal/financeiro/relatorio-geral', async c => {
+  const user = await portalSession(c)
+  if (!user?.cliente_id && !user?.socio_id) return c.json({ error: 'cotista_nao_vinculado' }, 409)
+  if (!portalHasFeature(user, 'financeiro')) return c.json({ error: 'portal_feature_forbidden' }, 403)
+  const aeronaveId = String(c.req.query('aeronave_id') || '')
+  const anoTexto = String(c.req.query('ano') || new Date().getFullYear())
+  const ano = Number(anoTexto)
+  if (!/^[0-9a-f-]{8,}$/i.test(aeronaveId) || !/^20\d{2}$/.test(anoTexto) || !Number.isInteger(ano)) return c.json({ error: 'parametros_invalidos' }, 400)
+  const db = c.env.SHARE_DB
+  const vinculo = await db.prepare('SELECT ca.id FROM cotista_aeronave ca WHERE ca.aeronave_id=?1 AND (ca.cliente_id=?2 OR ca.socio_id=?3) LIMIT 1')
+    .bind(aeronaveId, user.cliente_id, user.socio_id).first<{ id: string }>()
+  if (!vinculo) return c.json({ error: 'aeronave_nao_vinculada' }, 404)
+
+  const url = new URL(c.req.url)
+  url.pathname = '/cotista/relatorio-geral'
+  url.search = `?aeronave_id=${encodeURIComponent(aeronaveId)}&ano=${encodeURIComponent(anoTexto)}`
+  const response = await dashboardCotistaRoutes.fetch(new Request(url, c.req.raw), c.env, c.executionCtx)
+  if (!response.ok) return response
+  const report = await response.json() as Record<string, any>
+  const inicio = `${ano}-01-01`, fim = `${ano}-12-31`
+  const cotistas = await db.prepare(`
+    SELECT ca.id, ca.percentual_sociedade,
+      COALESCE(NULLIF(TRIM(cl.razao_social), ''), NULLIF(TRIM(hs.nome), ''), NULLIF(TRIM(ca.codigo_cliente), ''), ca.id) AS nome,
+      COALESCE((SELECT SUM(r.valor_rateado_centavos) FROM rateio_despesas r WHERE r.aeronave_id=ca.aeronave_id AND r.cotista_id=ca.id AND date(r.data_emissao) BETWEEN date(?2) AND date(?3) AND UPPER(COALESCE(r.status,'')) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')), 0) +
+      COALESCE((SELECT SUM(rh.valor_rateado_centavos) FROM rateio_hold rh WHERE rh.aeronave_id=ca.aeronave_id AND rh.socio_id=ca.socio_id AND ca.socio_id IS NOT NULL AND date(rh.data_emissao) BETWEEN date(?2) AND date(?3) AND UPPER(COALESCE(rh.status,'')) NOT IN ('CANCELADO','CANCELADA','ESTORNO','ESTORNADO')), 0) AS total_centavos
+    FROM cotista_aeronave ca LEFT JOIN cliente cl ON cl.id=ca.cliente_id LEFT JOIN hold_socios hs ON hs.id=ca.socio_id
+    WHERE ca.aeronave_id=?1 ORDER BY nome
+  `).bind(aeronaveId, inicio, fim).all<Record<string, unknown>>()
+  const total = Number(report.total?.total || 0)
+  return c.json({ ...report, divisor_media_mensal: 'meses_ativos', cotistas: (cotistas.results || []).map(row => ({
+    id: row.id, nome: row.nome, percentual_sociedade: Number(row.percentual_sociedade || 0),
+    total_centavos: Number(row.total_centavos || 0), percentual_total: total > 0 ? Number((Number(row.total_centavos || 0) / total * 100).toFixed(2)) : 0,
+  })) })
 })
 
 portalRoutes.get('/api/portal/financeiro/previsao', async c => {

@@ -53,6 +53,10 @@ const soma = (o: Record<BucketCusto, number>, ks: BucketCusto[]) => ks.reduce((t
 const div = (a: number, b: number) => (b > 0 ? a / b : 0)
 const r2 = (n: number) => Math.round(n * 100) / 100
 
+/** Índice = custo/hora ÷ (valor médio do litro × litros/hora). */
+export const calcularIndice = (custoHora: number, valorLitro: number, litrosPorHora: number) =>
+  r2(div(custoHora, valorLitro * litrosPorHora))
+
 export function montarRelatorioGeral(custos: CustoBruto[], voos: VooMes[], ano: number, nCotas: number, opcoes: { fatorFixo?: number; maxHoras?: number } = {}) {
   const meses = Array.from({ length: 12 }, (_, i) => `${ano}-${String(i + 1).padStart(2, '0')}`)
   const porMes = new Map(meses.map((mes) => [mes, vazio()]))
@@ -80,6 +84,7 @@ export function montarRelatorioGeral(custos: CustoBruto[], voos: VooMes[], ano: 
         custo_hora_centavos: r2(div(total, v.h_ttl)),
         custo_km_centavos: r2(div(total, v.distancia_nm * KM_POR_NM)),
         custo_dia_centavos: r2(div(total, v.dias_voo)),
+        indice: calcularIndice(div(total, v.h_ttl), div(c.combustivel, v.litros), div(v.litros, v.h_ttl)),
       },
     }
   })
@@ -118,9 +123,9 @@ export function montarRelatorioGeral(custos: CustoBruto[], voos: VooMes[], ano: 
       litros_por_hora: r2(div(op.abastecido_l, op.h_ttl)), litros_por_nm: r2(div(op.abastecido_l, op.distancia_nm)), valor_litro_centavos: r2(div(totalC.combustivel, op.abastecido_l)),
       velocidade_kt: r2(div(op.distancia_nm, op.h_voo)), horas_por_ciclo: r2(div(op.h_voo, op.pousos)), diarias_por_hora: r2(div(op.dias_voo, op.h_ttl)),
       custo_dia_centavos: r2(div(totalGeral, op.dias_voo)),
+      indice: calcularIndice(div(totalGeral, op.h_ttl), div(totalC.combustivel, op.abastecido_l), div(op.abastecido_l, op.h_ttl)),
     },
     projecao,
     taxa_projecao_centavos: r2(totalC.nao_classificados ? div(totalGeral, op.h_ttl) : variavelHora + extraHora),
   }
 }
-
