@@ -1592,6 +1592,11 @@ export async function createDirectExternalExpense(
   }
 
   if (body.pago_diretamente !== undefined && !asFlag(body.pago_diretamente)) {
+    // Despesa ainda em aberto: preserva apenas a programação do pagador
+    // (pago_por) para pré-preencher a baixa, sem marcar pagamento realizado.
+    const pagadorProgramado = nullableText(body.cotista_pagador_id)
+      || nullableText(body.pago_por)
+      || nullableText(lines.find((line) => line.pagoPor)?.pagoPor)
     const rateioPendente = lines.map((line) => ({
       cotista_id: line.cotistaId,
       socio_id: line.socioId,
@@ -1599,15 +1604,15 @@ export async function createDirectExternalExpense(
       percentual: line.percentual,
       percentual_sociedade: line.percentualSociedade,
       valor_centavos: line.valorCentavos,
-      pago_por: null,
+      pago_por: pagadorProgramado,
       pago_diretamente: false,
       valor_pago_real_centavos: 0,
     }))
     return createExpense(db, {
       ...body,
       rateio_linhas: rateioPendente,
-      cotista_pagador_id: null,
-      pago_por: null,
+      cotista_pagador_id: pagadorProgramado,
+      pago_por: pagadorProgramado,
       pago_diretamente: false,
       tipo_caixa: body.tipo_caixa || 'CLIENTE',
       reembolsavel: false,
@@ -4788,6 +4793,74 @@ async function contasReceberVinculadas(db: Database, ids: string[]): Promise<Row
     WHERE (${predicados.join(' OR ')}) AND ${status}`).bind(...params).all<Row>()).results || []
 }
 
+async function programacaoPagamentoDoEnvio(
+  db: Database,
+  lancamento: Row,
+  rateios: Row[],
+): Promise<Row | null> {
+  const candidatos = new Set<string>()
+  const origemId = nullableText(lancamento.origem_id)
+  if (upper(lancamento.origem_tipo) === 'ENVIO_DESPESA' && origemId) candidatos.add(origemId)
+  const lancamentoId = nullableText(lancamento.id)
+  // Envio de cliente pode ter sido convertido com lancamento_id = id do envio.
+  if (lancamentoId) candidatos.add(lancamentoId)
+  const idsRateio = rateios.map((rateio) => nullableText(rateio.id)).filter(Boolean) as string[]
+  try {
+    if (idsRateio.length) {
+      const vinculos = (await db.prepare(
+        `SELECT origem_id FROM financeiro_vinculos
+          WHERE origem_tipo = 'ENVIO_DESPESA' AND destino_tipo = 'RATEIO_DESPESAS'
+            AND destino_id IN (${idsRateio.map(() => '?').join(', ')}) LIMIT 20`,
+      ).bind(...idsRateio).all<{ origem_id: string }>()).results || []
+      for (const vinculo of vinculos) if (vinculo.origem_id) candidatos.add(String(vinculo.origem_id))
+    }
+  } catch { /* vínculos são opcionais; a programação é apenas pré-preenchimento */ }
+  for (const envioId of candidatos) {
+    const envio = await db.prepare(
+      `SELECT id, tipo, tipo_caixa, pago_por, pago_diretamente, valor, valor_total_despesa,
+              rateio_linhas_json, anexos_json, lancamento_id, movimentacao_id
+         FROM envio_despesas WHERE id = ? LIMIT 1`,
+    ).bind(envioId).first<Row>().catch(() => null)
+    if (!envio) continue
+    const tipo = upper(envio.tipo)
+    if (!['CLIENTE', 'REEMBOLSO'].includes(tipo)) continue
+    let linhas: Row[] = []
+    try {
+      const parsed = JSON.parse(String(envio.rateio_linhas_json || '[]'))
+      if (Array.isArray(parsed)) linhas = parsed as Row[]
+    } catch { linhas = [] }
+    let anexos: Row[] = []
+    try {
+      const parsed = JSON.parse(String(envio.anexos_json || '[]'))
+      if (Array.isArray(parsed)) anexos = parsed as Row[]
+    } catch { anexos = [] }
+    const pagadorDaLinha = nullableText(linhas.find((linha) => nullableText(linha.pago_por))?.pago_por)
+    const exclusivos = [...new Set(anexos.map((anexo) => nullableText(anexo.cotista_id)).filter(Boolean))]
+    const pagador = nullableText(envio.pago_por) || pagadorDaLinha
+      || (tipo === 'CLIENTE' && exclusivos.length === 1 ? exclusivos[0] : null)
+    const cotistasProgramados = [...new Set(linhas.map((linha) => nullableText(linha.cotista_id)).filter(Boolean))]
+    return {
+      envio_id: String(envio.id),
+      tipo: String(envio.tipo || '').toLowerCase(),
+      tipo_caixa: envio.tipo_caixa ?? null,
+      pago_diretamente: asFlag(envio.pago_diretamente),
+      pagador_cotista_id: pagador,
+      pagamento_unico: Boolean(pagador && cotistasProgramados.length > 1),
+      cotista_ids: cotistasProgramados,
+      rateio_linhas: linhas.map((linha) => ({
+        cotista_id: nullableText(linha.cotista_id),
+        percentual: linha.percentual == null ? null : Number(linha.percentual),
+        valor_centavos: linha.valor_centavos == null ? null : Number(linha.valor_centavos),
+        pago_por: nullableText(linha.pago_por),
+      })),
+      valor_centavos: envio.valor == null ? null : Math.round(Number(envio.valor) * 100),
+      valor_total_centavos: envio.valor_total_despesa == null
+        ? null : Math.round(Number(envio.valor_total_despesa) * 100),
+    }
+  }
+  return null
+}
+
 export async function contextoBaixaCotista(db: Database, entityId: string): Promise<Row> {
   const allocation = await db.prepare('SELECT * FROM rateio_despesas WHERE id = ?').bind(entityId).first<Row>()
   const referenciaId = nullableText(allocation?.lancamento_id) ?? entityId
@@ -4821,6 +4894,7 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
         aeronave_id: rows[0].aeronave_id, valor_centavos: rows[0].valor_total_centavos },
       rateios: rows,
       cotista_id: allocation?.cotista_id ?? rows[0].cotista_id,
+      programacao_pagamento: await programacaoPagamentoDoEnvio(db, rows[0], rows),
     }
   }
   if (['CANCELADO', 'ESTORNO'].includes(upper(lancamento.status)) || upper(allocation?.status) === 'CANCELADO') throw new FinanceError('Lançamento cancelado ou estornado', 'lancamento_cancelado', 409)
@@ -4841,7 +4915,8 @@ export async function contextoBaixaCotista(db: Database, entityId: string): Prom
   if (!rows.length) throw new FinanceError('Despesa sem rateio. Defina a responsabilidade antes da baixa.', 'rateio_nao_vinculado', 409)
   return { natureza: 'PAGAMENTO_DIRETO', conta_id: null,
     envio_id: lancamento.origem_tipo === 'ENVIO_DESPESA' ? lancamento.origem_id : null,
-    lancamento, rateios: rows, cotista_id: allocation?.cotista_id ?? lancamento.cotista_aeronave_id }
+    lancamento, rateios: rows, cotista_id: allocation?.cotista_id ?? lancamento.cotista_aeronave_id,
+    programacao_pagamento: await programacaoPagamentoDoEnvio(db, lancamento, rows) }
 }
 
 export async function pagamentosContextoBaixa(db: Database, contexto: Row): Promise<Row[]> {

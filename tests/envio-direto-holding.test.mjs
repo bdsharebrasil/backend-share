@@ -155,6 +155,21 @@ test('FIXO aceita percentual_uso societário e rejeita percentual diferente da c
   );
 });
 
+test('envio cliente com anexo exclusivo preserva pagador programado sem marcar pagamento', async (t) => {
+  const { sql, db } = ambiente(t);
+  const envio = await createPaymentRequest(db, validatePaymentRequest({
+    ...payload,
+    idempotency_key: 'pagador-programado-cliente',
+    cotista_pagador_id: 'c1',
+    pago_por: 'c1',
+    anexos: [{ id: 'anexo', tipo: 'nf', numero: '123', url: 'https://example.com/nota.pdf', cotista_id: 'c1' }],
+  }), 'funcionaria');
+  assert.equal(envio.pago_por, 'c1');
+  await convertPaymentRequest(db, envio, { createExpense, createDirectExternalExpense }, 'funcionaria');
+  const rateios = sql.prepare('SELECT * FROM rateio_hold ORDER BY socio_id').all();
+  assert.ok(rateios.every((r) => r.pago_por === 'c1' && r.status === 'EM_ABERTO' && r.valor_pago_real_centavos === 0 && !r.data_pagamento));
+});
+
 test('opções carregam categorias Share sem subcategorias inexistentes e preservam as categorias cliente', async (t) => {
   const { env } = ambiente(t);
   const response = await enviosPagamentoRoutes.request('/envios-pagamento/opcoes', {}, env);
