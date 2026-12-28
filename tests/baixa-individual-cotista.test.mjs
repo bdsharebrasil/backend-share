@@ -20,7 +20,7 @@ function banco(comLancamento = true) {
     CREATE TABLE financeiro_baixa_revisoes (chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);
     CREATE TABLE contas_areceber (id TEXT, lancamentos_id TEXT, recibos_saida_id TEXT, nf_saida_id TEXT, status TEXT);
     CREATE TABLE reembolsos (conta_receber_id TEXT, lancamento_cliente_id TEXT);
-    CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, tipo TEXT, tipo_caixa TEXT, grupo_categoria TEXT DEFAULT 'CAIXA CLIENTE', descricao TEXT, aeronave_id TEXT, status TEXT, atualizado_em TEXT);
+    CREATE TABLE envio_despesas (id TEXT PRIMARY KEY, lancamento_id TEXT, tipo TEXT, tipo_caixa TEXT, grupo_categoria TEXT DEFAULT 'CAIXA CLIENTE', descricao TEXT, aeronave_id TEXT, status TEXT, atualizado_em TEXT, pago_por TEXT, pago_diretamente INTEGER, valor REAL, valor_total_despesa REAL, rateio_linhas_json TEXT, anexos_json TEXT, movimentacao_id TEXT);
     CREATE TABLE user_profiles (id TEXT PRIMARY KEY, status TEXT, tipo_user TEXT, departamento TEXT, nome_exibicao TEXT, nome_completo TEXT);
     CREATE TABLE usuarios_funcoes (user_id TEXT, funcao TEXT);
     INSERT INTO user_profiles VALUES ('usuario', 'ATIVO', 'user', NULL, NULL, 'Nome da Analista'),
@@ -473,6 +473,30 @@ test('um único cotista paga 100% da despesa rateada em três cotas em uma vez',
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status, 'PAGO');
 });
 
+test('contexto da baixa expõe a programação do envio com pagador único', async () => {
+  const db = banco();
+  db.sqlite.exec(`
+    DELETE FROM rateio_despesas;
+    INSERT INTO cotista_aeronave VALUES ('tunna','av');
+    INSERT INTO rateio_despesas (id,lancamento_id,cotista_id,aeronave_id,valor_rateado_centavos,valor_pago_real_centavos,status,pago_por,pago_diretamente) VALUES
+      ('r-tunna','l','tunna','av',15766,0,'EM_ABERTO','tunna',0),
+      ('r-b','l','b','av',15767,0,'EM_ABERTO','tunna',0),
+      ('r-c','l','c','av',15767,0,'EM_ABERTO','tunna',0);
+    UPDATE lancamentos SET valor_centavos = 47300, origem_tipo = 'ENVIO_DESPESA', origem_id = 'envio-programado' WHERE id = 'l';
+    INSERT INTO envio_despesas (id,lancamento_id,tipo,tipo_caixa,grupo_categoria,descricao,aeronave_id,status,pago_por,pago_diretamente,valor,valor_total_despesa,rateio_linhas_json,anexos_json)
+    VALUES ('envio-programado','l','cliente','CLIENTE','CAIXA CLIENTE','Recibo Power Bank','av','CONVERTIDO','tunna',0,473.00,473.00,
+      '[{"cotista_id":"tunna","percentual":33.333,"valor_centavos":15766,"pago_por":"tunna"},{"cotista_id":"b","percentual":33.333,"valor_centavos":15767,"pago_por":"tunna"},{"cotista_id":"c","percentual":33.334,"valor_centavos":15767,"pago_por":"tunna"}]',
+      '[{"id":"anexo-1","tipo":"recibo","numero":"001","url":"https://example.com/recibo.pdf","cotista_id":"tunna"}]');
+  `);
+  const contexto = await contextoBaixaCotista(db, 'l');
+  assert.equal(contexto.programacao_pagamento.pagador_cotista_id, 'tunna');
+  assert.equal(contexto.programacao_pagamento.pagamento_unico, true);
+  assert.equal(contexto.programacao_pagamento.tipo, 'cliente');
+  assert.deepEqual(contexto.programacao_pagamento.cotista_ids, ['tunna', 'b', 'c']);
+  assert.equal(contexto.programacao_pagamento.valor_total_centavos, 47300);
+  assert.ok(contexto.rateios.every((rateio) => rateio.status === 'EM_ABERTO' && Number(rateio.valor_pago_real_centavos || 0) === 0));
+});
+
 test('envio sem lançamento só conclui após os dois cotistas, inclusive saldo nulo', async () => {
   const db=banco(false);await settleCotista(db,'l',baixa('a'),'usuario');
   assert.equal(db.sqlite.prepare('SELECT status FROM envio_despesas').get().status,'EMAIL_ENVIADO');
@@ -541,7 +565,6 @@ test('fechamento valida o perfil e registra baixa direta por sócio sem moviment
     UPDATE cotista_aeronave SET socio_id = id;
     ALTER TABLE contas_areceber ADD COLUMN movimentos_id TEXT;
     ALTER TABLE envio_despesas ADD COLUMN movimentos_holding_id TEXT;
-    ALTER TABLE envio_despesas ADD COLUMN movimentacao_id TEXT;
     CREATE TABLE hold_socios (id TEXT, nome TEXT);
     CREATE TABLE movimentos_holding (id TEXT PRIMARY KEY, aeronave_id TEXT, descricao TEXT, tipo_caixa TEXT,
       fluxo TEXT, status TEXT, pago_diretamente INTEGER, data_pagamento TEXT, conta_bancaria_id TEXT, registrado_por TEXT, atualizado_em TEXT, valor_centavos INTEGER NOT NULL CHECK(valor_centavos > 0));
