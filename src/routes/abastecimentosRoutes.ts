@@ -164,6 +164,21 @@ abastecimentosRoutes.get('/api/interno/abastecimentos', async c => {
   const query = `SELECT a.*, ar.matricula_registro, ar.fabricante, ar.modelo,
       f.nome_fornecedor AS fornecedor_nome, f.nome_fornecedor AS fornecedor_apelido,
       cl.razao_social AS cliente_nome, hs.nome AS socio_nome,
+      CASE WHEN EXISTS (
+        SELECT 1 FROM envio_despesas_origem eo
+        JOIN envio_despesas e ON e.id = eo.envio_id
+        WHERE eo.origem_tipo = 'ABASTECIMENTO' AND eo.origem_id = a.id
+          AND UPPER(COALESCE(e.status, '')) = 'CONVERTIDO'
+          AND (e.lancamento_id IS NOT NULL OR e.movimentacao_id IS NOT NULL)
+          AND (
+            EXISTS (SELECT 1 FROM rateio_despesas rd
+              WHERE rd.lancamento_id = COALESCE(e.lancamento_id, e.id)
+                AND UPPER(COALESCE(rd.status, '')) <> 'CANCELADO')
+            OR EXISTS (SELECT 1 FROM rateio_hold rh
+              WHERE (rh.movimento_id = COALESCE(e.movimentos_holding_id, e.movimentacao_id, e.id) OR rh.origem_id = e.id)
+                AND UPPER(COALESCE(rh.status, '')) <> 'CANCELADO')
+          )
+      ) THEN 1 ELSE 0 END AS pagamento_rateado,
       COALESCE((SELECT ad.nome FROM aerodromo ad WHERE ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) LIMIT 1), a.local) AS aerodromo_nome,
       COALESCE((SELECT ad.designativo_icao FROM aerodromo ad WHERE ad.id = a.local OR upper(trim(ad.designativo_icao)) = upper(trim(a.local)) LIMIT 1), a.local) AS aerodromo_icao
     FROM abastecimentos a

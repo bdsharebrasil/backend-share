@@ -242,13 +242,40 @@ enviosPagamentoRoutes.get('/envios-pagamento/despesas-origem', async (c) => {
     let registros: Record<string, unknown>[] = []
     if (origem === 'ABASTECIMENTO') {
       const result = await db.prepare(`SELECT a.id, a.numero_voo, a.aeronave_id, a.data AS data_despesa,
-        a.valor_total AS valor, COALESCE(f.nome_fornecedor, '') AS fornecedor,
+        a.valor_total AS valor, COALESCE(f.nome_fornecedor, '') AS fornecedor, a.fornecedor_id,
         a.comanda_url, a.nota_url, a.boleto_url, a.numero_comanda, a.numero_nf,
-        a.trecho, a.local, a.tipo_combustivel AS descricao
-        FROM abastecimentos a LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id
+        a.trecho, a.local, a.tipo_combustivel AS descricao,
+        ar.matricula_registro, COALESCE(cl.razao_social, hs.nome, 'Cotista não informado') AS cotista_nome
+        FROM abastecimentos a
+        LEFT JOIN fornecedores_combustivel f ON f.id = a.fornecedor_id
+        LEFT JOIN aeronave ar ON ar.id = a.aeronave_id
+        LEFT JOIN cliente cl ON cl.id = a.cliente_id
+        LEFT JOIN hold_socios hs ON hs.id = a.socio_id
         WHERE a.aeronave_id = ?${numeroVoo ? ' AND TRIM(a.numero_voo) = ?' : ''}
         ORDER BY date(a.data) DESC, a.id DESC LIMIT 100`).bind(...([aeronaveId, ...(numeroVoo ? [numeroVoo] : [])] as string[])).all<Record<string, unknown>>()
-      registros = result.results ?? []
+      const abastecimentos = result.results ?? []
+      const ids = abastecimentos.map((item) => String(item.id ?? '')).filter(Boolean)
+      const anexosRateio = ids.length
+        ? await db.prepare(`SELECT aa.abastecimento_id,
+              COALESCE((SELECT ca.id FROM cotista_aeronave ca
+                WHERE ca.aeronave_id = a.aeronave_id
+                  AND ((aa.cotista_tipo = 'cliente' AND ca.cliente_id = aa.cotista_id)
+                    OR (aa.cotista_tipo = 'socio' AND ca.socio_id = aa.cotista_id))
+                LIMIT 1), aa.cotista_id) AS cotista_id,
+              aa.numero_comanda, aa.numero_nf, aa.comanda_url, aa.nota_url, aa.boleto_url
+            FROM abastecimento_rateio_anexos aa
+            JOIN abastecimentos a ON a.id = aa.abastecimento_id
+            WHERE aa.abastecimento_id IN (${ids.map(() => '?').join(',')}) ORDER BY aa.criado_em ASC, aa.id ASC`)
+            .bind(...ids).all<Record<string, unknown>>().catch(() => ({ results: [] }))
+        : { results: [] }
+      const porAbastecimento = new Map<string, Record<string, unknown>[]>()
+      for (const anexo of anexosRateio.results ?? []) {
+        const key = String(anexo.abastecimento_id ?? '')
+        const lista = porAbastecimento.get(key) ?? []
+        lista.push(anexo)
+        porAbastecimento.set(key, lista)
+      }
+      registros = abastecimentos.map((item) => ({ ...item, anexos_rateio: porAbastecimento.get(String(item.id ?? '')) ?? [] }))
     } else if (origem === 'RECIBOS') {
       const result = await db.prepare(`SELECT r.id, r.numero_voo, r.aeronave_id, r.data_emissao AS data_despesa,
         r.valor / 100.0 AS valor, '' AS fornecedor,
