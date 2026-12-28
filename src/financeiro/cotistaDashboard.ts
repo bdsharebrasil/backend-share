@@ -260,6 +260,9 @@ export function consolidarRateiosLancamentos(
         // O item exibido não é um lançamento: a baixa usa os IDs dos rateios.
         grupo.lancamento_id = null
         grupo.grupo_envio_legado = grupoLegado
+        // Cada envio legado guardava o valor da sua própria cota como total;
+        // o total exibido é a soma das cotas do grupo (não a primeira linha).
+        grupo.valor_total_centavos = 0
       }
       agrupados.set(lancamentoId, grupo)
       resultado.push(grupo)
@@ -267,6 +270,12 @@ export function consolidarRateiosLancamentos(
 
     const valorRateado = Number(row.valor_rateado_centavos ?? row.valor_centavos ?? 0)
     const valorPago = Number(row.valor_pago_real_centavos ?? 0)
+    // Em grupo legado, cada envio guardava a própria cota como "valor total"
+    // (ex.: 100% da cota). O total da despesa é a soma das cotas; o percentual
+    // exibido por cotista é a participação da cota nesse total.
+    if (grupoLegado) {
+      grupo.valor_total_centavos = Number(grupo.valor_total_centavos ?? 0) + valorRateado
+    }
     const rateioLinhas = grupo.rateio_linhas as Record<string, unknown>[]
     rateioLinhas.push({
       id: row.id,
@@ -274,6 +283,9 @@ export function consolidarRateiosLancamentos(
       cotista_nome: row.participante_nome,
       percentual_sociedade: row.percentual_sociedade,
       percentual_uso: row.percentual_uso,
+      // Percentual de exibição do grupo legado: cota ÷ total do grupo.
+      // Recalculado ao fim do agrupamento; aqui nasce com o percentual gravado.
+      percentual_exibicao: row.percentual_uso ?? row.percentual_sociedade ?? null,
       valor_rateado_centavos: valorRateado,
       valor_pago_real_centavos: valorPago,
       data_vencimento: row.data_vencimento,
@@ -313,6 +325,19 @@ export function consolidarRateiosLancamentos(
     grupo.pago_diretamente = rateiosAtuais.length > 0 && rateiosAtuais.every((rateio) =>
       rateio.pago_diretamente === true || Number(rateio.pago_diretamente ?? 0) === 1,
     ) ? 1 : 0
+
+    if (grupoLegado) {
+      const totalGrupo = Number(grupo.valor_total_centavos ?? 0)
+      const somaCotas = rateiosAtuais.reduce((soma, rateio) => soma + Number(rateio.valor_rateado_centavos ?? 0), 0)
+      // Só recalcula quando o percentual gravado não fecha 100% no grupo
+      // (legado com 100% por envio). Grupos já corretos mantêm o percentual.
+      const somaUso = rateiosAtuais.reduce((soma, rateio) => soma + Number(rateio.percentual_uso ?? rateio.percentual_sociedade ?? 0), 0)
+      if (totalGrupo > 0 && somaCotas > 0 && Math.abs(somaUso - 100) > 0.01) {
+        for (const rateio of rateiosAtuais) {
+          rateio.percentual_exibicao = Number(rateio.valor_rateado_centavos ?? 0) / totalGrupo * 100
+        }
+      }
+    }
   }
 
   return resultado
