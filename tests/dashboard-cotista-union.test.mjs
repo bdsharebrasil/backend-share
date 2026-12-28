@@ -203,9 +203,35 @@ test("despesa legada de envios separados aparece como uma linha só com % e valo
   assert.equal(rows[0].lancamento_id, null, "item legado não é um lançamento-pai");
   assert.equal(rows[0].grupo_envio_legado, "4c54a8a5-dd27-4225-8c4e-5888442aa537");
   assert.equal(rows[0].valor_rateado_centavos, 47300);
+  assert.equal(rows[0].valor_total_centavos, 47300, "total do grupo legado é a soma das cotas");
   assert.equal(rows[0].rateio_linhas.length, 3);
   assert.deepEqual(rows[0].rateio_linhas.map((item) => item.valor_rateado_centavos), [15767, 15767, 15766]);
   assert.ok(rows[0].rateio_linhas.every((item) => Math.abs(item.percentual_uso - 33.33333333333333) < 0.0001));
+});
+
+test("hangaragem legada soma o total das cotas e recalcula o percentual de exibição", () => {
+  const linhas = [
+    { id: "h-1", lancamento_id: "envio-h1", origem_rateio: "rateio_despesas", participante_id: "cotista-a", participante_nome: "Cotista A", percentual_uso: 100, percentual_sociedade: 25, valor_rateado_centavos: 400000, valor_total_centavos: 400000, valor_pago_real_centavos: 0, pago_por: null, pago_diretamente: 0, status: "EM_ABERTO", grupo_envio_legado: "ca2e6e78-136a-4d1c-b331-2eba8b0eb6d5" },
+    { id: "h-2", lancamento_id: "envio-h2", origem_rateio: "rateio_despesas", participante_id: "cotista-b", participante_nome: "Cotista B", percentual_uso: 100, percentual_sociedade: 25, valor_rateado_centavos: 400000, valor_total_centavos: 400000, valor_pago_real_centavos: 0, pago_por: null, pago_diretamente: 0, status: "EM_ABERTO", grupo_envio_legado: "ca2e6e78-136a-4d1c-b331-2eba8b0eb6d5" },
+  ];
+  const [grupo] = consolidarRateiosLancamentos(linhas);
+  assert.equal(grupo.valor_total_centavos, 800000, "400000 + 400000 = R$ 8.000,00");
+  assert.equal(grupo.valor_rateado_centavos, 800000);
+  assert.ok(grupo.rateio_linhas.every((item) => Math.abs(item.percentual_exibicao - 50) < 0.0001), "cada cota é 50% do total do grupo");
+  assert.equal(grupo.pago_por, null);
+});
+
+test("hangaragem de janeiro preserva os três pagadores distintos nas linhas", () => {
+  const linhas = [
+    { id: "j-1", lancamento_id: "envio-j1", origem_rateio: "rateio_despesas", participante_id: "cotista-a", participante_nome: "Cotista A", percentual_uso: 100, percentual_sociedade: 33.333, valor_rateado_centavos: 333334, valor_total_centavos: 333334, valor_pago_real_centavos: 333334, pago_por: "cotista-a", pago_diretamente: 1, status: "PAGO_DIRETAMENTE", grupo_envio_legado: "e7523d6e-c345-4072-9592-55642419405c" },
+    { id: "j-2", lancamento_id: "envio-j2", origem_rateio: "rateio_despesas", participante_id: "cotista-b", participante_nome: "Cotista B", percentual_uso: 100, percentual_sociedade: 33.333, valor_rateado_centavos: 333333, valor_total_centavos: 333333, valor_pago_real_centavos: 333333, pago_por: "cotista-b", pago_diretamente: 1, status: "PAGO_DIRETAMENTE", grupo_envio_legado: "e7523d6e-c345-4072-9592-55642419405c" },
+    { id: "j-3", lancamento_id: "envio-j3", origem_rateio: "rateio_despesas", participante_id: "cotista-c", participante_nome: "Cotista C", percentual_uso: 100, percentual_sociedade: 33.333, valor_rateado_centavos: 333333, valor_total_centavos: 333333, valor_pago_real_centavos: 333333, pago_por: "cotista-c", pago_diretamente: 1, status: "PAGO_DIRETAMENTE", grupo_envio_legado: "e7523d6e-c345-4072-9592-55642419405c" },
+  ];
+  const [grupo] = consolidarRateiosLancamentos(linhas);
+  assert.equal(grupo.valor_total_centavos, 1000000, "333334 + 333333 + 333333 = R$ 10.000,00");
+  assert.deepEqual(grupo.rateio_linhas.map((item) => item.pago_por), ["cotista-a", "cotista-b", "cotista-c"]);
+  assert.equal(grupo.pago_por, null, "grupo com vários pagadores não afirma pagador único no item");
+  assert.ok(grupo.rateio_linhas.every((item) => Math.abs(item.percentual_exibicao - item.valor_rateado_centavos / 10000) < 0.001));
 });
 
 test("projeção do UNION expõe grupo_envio_legado na mesma posição nas quatro fontes", () => {
