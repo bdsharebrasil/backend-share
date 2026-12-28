@@ -429,6 +429,10 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
   const colunasRateio = new Set((esquemaRateio.results || []).map(col => String(col.name)))
   const candidatasAnexo = ['url_recibo', 'url_nf', 'url_boleto', 'url_doc', 'documento_url', 'url_demonstrativo', 'comprovante_url']
     .filter(col => colunasRateio.has(col))
+  const colunasDocumento = ['url_nf', 'numero_nf', 'url_recibo', 'numero_recibo', 'url_boleto', 'numero_boleto', 'url_demonstrativo', 'numero_demonstrativo', 'url_doc', 'numero_doc', 'documento_url', 'documento_numero', 'comprovante_url', 'anexos_json']
+    .filter(col => colunasRateio.has(col))
+  const camposDocumento = colunasDocumento.map(col => `r.${col} AS ${col}`).join(', ')
+  const selectDocumentos = camposDocumento ? `, ${camposDocumento}` : ''
   const anexoExpr = candidatasAnexo.length
     ? `COALESCE(${candidatasAnexo.map(col => `NULLIF(TRIM(r.${col}), '')`).join(', ')})`
     : 'NULL'
@@ -439,7 +443,7 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
           ${statusPagamento} AS status,
           ${anexoExpr} AS anexo_url,
           ${anexoExpr} AS url_recibo,
-          'CLIENTE' AS tipo, a.matricula_registro
+          'CLIENTE' AS tipo, a.matricula_registro${selectDocumentos}
        FROM rateio_despesas r
        INNER JOIN cotista_aeronave ca ON ca.id = r.cotista_id
        LEFT JOIN aeronave a ON a.id = r.aeronave_id
@@ -452,7 +456,7 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
           ${statusPagamento} AS status,
           ${anexoExpr} AS anexo_url,
           ${anexoExpr} AS url_recibo,
-          'HOLDING' AS tipo, a.matricula_registro
+          'HOLDING' AS tipo, a.matricula_registro${selectDocumentos}
        FROM rateio_hold r
        INNER JOIN hold_socios hs ON hs.id = r.socio_id
        LEFT JOIN aeronave a ON a.id = r.aeronave_id
@@ -462,7 +466,25 @@ async function despesasFinanceirasPortal(db: D1Database, user: PortalUser) {
         AND UPPER(TRIM(COALESCE(r.status, ''))) NOT IN ('CANCELADO', 'CANCELADA', 'ESTORNO', 'ESTORNADO')
       ORDER BY date(r.data_emissao) DESC, r.id DESC`
   const result = await db.prepare(query).bind(participantId).all<Record<string, unknown>>()
-  return result.results || []
+  return (result.results || []).map(row => {
+    const documentos: Array<{ tipo: string; numero: string | null; url: string }> = []
+    const adicionar = (tipo: string, url: unknown, numero: unknown) => {
+      const valorUrl = String(url || '').trim()
+      if (valorUrl && !documentos.some(doc => doc.url === valorUrl)) documentos.push({ tipo, numero: String(numero || '').trim() || null, url: valorUrl })
+    }
+    adicionar('Nota fiscal', row.url_nf, row.numero_nf)
+    adicionar('Recibo', row.url_recibo, row.numero_recibo)
+    adicionar('Boleto', row.url_boleto, row.numero_boleto)
+    adicionar('Demonstrativo', row.url_demonstrativo, row.numero_demonstrativo)
+    adicionar('Documento', row.url_doc || row.documento_url, row.numero_doc || row.documento_numero)
+    adicionar('Comprovante', row.comprovante_url, null)
+    try {
+      const extras = JSON.parse(String(row.anexos_json || '[]'))
+      if (Array.isArray(extras)) extras.forEach((doc: Record<string, unknown>) => adicionar(String(doc.nome || doc.tipo || 'Documento'), doc.url || doc.arquivo_url, doc.numero))
+    } catch { /* ignore malformed legacy metadata */ }
+    if (!documentos.length && row.anexo_url) adicionar('Anexo', row.anexo_url, null)
+    return { ...row, documentos, quantidade_documentos: documentos.length }
+  })
 }
 
 function resumirDespesasPortal(despesas: Record<string, unknown>[], mes?: string) {
@@ -813,7 +835,12 @@ portalRoutes.get('/api/portal/aeronave/:aeronaveId/dashboard', async c => {
       distanciaNm: Number(Number(linha?.distancia_nm || 0).toFixed(2)),
       horasNoturnas: Number(Number(linha?.horas_noturnas || 0).toFixed(4)) }
   })
-  const destinosMaisVisitados = (destinos.results || []).map(row => ({ destino: String(row.destino || 'Não informado'), quantidade: Number(row.quantidade || 0) }))
+  const destinosMaisVisitados = await Promise.all((destinos.results || []).map(async row => {
+    const destino = String(row.destino || 'Não informado')
+    const aerodromo = await c.env.SHARE_DB.prepare('SELECT coordenadas FROM aerodromo WHERE UPPER(TRIM(designativo_icao)) = UPPER(TRIM(?1)) LIMIT 1')
+      .bind(destino).first<{ coordenadas?: string }>().catch(() => null)
+    return { destino, quantidade: Number(row.quantidade || 0), coordenadas: aerodromo?.coordenadas || null }
+  }))
   const etapasPeriodo = Number(curiosidadePeriodo?.etapas || 0)
   const tempoVooPeriodo = Number(curiosidadePeriodo?.tempo_voo_horas || 0)
   const tempoTotalPeriodo = Number(curiosidadePeriodo?.tempo_total_horas || 0)
