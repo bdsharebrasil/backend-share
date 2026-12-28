@@ -470,6 +470,16 @@ test('um único cotista paga 100% da despesa rateada em três cotas em uma vez',
     ['r-c', 15767, 0, 'tunna', 'PAGO_DIRETAMENTE'],
     ['r-tunna', 15766, 47300, 'tunna', 'PAGO_DIRETAMENTE'],
   ]);
+  // Cada cota liquidada registra sua parcela: a da pagadora com o desembolso
+  // integral e as demais com valor 0 (sem duplicar o pagamento).
+  const parcelasPorRateio = db.sqlite.prepare('SELECT id, baixas_json FROM rateio_despesas ORDER BY id').all()
+    .map((linha) => ({ id: linha.id, parcelas: JSON.parse(linha.baixas_json || '[]') }));
+  assert.deepEqual(parcelasPorRateio.map(({ id, parcelas }) => [id, parcelas.length, parcelas[0]?.pagador_cotista_id, parcelas[0]?.valor_centavos, parcelas[0]?.status]), [
+    ['r-b', 1, 'tunna', 0, 'CONFIRMADO'],
+    ['r-c', 1, 'tunna', 0, 'CONFIRMADO'],
+    ['r-tunna', 1, 'tunna', 47300, 'CONFIRMADO'],
+  ]);
+  assert.equal(parcelasPorRateio.reduce((soma, item) => soma + item.parcelas.reduce((s, p) => s + Number(p.valor_centavos || 0), 0), 0), 47300, 'o desembolso total não é duplicado nas cotas alheias');
   assert.equal(db.sqlite.prepare("SELECT status FROM lancamentos WHERE id='l'").get().status, 'PAGO');
 });
 
