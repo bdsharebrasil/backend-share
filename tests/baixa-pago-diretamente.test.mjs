@@ -6,6 +6,7 @@ const [kernel, routes] = await Promise.all([
   readFile(new URL("../src/financeiro/FinanceiroKernel.ts", import.meta.url), "utf8"),
   readFile(new URL("../src/financeiroRoutes.ts", import.meta.url), "utf8"),
 ]);
+const storage = await readFile(new URL("../src/lib/storage.ts", import.meta.url), "utf8");
 
 const settleReceivable = kernel.slice(
   kernel.indexOf("export async function settleReceivable("),
@@ -35,4 +36,17 @@ test("idempotência da baixa direta usa prefixo literal, sem padrão LIKE/GLOB",
   assert.match(settleCotista, /requestKey\.length > 128/);
   assert.match(settleCotista, /substr\(idempotency_key, 1, \?\) = \?/);
   assert.doesNotMatch(settleCotista, /idempotency_key LIKE/);
+});
+
+test("baixa de contas a pagar aceita lançamento Share pendente sem obrigação vinculada", () => {
+  const rota = routes.slice(routes.indexOf("financeiroRoutes.post('/contas-apagar/:id/baixa'"));
+  assert.match(rota, /SELECT id FROM contas_apagar WHERE id = \?/);
+  assert.match(rota, /SELECT id FROM lancamentos WHERE id = \?/);
+  assert.match(rota, /settleShareExpense\(db, id, body/);
+});
+
+test("leitura de PDF ausente no R2 não converte ausência em erro 500", () => {
+  assert.match(storage, /Number\(dados\.code\) === 10007/);
+  assert.match(storage, /specified key does not exist/);
+  assert.match(storage, /return alternativa \? tentarObjeto\(bucket, alternativa\) : null/);
 });

@@ -9,15 +9,32 @@ export function shareBrasilBucket(c: StorageContext): R2Bucket {
   return c.env.SHARE_FILES || c.env.FILES
 }
 
+function objetoAusente(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false
+  const dados = error as { code?: unknown; status?: unknown; message?: unknown }
+  return Number(dados.code) === 10007
+    || Number(dados.status) === 404
+    || String(dados.message ?? '').toLowerCase().includes('specified key does not exist')
+}
+
+async function tentarObjeto(bucket: R2Bucket, key: string): Promise<R2ObjectBody | null> {
+  try {
+    return await bucket.get(key)
+  } catch (error) {
+    if (objetoAusente(error)) return null
+    throw error
+  }
+}
+
 export async function getShareBrasilObject(bucket: R2Bucket, key: string): Promise<R2ObjectBody | null> {
   const limpa = String(key || '').replace(/^\/+/, '')
   if (!limpa) return null
-  const object = await bucket.get(limpa)
+  const object = await tentarObjeto(bucket, limpa)
   if (object) return object
   // No bucket `share`, a chave correta não repete a pasta `share/`.
   // Chaves legadas gravadas como `share/...` (ou o contrário) ainda são aceitas.
   const alternativa = limpa.startsWith('share/') ? limpa.slice('share/'.length) : `share/${limpa}`
-  return alternativa ? bucket.get(alternativa) : null
+  return alternativa ? tentarObjeto(bucket, alternativa) : null
 }
 
 export function shareBrasilFileName(name: string): string {

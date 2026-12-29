@@ -1611,10 +1611,23 @@ financeiroRoutes.post('/contas-apagar/:id/agendar', async (c) => {
 
 financeiroRoutes.post('/contas-apagar/:id/baixa', async (c) => {
   try {
+    const db = c.env.SHARE_DB
+    const id = c.req.param('id')
+    const body = await c.req.json().catch(() => ({}))
+    const conta = await db.prepare('SELECT id FROM contas_apagar WHERE id = ?').bind(id).first<{ id: string }>()
+    // A tela de saídas também exibe lançamentos Share que ainda não possuem
+    // uma linha em contas_apagar. Nesse caso, a baixa segue a baixa direta
+    // da despesa, sem exigir a criação de uma obrigação duplicada.
+    if (!conta) {
+      const lancamento = await db.prepare('SELECT id FROM lancamentos WHERE id = ?').bind(id).first<{ id: string }>()
+      if (lancamento) {
+        return c.json(await settleShareExpense(db, id, body, c.get('userId') || null))
+      }
+    }
     const result = await settlePayable(
-      c.env.SHARE_DB,
-      c.req.param('id'),
-      await c.req.json().catch(() => ({})),
+      db,
+      id,
+      body,
       c.get('userId') || null,
     )
     return c.json(result)
