@@ -1643,8 +1643,14 @@ financeiroRoutes.post('/contas-apagar/:id/comprovante-upload', async (c) => {
   const conta = await c.env.SHARE_DB.prepare(
     'SELECT id, colaborador_id, lancamentos_id, status FROM contas_apagar WHERE id = ?',
   ).bind(id).first<{ id: string; colaborador_id: string | null; lancamentos_id: string | null; status: string }>()
-  if (!conta) return c.json({ error: 'conta_a_pagar_nao_encontrada' }, 404)
-  if (['PAGO', 'CANCELADO'].includes(String(conta.status).toUpperCase())) return c.json({ error: 'comprovante_nao_pode_ser_alterado' }, 409)
+  const lancamento = conta
+    ? null
+    : await c.env.SHARE_DB.prepare('SELECT id, status FROM lancamentos WHERE id = ?')
+      .bind(id).first<{ id: string; status: string }>()
+  if (!conta && !lancamento) return c.json({ error: 'conta_a_pagar_nao_encontrada' }, 404)
+  const status = conta?.status ?? lancamento?.status
+  if (['PAGO', 'CANCELADO'].includes(String(status).toUpperCase())) return c.json({ error: 'comprovante_nao_pode_ser_alterado' }, 409)
+  const lancamentoId = conta?.lancamentos_id ?? lancamento?.id ?? null
   const bucket = c.env.SHARE_FILES || c.env.FILES
   if (!bucket) return c.json({ error: 'armazenamento_de_anexos_indisponivel' }, 503)
   const form = await c.req.formData()
@@ -1668,10 +1674,10 @@ financeiroRoutes.post('/contas-apagar/:id/comprovante-upload', async (c) => {
   // Anexar um comprovante não altera status, saldo, rateio nem realiza baixa.
   // Usa o vínculo real da conta: nunca confunde ID de conta ou de rateio com lançamento.
   try {
-    if (conta.lancamentos_id) {
+    if (lancamentoId) {
       await c.env.SHARE_DB.prepare(
         'UPDATE lancamentos SET comprovante_url = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ?',
-      ).bind(url, conta.lancamentos_id).run()
+      ).bind(url, lancamentoId).run()
     }
   } catch (error) {
     await bucket.delete(key).catch(() => undefined)

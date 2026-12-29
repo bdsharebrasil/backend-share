@@ -45,6 +45,13 @@ test("baixa de contas a pagar aceita lançamento Share pendente sem obrigação 
   assert.match(rota, /settleShareExpense\(db, id, body/);
 });
 
+test("upload de comprovante aceita lançamento pendente sem conta a pagar", () => {
+  const rota = routes.slice(routes.indexOf("financeiroRoutes.post('/contas-apagar/:id/comprovante-upload'"));
+  assert.match(rota, /SELECT id, status FROM lancamentos WHERE id = \?/);
+  assert.match(rota, /const lancamentoId = conta\?\.lancamentos_id \?\? lancamento\?\.id/);
+  assert.match(rota, /UPDATE lancamentos SET comprovante_url/);
+});
+
 test("leitura de PDF ausente no R2 não converte ausência em erro 500", () => {
   assert.match(storage, /Number\(dados\.code\) === 10007/);
   assert.match(storage, /specified key does not exist/);
