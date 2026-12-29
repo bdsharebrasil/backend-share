@@ -123,6 +123,13 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
             WHERE COALESCE(cr.status, '') <> 'CANCELADO'
               AND (cr.lancamentos_id = r.lancamento_id OR cr.origem_id = r.lancamento_id OR re.lancamento_cliente_id = r.lancamento_id)))))`
       : '0'
+    const baixaDiretaLancamento = podeDarBaixa
+      ? `(UPPER(COALESCE(l.tipo_caixa, '')) = 'CLIENTE'
+          AND UPPER(COALESCE(l.fluxo, '')) IN ('SAIDA', 'DESPESA')
+          AND UPPER(COALESCE(l.status, '')) NOT IN ('PAGO', 'PAGO_DIRETAMENTE', 'REEMBOLSADO', 'RECEBIDO', 'CONFIRMADO', 'LIQUIDADO', 'CANCELADO', 'ESTORNO')
+          AND COALESCE(l.reembolsavel, 0) = 0
+          AND UPPER(COALESCE(NULLIF(${grupoLancamentoExpr}, ''), 'CAIXA CLIENTE')) = 'CAIXA CLIENTE')`
+      : '0'
     const baixaDiretaHolding = podeDarBaixa && schema.get('rateio_hold')?.has('registrado_por')
       ? `(${rateioEmAberto} AND mh.aeronave_id = r.aeronave_id AND ${condicaoPagamentoDiretoHolding('mh')})`
       : '0'
@@ -228,7 +235,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              l.status, l.observacoes,
              l.email_enviado_em, 'lancamentos' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, (SELECT nome FROM hold_socios WHERE id=ca.socio_id), ca.codigo_cliente, l.cotista_aeronave_id) AS participante_nome,
-             NULL AS lancamento_id, CASE WHEN l.origem_tipo='RECIBO_VOO_EMPRESTIMO' AND l.status IN ('EM_ABERTO','EM_ATRASO') THEN ${podeDarBaixa ? 1 : 0} ELSE 0 END AS baixa_direta, NULL AS grupo_envio_legado, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
+             NULL AS lancamento_id, ${baixaDiretaLancamento} AS baixa_direta, NULL AS grupo_envio_legado, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
         FROM lancamentos l
         LEFT JOIN cotista_aeronave ca ON ca.id = l.cotista_aeronave_id
         LEFT JOIN cliente cl ON cl.id = ca.cliente_id
