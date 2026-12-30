@@ -94,20 +94,29 @@ export function calcularBalancoMensal(
         .filter(p => String(p.status || '').toUpperCase() === 'CONFIRMADO')
       const valorAtual = centavos(r.pagoReal)
       const totalEventos = eventos.reduce((s, p) => s + centavos(p.valor), 0)
-      const pagadoresEventos = eventos
-        .filter(p => (p.tipoPagador || (p.pagadorId ? 'COTISTA' : '')).toUpperCase() === 'COTISTA')
-        .map(p => p.pagadorId)
+      const pagamentosCotista = eventos.filter(p =>
+        (p.tipoPagador || (p.pagadorId ? 'COTISTA' : '')).toUpperCase() === 'COTISTA')
+      const pagadoresEventos = pagamentosCotista.map(p => p.pagadorId)
+      if (pagamentosCotista.some(p => !p.pagadorId)) {
+        avisos.add('Pagamento sem cotista identificável no mesmo grupo: revisar pagador; caixa conjunto não é pagamento pessoal.')
+      }
+      const parcelasContradizemResumo = eventos.length > 0 && (
+        totalEventos !== valorAtual
+        || pagamentosCotista.some(p => !p.pagadorId || !r.pagadorId || p.pagadorId !== r.pagadorId)
+      )
+      if (parcelasContradizemResumo) {
+        avisos.add('Parcelas divergem do pagador ou do valor pago no rateio: conciliar antes de fechar.')
+      }
       const eventosNoCorte = eventos.filter(p => Boolean(p.data) && p.data.slice(0, 10) <= fim)
       const totalEventosNoCorte = eventosNoCorte.reduce((s, p) => s + centavos(p.valor), 0)
       const pagadoresNoCorte = eventosNoCorte.map(p => p.pagadorId)
       const umCotistaPagouTudo = totalEventosNoCorte >= custoGrupo && pagadoresNoCorte.length > 0
         && pagadoresNoCorte.every(id => id && id === pagadoresNoCorte[0])
-      // O ledger é um detalhamento, não evidência suficiente para sobrepor o
-      // estado vigente do rateio. Só usá-lo quando fecha o total atual e não
-      // contradiz o pagador hoje registrado; pagamentos antigos/estornados ou
-      // parcelas órfãs não podem ressuscitar baixa nem trocar o pagador.
+      // O ledger só substitui o resumo vigente quando reconcilia com seu valor
+      // e pagador. Divergências geram aviso e mantêm o resumo como referência,
+      // impedindo que parcelas antigas alterem o crédito sem conciliação.
       const eventosAtuais = valorAtual > 0 && eventos.length > 0 && totalEventos === valorAtual
-        && (!r.pagadorId || pagadoresEventos.includes(r.pagadorId))
+        && (!r.pagadorId || pagadoresEventos.every(id => id === r.pagadorId))
       if (eventosAtuais) {
         for (const pagamento of eventos) {
           if ((pagamento.tipoPagador || (pagamento.pagadorId ? 'COTISTA' : '')).toUpperCase() !== 'COTISTA') continue

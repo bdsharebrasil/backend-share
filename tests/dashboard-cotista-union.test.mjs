@@ -161,7 +161,10 @@ test("balanço usa o pagamento real e mantém IDs na matriz de compensação", (
 test("consulta do balanço não limita o histórico e separa período exibido do acumulado", () => {
   assert.doesNotMatch(source, /ORDER BY 4 DESC, 1 DESC LIMIT 1000/);
   assert.match(source, /consolidarRateiosLancamentos\(rowsComDocumentos\.filter\(dentroDoPeriodo\)\)/);
-  assert.match(source, /const compensacao = calcularCompensacaoBalanco\(rows\.filter\(row=>!String\(row\.id\)\.startsWith\('emprestimo:'\)\), participantesPermitidos\)/);
+  assert.match(source, /calcularBalancoMensal\(\s*dados\.participantes, dados\.rateios, dados\.pagamentos, dados\.ajustes/);
+  assert.match(source, /const precisaBalancoDetalhado = Boolean\(aeronaveId && !cotistaId\)/);
+  assert.match(source, /compensacao = null\s+balancoDetalhadoErro =/);
+  assert.match(source, /\.\.\.\(compensacao \?\? \{\}\)/);
   assert.doesNotMatch(source, /filtrosCliente\.push\('date\(r\.data_emissao\) >= date\(\?\)'\)/);
   assert.doesNotMatch(source, /filtrosMovimento\.push\('date\(mh\.data_emissao\) >= date\(\?\)'\)/);
 });
