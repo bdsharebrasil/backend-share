@@ -12,6 +12,7 @@ import {
 import { parcelasDoRateio } from './baixasRateio'
 import { usuarioPodeDarBaixaDireta } from './financeiroAuth'
 import { buildLancamentoSemRateioPredicate, calcularCompensacaoBalanco, consolidarRateiosLancamentos, resumirHoldings } from './cotistaDashboard'
+import { calcularBalancoMensal } from './balancoMensal'
 import { calcularMediasCotista, calcularMediasCotistaPorMes, type VooMediasCotista } from './mediasCotista'
 import { montarRelatorioGeral, type CustoBruto, type VooMes } from './relatorioGeralCotista'
 import { errorResponse } from './errorResponse'
@@ -440,7 +441,10 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const participantesPermitidos = aeronaveId
       ? new Set((await listar(db, 'SELECT id, socio_id FROM cotista_aeronave WHERE aeronave_id = ?', aeronaveId)).flatMap(row => [String(row.id), row.socio_id ? String(row.socio_id) : null].filter(Boolean) as string[]))
       : undefined
-    const compensacao = calcularCompensacaoBalanco(rows.filter(row=>!String(row.id).startsWith('emprestimo:')), participantesPermitidos)
+    const precisaBalancoDetalhado = Boolean(aeronaveId && !cotistaId)
+    let compensacao = precisaBalancoDetalhado
+      ? null
+      : calcularCompensacaoBalanco(rows.filter(row=>!String(row.id).startsWith('emprestimo:')), participantesPermitidos)
     const filtrosVoos: string[] = ['l.aeronave_id = ?']
     const paramsVoos: unknown[] = [aeronaveId]
     if (inicio) { filtrosVoos.push('date(l.data_registro) >= date(?)'); paramsVoos.push(inicio) }
@@ -466,12 +470,37 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     // A falha da extensão não derruba as abas existentes. Nunca amplia consulta individual.
     let balancoFontes = null
     let balancoDetalhadoErro: string | null = null
+    let balancoAvisos: string[] | null = null
     if (aeronaveId && !cotistaId) {
       try {
-        const dados = await carregarDadosBalancoMensal(db, aeronaveId, fim || new Date().toISOString().slice(0, 10))
+        const dataCorte = fim || new Date().toISOString().slice(0, 10)
+        const dados = await carregarDadosBalancoMensal(db, aeronaveId, dataCorte)
+        const balanco = calcularBalancoMensal(
+          dados.participantes, dados.rateios, dados.pagamentos, dados.ajustes, '2000-01-01', dataCorte,
+        )
+        const clientes = balanco.saldos.filter(saldo => saldo.dominio === 'CLIENTES')
+        const idsClientes = clientes.map(saldo => saldo.id)
+        const matrizCompensacao = Object.fromEntries(idsClientes.map(credor => [
+          credor, Object.fromEntries(idsClientes.map(devedor => [devedor, 0])),
+        ]))
+        for (const acerto of balanco.compensacoes) {
+          matrizCompensacao[acerto.paraId][acerto.deId] += acerto.valorCentavos
+        }
+        compensacao = {
+          saldos: clientes.map(saldo => ({
+            cotista: saldo.nome,
+            cotistaId: saldo.id,
+            totalPagoCentavos: saldo.pagoCentavos,
+            totalDevidoCentavos: saldo.devidoCentavos,
+            saldoCentavos: saldo.saldoCentavos,
+          })),
+          matrizCompensacao,
+        }
+        balancoAvisos = balanco.avisos
         balancoFontes = { versao: 1, aeronaveId, participantes: dados.participantes, rateios: dados.rateios, pagamentos: dados.pagamentos, ajustes: dados.ajustes }
       } catch (e) {
         console.error('Falha ao carregar balanço detalhado', e)
+        compensacao = null
         balancoDetalhadoErro = 'Não foi possível carregar rateios e pagamentos. Verifique a migração 20261006_balanco.sql e os vínculos dos dados.'
       }
     }
@@ -508,7 +537,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const custosEmprestimo = aeronaveId && !cotistaId && schema.has('custos_voos_emprestimo')
       ? await listarCustosEmprestimo(db,aeronaveId,inicio || null,fim || null)
       : []
-    return c.json({ custos_voos_emprestimo: custosEmprestimo, balanco_fontes: balancoFontes, balanco_detalhado_erro: balancoDetalhadoErro, balanco_operacional: balancoOperacional, emprestimos_aeronave: emprestimosAeronave, balanco_escopo: cotistaId ? 'cotista' : aeronaveId ? 'aeronave' : 'geral', lancamentos, ...compensacao, holdings, movimentos_holding: extratoHolding, medias, medias_mensais: mediasMensais, resumo: { entradas, saidas, saldo: entradas - saidas, custo_rateado: [...porMes.values()].reduce((total, item) => total + item.custoRateado, 0), pendentes: lancamentos.filter(row => ['EM_ABERTO', 'EM_ATRASO'].includes(String(row.status).toUpperCase())).length, media_mensal: porMes.size ? saidas / porMes.size : 0, media_lancamento: lancamentos.length ? saidas / lancamentos.length : 0 }, fechamento_mensal: [...porMes.values()].sort((a, b) => a.mes.localeCompare(b.mes)), ranking_gastos: [...porCategoria.entries()].map(([categoria, value]) => ({ categoria, ...value })).sort((a, b) => b.valor - a.valor), ranking_cotistas: [] })
+    return c.json({ custos_voos_emprestimo: custosEmprestimo, balanco_fontes: balancoFontes, balanco_detalhado_erro: balancoDetalhadoErro, balanco_avisos: balancoAvisos, balanco_operacional: balancoOperacional, emprestimos_aeronave: emprestimosAeronave, balanco_escopo: cotistaId ? 'cotista' : aeronaveId ? 'aeronave' : 'geral', lancamentos, ...(compensacao ?? {}), holdings, movimentos_holding: extratoHolding, medias, medias_mensais: mediasMensais, resumo: { entradas, saidas, saldo: entradas - saidas, custo_rateado: [...porMes.values()].reduce((total, item) => total + item.custoRateado, 0), pendentes: lancamentos.filter(row => ['EM_ABERTO', 'EM_ATRASO'].includes(String(row.status).toUpperCase())).length, media_mensal: porMes.size ? saidas / porMes.size : 0, media_lancamento: lancamentos.length ? saidas / lancamentos.length : 0 }, fechamento_mensal: [...porMes.values()].sort((a, b) => a.mes.localeCompare(b.mes)), ranking_gastos: [...porCategoria.entries()].map(([categoria, value]) => ({ categoria, ...value })).sort((a, b) => b.valor - a.valor), ranking_cotistas: [] })
   } catch (error) { return errorResponse(c, error) }
 }
 

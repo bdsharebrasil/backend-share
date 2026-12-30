@@ -79,6 +79,33 @@ test('pagamento atual acima do devido do rateio não inventa cobertura de outro 
  assert.ok(r.avisos.some(a=>a.includes('excedente não atribuído')))
  assert.throws(()=>simularProximaDespesa(r,10000,[{id:'a',peso:60},{id:'b',peso:40}]),/Concilie/)
 })
+test('parcelas que divergem do valor ou do pagador não caem no resumo legado',()=>{
+ for (const [pagoReal,pagadorId,valorEvento,pagadorEvento] of [
+  [50000,'a',40000,'a'],
+  [50000,'a',50000,'b'],
+ ]) {
+  const r=run([linha('1','a',50000,pagoReal,pagadorId)],[
+   {id:'p',rateioId:'1',pagadorId:pagadorEvento,valor:valorEvento,data:'2026-10-04',status:'CONFIRMADO'},
+  ])
+  assert.equal(r.pagoPessoalCentavos,50000)
+  assert.ok(r.avisos.some(a=>a.includes('Parcelas divergem')))
+  assert.throws(()=>simularProximaDespesa(r,10000,[{id:'a',peso:50},{id:'b',peso:50}]),/Concilie/)
+ }
+})
+test('rateio legado pago sem data exige conciliação e não entra como pagamento',()=>{
+ const r=run([linha('1','a',50000,50000,'a',{dataPagamento:null})])
+ assert.equal(r.pagoPessoalCentavos,0)
+ assert.ok(r.avisos.some(a=>a.includes('Pagamento atual sem data')))
+ assert.throws(()=>simularProximaDespesa(r,10000,[{id:'a',peso:50},{id:'b',peso:50}]),/Concilie/)
+})
+test('pagamento acima do custo sem origem não cobre rateio de outra despesa',()=>{
+ const a=linha('1','a',50000,100000,'a',{origemChave:'SEM_VINCULO:um'})
+ const b=linha('2','b',50000,0,null,{origemChave:'SEM_VINCULO:dois'})
+ const r=run([a,b])
+ assert.deepEqual(r.compensacoes,[])
+ assert.ok(r.avisos.some(a=>a.includes('supera o custo')))
+ assert.ok(r.avisos.some(a=>a.includes('sem origem identificada')))
+})
 test('ajuste de B para C transfere cobertura somente para C, sem redistribuir para A',()=>{
  const r=run([linha('1','a',50000),linha('2','b',40000,40000,'a'),linha('3','c',10000)],[
   {id:'p-b',rateioId:'2',pagadorId:'a',valor:40000,data:'2026-10-04',status:'CONFIRMADO'},
