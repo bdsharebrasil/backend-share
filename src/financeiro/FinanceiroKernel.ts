@@ -2908,6 +2908,7 @@ export async function settlePayable(db: Database, payableId: string, body: Row, 
     updateStatement(db, schema, 'contas_apagar', { status: 'PAGO', data_pagamento: paymentDate, banco_pagamento: bank, comprovante_pagamento_url: comprovante, atualizado_em: now }, 'id = ?', [payableId]),
     ...(lancamentoId ? [updateStatement(db, schema, 'lancamentos', { ...(caixa === 'SHARE' ? camposBaixaShare(schema, body, amount) : {}), status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('lancamentos')?.has('pago_por') ? { pago_por: nullableText(body.pago_por ?? body.pagoPor) } : {}), ...(schema.get('lancamentos')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}), atualizado_em: now }, 'id = ?', [lancamentoId])] : []),
     ...(movimentoHoldingId ? [updateStatement(db, schema, 'movimentos_holding', { status: 'PAGO', data_pagamento: paymentDate, conta_bancaria_id: bank, comprovante_url: comprovante, forma_pagamento: nullableText(body.forma_pagamento ?? body.formaPagamento), ...(schema.get('movimentos_holding')?.has('registrado_por') && registradoPor ? { registrado_por: registradoPor } : {}), atualizado_em: now }, 'id = ?', [movimentoHoldingId]), db.prepare("UPDATE rateio_hold SET status = 'PAGO', data_pagamento = ?, valor_pago_real_centavos = valor_rateado_centavos, atualizado_em = CURRENT_TIMESTAMP WHERE movimento_id = ? AND status <> 'CANCELADO'").bind(paymentDate, movimentoHoldingId)] : []),
+    ...(lancamentoId && caixa === 'SHARE' ? await cobrancaReciboColaboradorStatements(db, schema, lancamentoId, paymentDate, userId) : []),
     auditStatement(db, schema, 'contas_apagar', payableId, 'BAIXA', userId, amount, divergencia.efetivo, divergencia.motivo ?? divergencia.observacoes, requestKey),
     ...(purchase ? [
       db.prepare("UPDATE envio_despesas SET status = 'CONCLUIDO', atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND status IN ('APROVADO', 'CONVERTIDO')").bind(purchase.id),
@@ -4360,6 +4361,123 @@ export async function emitirReciboSaida(db: Database, body: Row, userId: string 
   return issueReceiptInternal(db, body, userId, buildReceiptSaida)
 }
 
+async function validarCobrancaReciboColaborador(db: Database, input: Row) {
+  if (text(input.tipo_recibo) !== 'recibo_colaborador') {
+    throw new FinanceError('A cobrança do cotista só existe no recibo de colaborador', 'cobranca_tipo_recibo_invalido')
+  }
+  if (upper(input.grupo_categoria) !== 'DESPESAS REEMBOLSÁVEIS' || !text(input.aeronave_id)) {
+    throw new FinanceError('A cobrança do cotista exige uma despesa de aeronave', 'cobranca_exige_despesa_aeronave')
+  }
+  const schema = await loadSchema(db)
+  if (!schema.get('recibos')?.has('cobranca_cotista_id')) {
+    throw new FinanceError('Atualização de banco necessária para cobrar o cotista', 'schema_cobranca_colaborador_ausente', 409)
+  }
+  const cotista = await db.prepare('SELECT aeronave_id, socio_id FROM cotista_aeronave WHERE id = ?')
+    .bind(input.cobranca_cotista_id).first<Row>()
+  if (!cotista || text(cotista.aeronave_id) !== text(input.aeronave_id)) {
+    throw new FinanceError('O cotista selecionado não pertence à aeronave', 'cotista_aeronave_incompativel')
+  }
+  // Sócios de holding usam o caixa e o rateio da holding, fora deste fluxo.
+  if (text(cotista.socio_id)) {
+    throw new FinanceError('A cobrança de sócio de holding não está disponível no recibo de colaborador', 'cobranca_holding_indisponivel')
+  }
+}
+
+/**
+ * Recibo de colaborador vinculado a um cotista: ao baixar o pagamento feito ao
+ * colaborador, cria a despesa do cotista, a entrada e a conta a receber da
+ * Share. A saída continua sendo a do recibo, sem outra conta a pagar.
+ */
+async function cobrancaReciboColaboradorStatements(
+  db: Database,
+  schema: SchemaCache,
+  lancamentoId: string,
+  dataPagamento: string,
+  userId: string | null,
+): Promise<D1PreparedStatement[]> {
+  if (!schema.get('recibos')?.has('cobranca_cotista_id')) return []
+  const recibo = await db.prepare(`SELECT * FROM recibos
+    WHERE lancamento_id = ? AND tipo_recibo = 'recibo_colaborador' AND UPPER(COALESCE(status, '')) <> 'CANCELADO' LIMIT 1`)
+    .bind(lancamentoId).first<Row>()
+  const cotistaId = nullableText(recibo?.cobranca_cotista_id)
+  if (!recibo || !cotistaId) return []
+  if (await db.prepare('SELECT id FROM reembolsos WHERE lancamento_origem_id = ? LIMIT 1').bind(lancamentoId).first()) return []
+
+  const origem = await db.prepare('SELECT * FROM lancamentos WHERE id = ?').bind(lancamentoId).first<Row>()
+  const cotista = await db.prepare('SELECT percentual_sociedade FROM cotista_aeronave WHERE id = ?').bind(cotistaId).first<Row>()
+  if (!origem || !cotista) throw new FinanceError('Cotista da cobrança não encontrado', 'cotista_cobranca_nao_encontrado', 409)
+  const reciboId = text(recibo.id)
+  const valor = asPositiveCents(origem.valor_centavos)
+  const abastecimentosId = await linkedAbastecimentoId(db, reciboId)
+  const reembolsoId = id()
+  const clienteId = id()
+  const entradaId = id()
+  const contaId = id()
+  const descricao = text(recibo.descricao) || 'Reembolso de despesa'
+  const emissao = dateValue(recibo.data_emissao)
+  // O vencimento do recibo é o prazo do colaborador e pode já ter passado.
+  const prazo = nullableText(recibo.data_vencimento)
+  const vencimento = prazo && prazo > dataPagamento ? prazo : dataPagamento
+  const derivados: Row = {
+    ...camposLancamentoDerivado(origem, {}, userId),
+    valor_efetivo_baixa_centavos: null,
+    aeronave_id: recibo.aeronave_id, cotista_aeronave_id: cotistaId, descricao,
+    valor_centavos: valor, data_emissao: emissao, data_vencimento: vencimento,
+    status: 'EM_ABERTO', numero_voo: nullableText(recibo.numero_voo), criado_por: userId,
+  }
+  const categoria = {
+    categoria_cliente_id: nullableText(recibo.categoria_movimentacao_id),
+    categoria_nome: nullableText(recibo.categoria_nome),
+    subcategoria_1: nullableText(origem.subcategoria_1), subcategoria_2: nullableText(origem.subcategoria_2),
+    subcategoria_3: nullableText(origem.subcategoria_3), subcategoria_4: nullableText(origem.subcategoria_4),
+    periodicidade: nullableText(origem.periodicidade),
+  }
+  return [
+    insertStatement(db, schema, 'lancamentos', {
+      ...derivados, ...categoria, id: clienteId, abastecimentos_id: abastecimentosId,
+      grupo_categoria: 'CAIXA CLIENTE', fluxo: 'SAIDA', tipo_caixa: 'CLIENTE', escopo_financeiro: 'FINANCEIRO',
+      pago_diretamente: 0, reembolsavel: 0, reembolso_quitado: 0,
+      origem_tipo: 'RECIBO_REEMBOLSO', origem_id: reembolsoId, idempotency_key: `recibo-colaborador-cliente:${reciboId}`,
+    }, ['id', 'descricao', 'fluxo', 'valor_centavos']),
+    insertStatement(db, schema, 'lancamentos', {
+      ...derivados, id: entradaId, categoria_nome: 'REEMBOLSOS ENTRADAS', grupo_categoria: 'REEMBOLSO',
+      fluxo: 'ENTRADA', tipo_caixa: 'SHARE', escopo_financeiro: 'CAIXA_SHARE',
+      origem_tipo: 'REEMBOLSO', origem_id: reembolsoId, idempotency_key: `recibo-colaborador-entrada:${reciboId}`,
+    }, ['id', 'fluxo', 'tipo_caixa', 'valor_centavos']),
+    insertStatement(db, schema, 'contas_areceber', {
+      id: contaId, data_vencimento: vencimento, valor_centavos: valor, descricao,
+      categoria_nome: 'REEMBOLSO', aeronave_id: recibo.aeronave_id, cotista_id: cotistaId,
+      lancamentos_id: entradaId, origem_tipo: 'RECIBO_REEMBOLSO', origem_id: reciboId,
+      status: 'EM_ABERTO', idempotency_key: `recibo-colaborador:${reciboId}:CONTA_RECEBER`, criado_por: userId,
+    }, ['id', 'valor_centavos']),
+    insertStatement(db, schema, 'reembolsos', {
+      id: reembolsoId, lancamento_origem_id: lancamentoId, conta_receber_id: contaId,
+      lancamento_cliente_id: clienteId, colaborador_id: recibo.colaborador_id, cotista_id: cotistaId,
+      valor_centavos: valor, status: 'AGUARDANDO_REEMBOLSO',
+      idempotency_key: `cobranca-recibo-colaborador:${reciboId}`, criado_por: userId,
+    }, ['id', 'lancamento_origem_id', 'valor_centavos']),
+    ...clientAllocationStatements(db, schema, {
+      ...categoria, aeronave_id: recibo.aeronave_id, valor_centavos: valor, descricao,
+      data_emissao: emissao, data_vencimento: vencimento, tipo_rateio: 'FIXO',
+      fornecedor_id: origem.fornecedores_favoritos_id, recibo_id: reciboId,
+      numero_recibo: recibo.numero_recibo, url_recibo: recibo.url_recibo,
+    }, clienteId, [{
+      cotistaId, socioId: null, holdingId: null, percentual: 100,
+      percentualSociedade: Number(cotista.percentual_sociedade ?? 0), valorCentavos: valor,
+      pagoPor: null, pagoDiretamente: false, valorPagoRealCentavos: 0,
+    }], userId),
+    // Só a partir daqui a saída da Share passa a ser um valor a reembolsar.
+    updateStatement(db, schema, 'lancamentos', {
+      reembolsavel: 1, reembolso_quitado: 0, cotista_aeronave_id: cotistaId, abastecimentos_id: abastecimentosId,
+    }, 'id = ?', [lancamentoId]),
+    linkStatement(db, schema, 'RECIBO', reciboId, 'LANCAMENTO', clienteId, 'RECIBO_LANCAMENTO_CLIENTE', userId),
+    linkStatement(db, schema, 'LANCAMENTO', lancamentoId, 'LANCAMENTO', entradaId, 'REEMBOLSO_ENTRADA', userId),
+    linkStatement(db, schema, 'LANCAMENTO', lancamentoId, 'CONTA_A_RECEBER', contaId, 'REEMBOLSO_CONTA_RECEBER', userId),
+    ...(abastecimentosId ? [linkStatement(db, schema, 'LANCAMENTO', clienteId, 'ABASTECIMENTO', abastecimentosId, 'LANCAMENTO_ABASTECIMENTO', userId)] : []),
+    auditStatement(db, schema, 'reembolsos', reembolsoId, 'COBRANCA_RECIBO_COLABORADOR', userId, null, valor, null, `cobranca-recibo-colaborador:${reciboId}`),
+  ]
+}
+
 async function issueReceiptInternal(
   db: Database,
   body: Row,
@@ -4390,10 +4508,13 @@ async function issueReceiptInternal(
       input.subcategoria_4 = categoriaCliente.subcategoria_4
     }
   }
+  if (input.cobranca_cotista_id && !existingReceiptId) {
+    await validarCobrancaReciboColaborador(db, input)
+  }
   const abastecimentosId = nullableText(body.abastecimentos_id)
   if (abastecimentosId) {
-    if (input.tipo_recibo !== 'recibo_reembolso') {
-      throw new FinanceError('Abastecimento só pode ser vinculado a recibo de reembolso', 'abastecimento_tipo_recibo_invalido')
+    if (input.tipo_recibo !== 'recibo_reembolso' && !input.cobranca_cotista_id) {
+      throw new FinanceError('Abastecimento só pode ser vinculado a recibo de reembolso ou de colaborador com cobrança do cotista', 'abastecimento_tipo_recibo_invalido')
     }
     const abastecimento = await db.prepare('SELECT id, aeronave_id FROM abastecimentos WHERE id = ? LIMIT 1')
       .bind(abastecimentosId).first<{ id: string; aeronave_id: string | null }>()
@@ -4403,11 +4524,12 @@ async function issueReceiptInternal(
     }
     input.aeronave_id = input.aeronave_id || abastecimento.aeronave_id
     const reciboVinculado = await db.prepare(`
-      SELECT id FROM financeiro_vinculos
-       WHERE origem_tipo = 'RECIBO'
-         AND destino_tipo = 'ABASTECIMENTO'
-         AND tipo_vinculo = 'RECIBO_ABASTECIMENTO'
-         AND destino_id = ?
+      SELECT fv.id FROM financeiro_vinculos fv
+        JOIN recibos r ON r.id = fv.origem_id AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
+       WHERE fv.origem_tipo = 'RECIBO'
+         AND fv.destino_tipo = 'ABASTECIMENTO'
+         AND fv.tipo_vinculo = 'RECIBO_ABASTECIMENTO'
+         AND fv.destino_id = ?
        LIMIT 1
     `).bind(abastecimentosId).first<{ id: string }>()
     const lancamentoCotista = await db.prepare(`

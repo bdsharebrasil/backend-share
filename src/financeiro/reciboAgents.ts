@@ -24,6 +24,8 @@ type ReceiptInput = {
   holding_id?: string | null
   categoria_despesa_subcategoria?: string | null
   colaborador_id?: string | null
+  // Recibo de colaborador: cotista cobrado depois do pagamento pela Share.
+  cobranca_cotista_id?: string | null
   recebedor_nome?: string | null
   observacoes?: string | null
   grupo_categoria?: string | null
@@ -75,6 +77,7 @@ export function validateReceiptCommand(body: Row): ReceiptInput {
     holding_id: String(body.holding_id ?? '').trim() || null,
     categoria_despesa_subcategoria: String(body.categoria_despesa_subcategoria ?? '').trim() || null,
     colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null,
+    cobranca_cotista_id: String(body.cobranca_cotista_id ?? '').trim() || null,
     recebedor_nome: body.recebedor_nome ? String(body.recebedor_nome) : null,
     recebedor_cpf: body.recebedor_cpf ? String(body.recebedor_cpf) : null,
     recebedor_endereco: body.recebedor_endereco ? String(body.recebedor_endereco) : null,
@@ -117,8 +120,8 @@ export async function createReceiptRecord(db: D1Database, input: ReceiptInput, i
       pagador_tipo, pagador_id, nome_pagador, documento_pagador, endereco_pagador, cidade_pagador, uf_pagador,
       valor, descricao, data_emissao, data_vencimento, forma_pagamento, tipo_caixa,
       categoria_movimentacao_id, grupo_categoria, status, recebedor_nome, recebedor_cpf, recebedor_endereco, recebedor_cidade, recebedor_uf,
-      numero_documento_anexo, observacoes, criado_por, categoria_nome, numero_voo${input.holding_id ? ', holding_id, categoria_despesa_subcategoria' : ''}
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CRIADO', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.holding_id ? ', ?, ?' : ''})
+      numero_documento_anexo, observacoes, criado_por, categoria_nome, numero_voo${input.holding_id ? ', holding_id, categoria_despesa_subcategoria' : ''}${input.cobranca_cotista_id ? ', cobranca_cotista_id' : ''}
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'CRIADO', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?${input.holding_id ? ', ?, ?' : ''}${input.cobranca_cotista_id ? ', ?' : ''})
   `).bind(
     id, number, input.tipo_recibo, input.colaborador_id, input.aeronave_id,
     input.rateado ? 1 : 0, input.pagador_tipo, input.pagador_id,
@@ -130,6 +133,7 @@ export async function createReceiptRecord(db: D1Database, input: ReceiptInput, i
     input.recebedor_cpf, input.recebedor_endereco, input.recebedor_cidade, input.recebedor_uf,
     input.numero_documento_anexo, input.observacoes, userId, input.categoria_nome, input.numero_voo,
     ...(input.holding_id ? [input.holding_id, input.categoria_despesa_subcategoria ?? null] : []),
+    ...(input.cobranca_cotista_id ? [input.cobranca_cotista_id] : []),
   ).run()
 }
 
