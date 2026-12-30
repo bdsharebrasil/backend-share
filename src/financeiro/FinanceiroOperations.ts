@@ -267,7 +267,8 @@ async function fecharBalancoMensal(db: Database, dados: Row, userId: string | nu
   if (!aeronave) fail('Aeronave não encontrada', 'aeronave_nao_encontrada', 404)
 
   const fontes = await carregarDadosBalancoMensal(db, input.aeronave_id, periodo.fim)
-  const balanco = calcularBalancoMensal(fontes.participantes, fontes.rateios, fontes.pagamentos, fontes.ajustes, periodo.inicio, periodo.fim, [input.competencia])
+  // `avisosDetalhados` só serve à tela: fora do snapshot, para o hash dos meses já fechados não mudar.
+  const { avisosDetalhados: _avisosDetalhados, ...balanco } = calcularBalancoMensal(fontes.participantes, fontes.rateios, fontes.pagamentos, fontes.ajustes, periodo.inicio, periodo.fim, [input.competencia])
   if (balanco.avisos.length) fail('Balanço possui pendências e não pode ser fechado', 'balanco_com_pendencias', 409)
   const snapshot = { aeronave_id: input.aeronave_id, competencia: input.competencia, inicio: periodo.inicio, fim: periodo.fim, balanco, holdings: fontes.holdings }
   const snapshotJson = JSON.stringify(snapshot)
