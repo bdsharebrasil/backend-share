@@ -172,7 +172,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              r.lancamento_id AS lancamento_id, ${baixaDiretaCliente} AS baixa_direta,
              ${selecionarColunaOpcional(schema, 'rateio_despesas', 'r', ['grupo_envio_legado'], 'grupo_envio_legado')},
              COALESCE(l.valor_centavos, r.valor_total_centavos) AS valor_total_centavos, COALESCE(l.tipo_caixa, 'CLIENTE') AS tipo_caixa,
-             json_array(r.url_doc, r.documento_url, r.url_nf, r.url_recibo, r.url_boleto, r.url_demonstrativo) AS urls_documentos_proprios
+             json_array(r.url_doc, r.documento_url, r.url_nf, r.url_recibo, r.url_boleto, r.url_demonstrativo) AS urls_documentos_proprios,
+             hs.holding_id AS holding_id
         FROM rateio_despesas r
         LEFT JOIN lancamentos l ON l.id = r.lancamento_id
         LEFT JOIN cotista_aeronave ca ON ca.id = r.cotista_id
@@ -217,7 +218,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              COALESCE(mh.email_enviado_em, r.email_enviado_em) AS email_enviado_em, 'rateio_hold' AS origem_rateio, NULL AS local,
              COALESCE(hs.nome, r.socio_id) AS participante_nome,
              r.${holdingColumn} AS lancamento_id, ${baixaDiretaHolding} AS baixa_direta, NULL AS grupo_envio_legado, COALESCE(mh.valor_centavos,r.valor_total_centavos) AS valor_total_centavos, 'HOLD' AS tipo_caixa,
-             json_array(${['url_doc','documento_url','url_nf','url_recibo','url_boleto','url_demonstrativo'].map(col => schema.get('rateio_hold')?.has(col) ? 'r.' + col : 'NULL').join(', ')}) AS urls_documentos_proprios
+             json_array(${['url_doc','documento_url','url_nf','url_recibo','url_boleto','url_demonstrativo'].map(col => schema.get('rateio_hold')?.has(col) ? 'r.' + col : 'NULL').join(', ')}) AS urls_documentos_proprios,
+             COALESCE(mh.holding_id, hs.holding_id) AS holding_id
         FROM rateio_hold r
         LEFT JOIN movimentos_holding mh ON mh.id = r.${holdingColumn}
         LEFT JOIN hold_socios hs ON hs.id = r.socio_id
@@ -235,10 +237,12 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              l.status, l.observacoes,
              l.email_enviado_em, 'lancamentos' AS origem_rateio, NULL AS local,
              COALESCE(cl.razao_social, (SELECT nome FROM hold_socios WHERE id=ca.socio_id), ca.codigo_cliente, l.cotista_aeronave_id) AS participante_nome,
-             NULL AS lancamento_id, ${baixaDiretaLancamento} AS baixa_direta, NULL AS grupo_envio_legado, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
+             NULL AS lancamento_id, ${baixaDiretaLancamento} AS baixa_direta, NULL AS grupo_envio_legado, l.valor_centavos AS valor_total_centavos, l.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios,
+             hs.holding_id AS holding_id
         FROM lancamentos l
         LEFT JOIN cotista_aeronave ca ON ca.id = l.cotista_aeronave_id
         LEFT JOIN cliente cl ON cl.id = ca.cliente_id
+        LEFT JOIN hold_socios hs ON hs.id = ca.socio_id
        WHERE ${[...filtrosLancamentos, lancamentoSemRateio].join(' AND ')}
       UNION ALL
       SELECT mh.id, mh.aeronave_id, mh.socio_id AS participante_id, mh.data_emissao AS data, mh.descricao AS descricao,
@@ -253,7 +257,8 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
              mh.pago_diretamente, ${selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', ['registrado_por'], 'registrado_por')}, 0 AS reembolsavel,
              0 AS reembolso_quitado, mh.status, mh.observacoes, mh.email_enviado_em, 'movimentos_holding' AS origem_rateio,
              NULL AS local, COALESCE(hs.nome, mh.socio_id) AS participante_nome,
-             NULL AS lancamento_id, 0 AS baixa_direta, NULL AS grupo_envio_legado, mh.valor_centavos AS valor_total_centavos, mh.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios
+             NULL AS lancamento_id, 0 AS baixa_direta, NULL AS grupo_envio_legado, mh.valor_centavos AS valor_total_centavos, mh.tipo_caixa AS tipo_caixa, NULL AS urls_documentos_proprios,
+             mh.holding_id AS holding_id
         FROM movimentos_holding mh
         LEFT JOIN hold_socios hs ON hs.id = mh.socio_id
        WHERE ${[...filtrosMovimento, movimentoHoldingSemRateio].join(' AND ')}
@@ -418,7 +423,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
       if (comparacao.includes('HANGAR')) return subcategoria
       return categoria
     }
-    const lancamentos = rowsParaExibicao.map(row => ({ vooEmprestimo: String(row.id).startsWith('emprestimo:'), id: row.id, lancamentoId: row.lancamento_id ? String(row.lancamento_id) : null, registradoPor: row.registrado_por ?? null,
+    const lancamentos = rowsParaExibicao.map(row => ({ vooEmprestimo: String(row.id).startsWith('emprestimo:'), id: row.id, lancamentoId: row.lancamento_id ? String(row.lancamento_id) : null, holdingId: row.holding_id ? String(row.holding_id) : null, registradoPor: row.registrado_por ?? null,
       grupoEnvioLegado: row.grupo_envio_legado ? String(row.grupo_envio_legado) : null,
       pagamentos: historicoDoLancamento(row),
       reembolsosShare: reembolsosShare.get(String(row.id)) ?? [], reembolsoShare: reembolsosShare.get(String(row.id))?.[0] ?? null, aeronaveId: row.aeronave_id ?? null, aeronaveNome: aeronavesPorId.get(String(row.aeronave_id ?? '')) ?? null, participanteId: row.participante_id ?? null, participanteNome: row.participante_nome ?? null, data: row.data, descricao: String(row.id).startsWith('emprestimo:') ? `VOO EMPRÉSTIMO — ${String(row.participante_nome ?? 'Tomador')} · ${String(row.descricao ?? '')}` : row.descricao, documento: row.numero_doc ?? null, numeroNf: row.numero_nf ?? null, numeroRecibo: row.numero_recibo ?? null, numeroDemonstrativo: row.numero_demonstrativo ?? null, numeroDoc: row.numero_doc ?? null, fornecedor: row.fornecedor_nome ?? fornecedoresPorId.get(String(row.fornecedor_id ?? "")) ?? row.fornecedor_id ?? null, categoria: row.categoria_nome ?? 'SEM CATEGORIA', categoriaExibicao: categoriaExibicao(row.categoria_nome, subcategoriasExibicao(row)), grupoCategoria: row.grupo_categoria ?? '', tipo: row.origem_rateio ?? null, tipoRateio: row.tipo_rateio ?? null, baixaDireta: Boolean(row.baixa_direta), periodicidade: row.periodicidade ?? null, prazo: row.data_vencimento ?? null, dataPagamento: row.data_pagamento ?? null, fluxo: String(row.fluxo ?? 'SAIDA').toUpperCase(), valorCentavos: Number(row.valor_centavos ?? row.valor_rateado_centavos ?? 0), valorTotalCentavos: Number(row.valor_total_centavos ?? row.valor_centavos ?? 0), valorRateadoCentavos: Number(row.valor_rateado_centavos ?? row.valor_centavos ?? 0), valorPagoRealCentavos: Number(row.valor_pago_real_centavos ?? 0), percentualSociedade: row.percentual_sociedade == null ? null : Number(row.percentual_sociedade), percentualUso: row.percentual_uso == null ? null : Number(row.percentual_uso), pagoPor: String(row.id).startsWith('emprestimo:') && String(row.status)==='PAGO' ? String(row.participante_nome ?? '') : nomePagador(row.pago_por) ?? '', subcategorias: subcategoriasExibicao(row), documentos: row.documentos_vinculados ?? [], caixa: row.tipo_caixa ?? 'CLIENTE', pagoDiretamente: Boolean(row.pago_diretamente), reembolsavel: Boolean(row.reembolsavel), reembolsoQuitado: Boolean(row.reembolso_quitado), status: row.origem_rateio === 'lancamentos' ? statusLancamentoFinanceiro(row.status, row.data_vencimento) : row.status ?? 'EM_ABERTO', observacoes: row.observacoes ?? null, urlDoc: row.url_doc ?? null, urlDemonstrativo: row.url_demonstrativo ?? null, urlNf: row.url_nf ?? null, urlRecibo: row.url_recibo ?? null, urlBoleto: row.url_boleto ?? null, emailEnviadoEm: row.email_enviado_em ?? null, local: row.local ?? null, rateios: Array.isArray(row.rateio_linhas) ? row.rateio_linhas.map((rateio: Record<string, unknown>) => ({ id: String(rateio.id ?? ''), registradoPor: rateio.registrado_por ?? null, cotistaId: rateio.cotista_id ? String(rateio.cotista_id) : null, cotista: String(rateio.cotista_nome ?? rateio.cotista_id ?? 'Cotista não informado'), percentual: Number(rateio.percentual_exibicao ?? rateio.percentual_uso ?? rateio.percentual_sociedade ?? 0), percentualUso: rateio.percentual_uso == null ? null : Number(rateio.percentual_uso), percentualSociedade: rateio.percentual_sociedade == null ? null : Number(rateio.percentual_sociedade), valorCentavos: Number(rateio.valor_rateado_centavos ?? 0), valorPagoRealCentavos: Number(rateio.valor_pago_real_centavos ?? 0), pagoPor: nomePagador(rateio.pago_por), dataVencimento: rateio.data_vencimento ?? null, dataPagamento: rateio.data_pagamento ?? null, subcategorias: subcategoriasExibicao(rateio), periodicidade: rateio.periodicidade ?? null, tipoRateio: rateio.tipo_rateio ?? null, documentos: rateio.documentos_vinculados ?? [], pagoDiretamente: Boolean(rateio.pago_diretamente), status: String(rateio.status ?? 'EM_ABERTO') })) : [] }))

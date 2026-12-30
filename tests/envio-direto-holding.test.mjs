@@ -11,6 +11,7 @@ function ambiente(t) {
   t.after(() => sql.close());
   sql.exec(`
     PRAGMA foreign_keys = ON;
+    CREATE TABLE holdings (id TEXT PRIMARY KEY, nome TEXT, fluxo_financeiro TEXT);
     CREATE TABLE hold_socios (id TEXT PRIMARY KEY, holding_id TEXT, nome TEXT);
     CREATE TABLE cliente (id TEXT PRIMARY KEY, razao_social TEXT);
     CREATE TABLE cotista_aeronave (id TEXT PRIMARY KEY, aeronave_id TEXT, cliente_id TEXT, socio_id TEXT, percentual_sociedade REAL, codigo_cliente TEXT, status TEXT);
@@ -60,6 +61,7 @@ function ambiente(t) {
     CREATE TABLE reembolsos (id TEXT PRIMARY KEY);
     CREATE TABLE financeiro_vinculos (id TEXT PRIMARY KEY, origem_tipo TEXT, origem_id TEXT, destino_tipo TEXT, destino_id TEXT, tipo_vinculo TEXT);
     CREATE TABLE auditoria_financeira (id TEXT, entidade TEXT, entidade_id TEXT, operacao TEXT, valor_anterior_centavos INTEGER, valor_novo_centavos INTEGER, usuario_id TEXT, motivo TEXT, idempotency_key TEXT);
+    INSERT INTO holdings VALUES ('holding','Holding Share','share'), ('holding-propria','Holding própria','propria');
     INSERT INTO hold_socios VALUES ('s1','holding','Sócio 1'), ('s2','holding','Sócio 2');
     INSERT INTO cotista_aeronave VALUES ('c1','air',NULL,'s1',60,'01','ativo'), ('c2','air',NULL,'s2',40,'02','ativo');
     INSERT INTO categoria_movimentacao_cliente VALUES ('cat-cliente','MANUTENÇÃO',NULL,'PEÇAS',NULL,NULL);
@@ -269,6 +271,7 @@ test('indicador conta obrigações Holding sem multiplicar rateios e desaparece 
     ('direta','holding','HOLD','SAIDA','EM_ABERTO',1),
     ('cancelada','holding','HOLD','SAIDA','CANCELADO',0),
     ('paga','holding','HOLD','SAIDA','PAGO',0),
+    ('propria','holding-propria','HOLD','SAIDA','EM_ABERTO',0),
     ('share','holding','SHARE','SAIDA','EM_ABERTO',0);`);
   assert.equal(await quantidade(), 1);
   sql.prepare('UPDATE movimentos_holding SET status = ? WHERE id = ?').run('PAGO', envio.id);

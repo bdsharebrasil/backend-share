@@ -345,7 +345,7 @@ enviosPagamentoRoutes.get('/envios-pagamento/anexos/arquivo', async (c) => {
 enviosPagamentoRoutes.get('/envios-pagamento/aeronave/:id/cotistas', async (c) => {
   if (!c.get('userId')) return c.json({ error: 'nao_autorizado' }, 401)
   const result = await c.env.SHARE_DB.prepare(`
-    SELECT ca.id, ca.aeronave_id, ca.cliente_id, ca.socio_id, ca.codigo_cliente,
+    SELECT ca.id, ca.aeronave_id, ca.cliente_id, ca.socio_id, ca.codigo_cliente, hs.holding_id,
            ca.percentual_sociedade,
            COALESCE(cl.razao_social, hs.nome, ca.codigo_cliente, 'Cotista não identificado') AS nome,
            COALESCE(cl.email_principal, hs.email_principal) AS email,

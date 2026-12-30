@@ -13,6 +13,7 @@ import { baixarMovimentoHolding } from "./baixarMovimentoHolding"
 type Bindings = { SHARE_DB: D1Database }
 type Variables = { userId: string | null }
 type Row = Record<string, unknown>
+const ESCOPO_HOLDING_SHARE = "LOWER(TRIM(COALESCE(h.fluxo_financeiro, 'share'))) = 'share'"
 
 export const movimentosHoldingRoutes = new Hono<{ Bindings: Bindings; Variables: Variables }>()
 
@@ -20,11 +21,13 @@ movimentosHoldingRoutes.get('/movimentos-holding/resumo-pagamentos', async (c) =
   try {
     // Conta obrigações, sem multiplicá-las pelos rateios ou limitar à paginação do extrato.
     const resumo = await c.env.SHARE_DB.prepare(`SELECT COUNT(*) AS quantidade
-      FROM movimentos_holding
-      WHERE UPPER(tipo_caixa) IN ('HOLD', 'HOLDING')
-        AND UPPER(fluxo) = 'SAIDA'
-        AND UPPER(status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO')
-        AND COALESCE(pago_diretamente, 0) = 0`).first<{ quantidade: number }>()
+      FROM movimentos_holding mh
+      LEFT JOIN holdings h ON h.id = mh.holding_id
+      WHERE UPPER(mh.tipo_caixa) IN ('HOLD', 'HOLDING')
+        AND ${ESCOPO_HOLDING_SHARE}
+        AND UPPER(mh.fluxo) = 'SAIDA'
+        AND UPPER(mh.status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO')
+        AND COALESCE(mh.pago_diretamente, 0) = 0`).first<{ quantidade: number }>()
     return c.json({ quantidade: Number(resumo?.quantidade ?? 0) })
   } catch (error) { return errorResponse(c, error) }
 })
@@ -43,6 +46,7 @@ movimentosHoldingRoutes.get('/movimentos-holding/pendentes', async (c) => {
       LEFT JOIN aeronave a ON a.id = mh.aeronave_id
       LEFT JOIN fornecedores_favoritos ff ON ff.id = mh.fornecedor_id
       WHERE mh.tipo_caixa = 'HOLD'
+        AND ${ESCOPO_HOLDING_SHARE}
         AND UPPER(mh.fluxo) = 'SAIDA'
         AND UPPER(mh.status) IN ('EM_ABERTO', 'EM_ATRASO', 'AGUARDANDO_REEMBOLSO')
         AND COALESCE(mh.pago_diretamente, 0) = 0
@@ -55,6 +59,7 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
   try {
     const db = c.env.SHARE_DB
     const historico = c.req.query('historico') === 'true'
+    const escopoShare = c.req.query('escopo') === 'share'
     const schema = await loadSchema(db)
     const origensDocumento = ['origem_tipo', 'origem_id', 'abastecimentos_id', 'recibo_id', 'envio_despesa_id'].map(c => selecionarColunaOpcional(schema, 'movimentos_holding', 'mh', [c], c)).join(', ')
     const colunasRateio = historico ? await listar(db, "SELECT name FROM pragma_table_info('rateio_hold')") : []
@@ -89,7 +94,7 @@ movimentosHoldingRoutes.get('/movimentos-holding', async (c) => {
       LEFT JOIN contas_bancarias cb ON cb.id = mh.conta_bancaria_id
       ${temParcelas ? 'LEFT JOIN pagamentos p ON p.movimentos_id = mh.id' : ''}
       LEFT JOIN fornecedores_favoritos ff ON ff.id = mh.fornecedor_id
-      WHERE mh.tipo_caixa = 'HOLD'
+      WHERE mh.tipo_caixa = 'HOLD' ${escopoShare ? `AND ${ESCOPO_HOLDING_SHARE}` : ''}
       ORDER BY date(mh.data_emissao) DESC, mh.criado_em DESC, mh.id DESC`
     const movimentos = historico ? await listarTodos(db, sql) : await listar(db, `${sql} LIMIT 1000`)
     return c.json({ movimentos: await enriquecerMovimentosHolding(db, movimentos) })
