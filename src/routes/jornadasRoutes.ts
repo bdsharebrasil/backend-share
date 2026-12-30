@@ -228,6 +228,51 @@ async function sincronizarStatusAgendamentoVoo(db: D1Database, solicitacaoId: st
   return (await db.prepare('SELECT status FROM solicitacoes_reserva_voo WHERE id = ?').bind(solicitacaoId).first<{ status: string }>())?.status
 }
 
+/** Conclui os agendamentos dos trechos cuja jornada já está encerrada para toda a equipe. */
+function concluirTrechosDaJornada(db: D1Database, solicitacaoId: string, raizId: string) {
+  return db.prepare(`UPDATE solicitacoes_reserva_voo
+    SET status = 'concluida', atualizado_em = CURRENT_TIMESTAMP
+    WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
+      AND lower(trim(status)) IN ('aprovada','acionado','decolado','em_voo','em_rota','em_solo')
+      AND EXISTS (
+        SELECT 1 FROM pernas_jornada_voo p JOIN jornadas_voo j ON j.id = p.jornada_id
+        WHERE p.id = solicitacoes_reserva_voo.id AND j.solicitacao_id = ?1
+          AND j.id = ?2 AND j.status = 'encerrada'
+          AND p.horario_pouso IS NOT NULL AND p.horario_corte IS NOT NULL
+          AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp
+            WHERE (jp.id = j.id OR jp.jornada_principal_id = j.id) AND jp.status <> 'encerrada')
+      )`).bind(solicitacaoId, raizId)
+}
+
+const DIA_MS = 86_400_000
+/** Diferença em dias entre duas datas ISO (considera só o dia UTC). */
+function diasEntre(de: string, para: string) {
+  return Math.round((Date.parse(`${para.slice(0, 10)}T00:00:00Z`) - Date.parse(`${de.slice(0, 10)}T00:00:00Z`)) / DIA_MS)
+}
+function deslocarDias(valor: string | null | undefined, dias: number): string | null {
+  if (!valor || !dias) return valor || null
+  const instante = instanteUtc(valor)
+  return instante === null ? valor : new Date(instante + dias * DIA_MS).toISOString()
+}
+function dataCivilValida(data: string) {
+  const instante = Date.parse(`${data}T00:00:00Z`)
+  return /^\d{4}-\d{2}-\d{2}$/.test(data) && Number.isFinite(instante) && new Date(instante).toISOString().slice(0, 10) === data
+}
+
+/** O agendamento vinculado ao trecho acompanha a mudança de dia do voo real. */
+function deslocarAgendamentoDoTrecho(db: D1Database, pernaId: string, jornadaId: string, solicitacaoId: string, dias: number) {
+  return db.prepare(`UPDATE solicitacoes_reserva_voo
+    SET data_agendada = date(data_agendada, ?1 || ' days'),
+        horario_previsto_agendamento = CASE
+          WHEN horario_previsto_agendamento LIKE '____-__-__T%' OR horario_previsto_agendamento LIKE '____-__-__ %'
+            THEN date(substr(horario_previsto_agendamento, 1, 10), ?1 || ' days') || substr(horario_previsto_agendamento, 11)
+          ELSE horario_previsto_agendamento END,
+        atualizado_em = CURRENT_TIMESTAMP
+    WHERE id = ?2 AND solicitacao_origem_id = ?3 AND excluida_em IS NULL
+      AND EXISTS (SELECT 1 FROM pernas_jornada_voo WHERE id = ?2 AND jornada_id = ?4)`)
+    .bind(String(dias), pernaId, solicitacaoId, jornadaId)
+}
+
 export function agruparJornadasVoo(registros: any[]) {
   const grupos = new Map<string, { raizId: string; registros: any[]; representante: any }>()
   for (const registro of registros) {
@@ -557,18 +602,7 @@ jornadasRoutes.patch('/api/interno/jornadas/:id', async c => {
       .bind(apresentacao, acionamento, corteInicio, corteFinal, data,
         item.id === atual.id ? (body.observacoes ?? atual.observacoes) : item.observacoes,
         limites.minutos_jornada, limites.nivel_alerta, item.id, raizId))
-    const encerradas = await db.batch([...encerrar, db.prepare(`UPDATE solicitacoes_reserva_voo
-      SET status = 'concluida', atualizado_em = CURRENT_TIMESTAMP
-      WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
-        AND lower(trim(status)) IN ('aprovada','acionado','decolado','em_voo','em_rota','em_solo')
-        AND EXISTS (
-          SELECT 1 FROM pernas_jornada_voo p JOIN jornadas_voo j ON j.id = p.jornada_id
-          WHERE p.id = solicitacoes_reserva_voo.id AND j.solicitacao_id = ?1
-            AND j.id = ?2 AND j.status = 'encerrada'
-            AND p.horario_pouso IS NOT NULL AND p.horario_corte IS NOT NULL
-            AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp
-              WHERE (jp.id = j.id OR jp.jornada_principal_id = j.id) AND jp.status <> 'encerrada')
-        )`).bind(atual.solicitacao_id, raizId)])
+    const encerradas = await db.batch([...encerrar, concluirTrechosDaJornada(db, atual.solicitacao_id, raizId)])
     if (encerradas.slice(0, encerrar.length).some(resultado => !resultado.meta.changes)) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'Atualize a jornada e confira os horários.' }, 409)
     const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, atual.solicitacao_id)
     // O trecho vinculado é concluído; a solicitação raiz permanece aberta
@@ -805,9 +839,151 @@ jornadasRoutes.patch('/api/interno/jornadas/:jornadaId/pernas/:pernaId', async c
       AND lower(trim(status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')
       AND EXISTS (SELECT 1 FROM pernas_jornada_voo WHERE id = ?2 AND status = ?4)`)
     .bind(faseVinculada, perna.id, jornadaAcesso.solicitacao_id, fase).run()
+  const acNovo = Object.prototype.hasOwnProperty.call(valores, 'horario_ac') ? valores.horario_ac as string | null : null
+  const deslocamento = perna.horario_ac && acNovo ? diasEntre(perna.horario_ac, acNovo) : 0
+  if (deslocamento) await deslocarAgendamentoDoTrecho(db, perna.id, perna.jornada_id, jornadaAcesso.solicitacao_id, deslocamento).run()
   const pernas = await sincronizarResumoJornada(db, perna.jornada_id)
   const atualizada = await db.prepare('SELECT * FROM pernas_jornada_voo WHERE id = ?1').bind(perna.id).first<any>()
   const statusAgendamento = jornada ? await sincronizarStatusAgendamentoVoo(db, jornada.solicitacao_id) : undefined
   const diarioBordo = await sincronizarRascunhoSemPerderHorarios(db, perna.id, await getAuthenticatedUserId(c))
   return c.json({ diario_bordo: diarioBordo, ...normalizarPernaJornada(atualizada), status_agendamento: statusAgendamento, limites: jornada ? await avaliarLimitesJornada(c, { ...jornada, pernas }) : null })
+})
+
+/**
+ * Separa um trecho (e os seguintes) da jornada aberta: encerra a jornada atual no
+ * corte do trecho anterior e abre outra, na data informada, para a mesma equipe.
+ * Os horários do relógio são preservados; muda apenas o dia.
+ */
+jornadasRoutes.post('/api/interno/jornadas/:jornadaId/pernas/:pernaId/nova-jornada', async c => {
+  if (!(await requireShareInternal(c))) return c.json({ error: 'internal_auth_required' }, 401)
+  await garantirTabelaJornadas(c)
+  const db = c.env.SHARE_DB
+  const jornada = await db.prepare('SELECT * FROM jornadas_voo WHERE id = ?1 AND jornada_principal_id IS NULL').bind(c.req.param('jornadaId')).first<any>()
+  if (!jornada) return c.notFound()
+  if (!(await requireFlightOperationAccess(c, jornada.solicitacao_id))) return c.json({ error: 'flight_operation_forbidden' }, 403)
+  const todas = (await db.prepare('SELECT * FROM pernas_jornada_voo WHERE jornada_id = ?1 ORDER BY numero').bind(jornada.id).all<any>()).results || []
+  const posicao = todas.findIndex((p: any) => p.id === c.req.param('pernaId'))
+  if (posicao < 0) return c.notFound()
+  if (jornada.status === 'encerrada') return c.json({ error: 'jornada_encerrada', detail: 'Esta jornada já foi encerrada.' }, 409)
+  if (posicao === 0) return c.json({ error: 'primeiro_trecho_da_jornada', detail: 'O primeiro trecho já é o início desta jornada. Escolha o trecho que começa a nova jornada.' }, 409)
+  const agendamento = await db.prepare('SELECT status FROM solicitacoes_reserva_voo WHERE id = ?1 AND excluida_em IS NULL').bind(jornada.solicitacao_id).first<{ status: string }>()
+  const mantidas = todas.slice(0, posicao)
+  const movidas = todas.slice(posicao)
+  if (!agendamento || !agendamentoPermiteCompletarHorarios(agendamento.status, statusPerna(movidas[0]))) {
+    return c.json({ error: 'agendamento_fora_da_operacao', detail: 'Só é possível separar trechos enquanto a operação estiver aberta.' }, 409)
+  }
+  const ultimaMantida = mantidas[mantidas.length - 1]
+  if (mantidas.some((p: any) => !p.horario_pouso || !p.horario_corte)) {
+    return c.json({ error: 'perna_com_horarios_pendentes', detail: 'Registre pouso e corte dos trechos anteriores antes de abrir a nova jornada.' }, 409)
+  }
+  if (!movidas[0].horario_ac) return c.json({ error: 'acionamento_obrigatorio', detail: 'Registre o acionamento do trecho antes de abrir a nova jornada.' }, 409)
+
+  const body = await c.req.json<Record<string, any>>().catch(() => ({} as Record<string, any>))
+  const data = String(body?.data || '')
+  if (!dataCivilValida(data)) return c.json({ error: 'data_invalida', detail: 'Informe a data do trecho.' }, 400)
+  const dias = diasEntre(movidas[0].horario_ac, data)
+  const novas = movidas.map((p: any, i: number) => ({
+    id: p.id, numero: i + 1, original: p,
+    horario_programado: deslocarDias(p.horario_programado, dias),
+    horario_ac: deslocarDias(p.horario_ac, dias), horario_dep: deslocarDias(p.horario_dep, dias),
+    horario_pouso: deslocarDias(p.horario_pouso, dias), horario_corte: deslocarDias(p.horario_corte, dias),
+  }))
+  const acionamento = novas[0].horario_ac!
+  const apresentacao = derivarHorarioApresentacao(acionamento)
+  if (!apresentacao || instanteUtc(apresentacao)! < instanteUtc(ultimaMantida.horario_corte)!) {
+    return c.json({ error: 'nova_jornada_antes_do_corte', detail: 'Nesta data, o trecho começa antes do fim do trecho anterior. Escolha outra data.' }, 409)
+  }
+
+  // O Diário é documento da aeronave: assinado, fechado ou de outro mês exige revisão lá antes.
+  if (dias) {
+    for (const p of novas) {
+      if (!p.original.lancamento_diario_id) continue
+      const lancamento = await db.prepare(`SELECT l.confirmado, l.assinado_pic, m.ano, m.mes, m.fechado
+        FROM lancamentos_diario_bordo l LEFT JOIN diario_mes m ON m.id = l.diario_mes_id WHERE l.id = ?1`)
+        .bind(p.original.lancamento_diario_id).first<any>()
+      if (!lancamento) return c.json({ error: 'diario_lancamento_inexistente', detail: 'O lançamento do trecho no Diário de Bordo não foi encontrado.' }, 409)
+      if (Number(lancamento.confirmado) || lancamento.assinado_pic) return c.json({ error: 'diario_ja_assinado', detail: 'Este trecho já foi assinado no Diário de Bordo. A data não pode ser alterada por aqui.' }, 409)
+      if (Number(lancamento.fechado)) return c.json({ error: 'diario_mes_fechado', detail: 'O mês deste trecho está fechado no Diário de Bordo.' }, 409)
+      const competencia = p.horario_ac?.slice(0, 7)
+      if (lancamento.ano && competencia !== `${lancamento.ano}-${String(lancamento.mes).padStart(2, '0')}`) {
+        return c.json({ error: 'diario_outra_competencia', detail: 'A nova data cai em outro mês do Diário de Bordo. Revise o lançamento no Diário antes de mudar a data.' }, 409)
+      }
+    }
+  }
+
+  const equipe = (await db.prepare(`SELECT * FROM jornadas_voo WHERE id = ?1 OR jornada_principal_id = ?1
+    ORDER BY CASE WHEN id = ?1 THEN 0 ELSE 1 END, id`).bind(jornada.id).all<any>()).results || []
+  const abertas = equipe.filter((item: any) => item.status !== 'encerrada')
+  const corte = ultimaMantida.horario_corte as string
+  const avaliacoes = await Promise.all(abertas.map(async (item: any) => {
+    const fonte = { ...item, pernas: mantidas, horario_corte: corte }
+    return { item, impossivel: jornadaExcedeIntegridade(fonte, corte), limites: await avaliarLimitesJornada(c, fonte, corte) }
+  }))
+  if (avaliacoes.some(({ impossivel }) => impossivel)) {
+    return c.json({ error: 'jornada_impossivel', detail: 'Mesmo sem este trecho, a jornada anterior passa de 24 horas. Comece a separação por um trecho anterior.' }, 409)
+  }
+  const excedido = avaliacoes.find(({ limites }) => limites.nivel_alerta === 'excedido')
+  if (excedido && body.confirmar_excedente !== true) {
+    return c.json({ error: 'limite_jornada_excedido', tripulante_id: excedido.item.tripulante_id, limites: excedido.limites,
+      detail: 'A jornada que será encerrada ultrapassa um dos limites configurados para um tripulante.' }, 409)
+  }
+
+  const numero = await db.prepare('SELECT COALESCE(MAX(numero_jornada), 0) + 1 AS proximo FROM jornadas_voo WHERE solicitacao_id = ?1').bind(jornada.solicitacao_id).first<{ proximo: number }>()
+  const novaId = uuid()
+  const ultimaNova = novas[novas.length - 1]
+  const status = ultimaNova.horario_dep && !ultimaNova.horario_pouso ? 'em_rota' : 'em_solo'
+  const comandos: D1PreparedStatement[] = []
+  abertas.forEach((item: any, indice: number) => {
+    const principal = indice === 0
+    // A primeira inserção só ocorre se nada mudou desde a leitura; o restante do lote depende dela.
+    const condicao = principal
+      ? `EXISTS (SELECT 1 FROM jornadas_voo WHERE id = ? AND status <> 'encerrada')
+         AND (SELECT COUNT(*) FROM pernas_jornada_voo WHERE jornada_id = ?) = ?
+         AND EXISTS (SELECT 1 FROM pernas_jornada_voo WHERE id = ? AND jornada_id = ? AND horario_ac IS ? AND horario_corte IS ?)
+         AND EXISTS (SELECT 1 FROM pernas_jornada_voo WHERE id = ? AND jornada_id = ? AND horario_corte IS ?)`
+      : 'EXISTS (SELECT 1 FROM jornadas_voo WHERE id = ?)'
+    const parametros = principal
+      ? [jornada.id, jornada.id, todas.length, movidas[0].id, jornada.id, movidas[0].horario_ac, movidas[0].horario_corte ?? null, ultimaMantida.id, jornada.id, corte]
+      : [novaId]
+    comandos.push(db.prepare(`INSERT INTO jornadas_voo
+        (id, solicitacao_id, aeronave_id, tripulante_id, funcao_tripulante, jornada_principal_id, numero_jornada, data,
+         horario_apresentacao, horario_acionamento, horario_decolagem, horario_pouso, horario_corte, minutos_pos_corte, status, criado_por)
+      SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ? WHERE ${condicao}`)
+      .bind(principal ? novaId : uuid(), jornada.solicitacao_id, item.aeronave_id ?? null, item.tripulante_id ?? null, item.funcao_tripulante ?? null,
+        principal ? null : novaId, Number(numero?.proximo || 1), apresentacao.slice(0, 10), apresentacao, acionamento, novas[0].horario_dep,
+        ultimaNova.horario_pouso, ultimaNova.horario_corte, item.minutos_pos_corte ?? LIMITES_JORNADA.posCorte, status,
+        extractSupabaseUserId(c), ...parametros))
+  })
+  const seCriada = 'EXISTS (SELECT 1 FROM jornadas_voo WHERE id = ?)'
+  for (const p of novas) {
+    const fase = statusPerna(p)
+    comandos.push(db.prepare(`UPDATE pernas_jornada_voo SET jornada_id = ?, numero = ?, horario_programado = ?, horario_ac = ?,
+        horario_dep = ?, horario_pouso = ?, horario_corte = ? WHERE id = ? AND jornada_id = ? AND ${seCriada}`)
+      .bind(novaId, p.numero, p.horario_programado, p.horario_ac, p.horario_dep, p.horario_pouso, p.horario_corte, p.id, jornada.id, novaId))
+    if (dias) comandos.push(deslocarAgendamentoDoTrecho(db, p.id, novaId, jornada.solicitacao_id, dias))
+    // Os gatilhos do banco concluem o trecho ao gravar o corte; aqui a jornada dele segue aberta.
+    comandos.push(db.prepare(`UPDATE solicitacoes_reserva_voo SET status = ?, atualizado_em = CURRENT_TIMESTAMP
+      WHERE id = ? AND solicitacao_origem_id = ? AND excluida_em IS NULL
+        AND lower(trim(status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida') AND ${seCriada}`)
+      .bind(statusAgendamentoDaPerna(fase), p.id, jornada.solicitacao_id, novaId))
+  }
+  for (const { item, limites } of avaliacoes) {
+    comandos.push(db.prepare(`UPDATE jornadas_voo SET horario_pouso = ?, horario_corte = ?, status = 'encerrada',
+        minutos_jornada = ?, nivel_alerta = ?, atualizado_em = CURRENT_TIMESTAMP WHERE id = ? AND ${seCriada}`)
+      .bind(ultimaMantida.horario_pouso, corte, limites.minutos_jornada, limites.nivel_alerta, item.id, novaId))
+  }
+  comandos.push(concluirTrechosDaJornada(db, jornada.solicitacao_id, jornada.id))
+  const resultados = await db.batch(comandos)
+  if (!resultados[0]?.meta?.changes) return c.json({ error: 'agendamento_ou_jornada_alterados', detail: 'A jornada foi alterada por outra pessoa. Atualize e tente novamente.' }, 409)
+
+  const statusAgendamento = await sincronizarStatusAgendamentoVoo(db, jornada.solicitacao_id)
+  const userId = await getAuthenticatedUserId(c)
+  const diarios: ResultadoDiarioAutomatico[] = []
+  for (const p of novas) diarios.push(await sincronizarRascunhoSemPerderHorarios(db, p.id, userId))
+  return c.json({
+    jornada_encerrada_id: jornada.id, jornada_id: novaId, numero_jornada: Number(numero?.proximo || 1), data: apresentacao.slice(0, 10),
+    trechos: novas.map(({ id, numero: n, horario_ac }) => ({ id, numero: n, horario_ac })),
+    status_agendamento: statusAgendamento,
+    diario_bordo: diarios.find(d => d.status === 'dados_incompletos' || d.status === 'mes_fechado') || diarios[0],
+  }, 201)
 })
