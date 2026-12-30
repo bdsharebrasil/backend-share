@@ -24,20 +24,41 @@ export type BuscadorCompartilhado = (hex: string[], matriculas: string[]) => Pro
 const CACHE_TTL_COM_CHAVE_MS = 20_000
 // Abaixo dos 30 s de "ao_vivo": com 120 s a própria cache envelhecia a posição e o mapa perdia o sinal ao vivo mesmo com cota. Em 429 vale o Retry-After.
 const CACHE_TTL_SEM_CHAVE_MS = 20_000
-const FALLBACK_TTL_MS = 20 * 60_000
+const FALLBACK_TTL_COM_POSICAO_MS = 2 * 60_000
+const FALLBACK_TTL_VAZIO_MS = 30_000
+const PROVEDORES_FALLBACK = ['adsb_fi', 'airplanes_live'] as const
+type ProvedorAdsb = 'adsb_lol' | (typeof PROVEDORES_FALLBACK)[number]
+
 const cache = new Map<string, { expiraEm: number; consultadoEm: number; posicoes: PosicaoAeronave[]; disponivel: boolean }>()
 const cacheFallback = new Map<string, { consultadoEm: number; resultado: ResultadoConsulta }>()
 const pendentes = new Map<string, Promise<ResultadoConsulta>>()
+const bloqueadoAtePorProvedor = new Map<string, number>()
 let ultimoProvedorIndisponivel = false
-let provedorConfigurado = 'adsb_lol'
+let provedorConfigurado: ProvedorAdsb = 'adsb_lol'
 let apiKey = ''
-let bloqueadoAte = 0
 let buscadorCompartilhado: BuscadorCompartilhado | undefined
 
-export function configurarProvedor(valor: string | undefined, chave?: string): void {
+function normalizarProvedor(valor: string | undefined): ProvedorAdsb {
   const solicitado = String(valor || '').trim().toLowerCase()
-  if (solicitado && solicitado !== 'adsb_lol') console.warn('[rastreio/provedor] provedor não suportado; usando adsb.lol', solicitado)
-  provedorConfigurado = 'adsb_lol'
+  if (solicitado === 'adsb_fi') return 'adsb_fi'
+  if (solicitado === 'airplanes_live') return 'airplanes_live'
+  if (solicitado && solicitado !== 'adsb_lol') {
+    console.warn('[rastreio/provedor] provedor não suportado; usando adsb.lol', solicitado)
+  }
+  return 'adsb_lol'
+}
+
+function provedorBloqueadoAte(provedor: string): number {
+  return bloqueadoAtePorProvedor.get(provedor) ?? 0
+}
+
+function bloquearProvedor(provedor: string, segundos: number): void {
+  const ate = Date.now() + Math.max(30, segundos) * 1000
+  bloqueadoAtePorProvedor.set(provedor, Math.max(provedorBloqueadoAte(provedor), ate))
+}
+
+export function configurarProvedor(valor: string | undefined, chave?: string): void {
+  provedorConfigurado = normalizarProvedor(valor)
   apiKey = String(chave || '').trim()
 }
 
@@ -95,13 +116,24 @@ function normalizar(item: ReadsbAircraft, fonte: string, recebidoEm: number): Po
   }
 }
 
-function endpoint(_provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
-  // Fonte gratuita única: não manter fallback ou rota para provedores pagos.
-  return `https://api.adsb.lol/v2/${tipo}/${encodeURIComponent(identificadores.join(','))}`
+function endpoint(provedor: string, tipo: 'hex' | 'reg' | 'callsign', identificadores: string[]): string {
+  const lista = encodeURIComponent(identificadores.join(','))
+  if (provedor === 'adsb_fi') {
+    const caminho = tipo === 'reg' ? 'registration' : tipo === 'hex' ? 'icao' : 'callsign'
+    return `https://opendata.adsb.fi/api/v2/${caminho}/${lista}`
+  }
+  if (provedor === 'airplanes_live') {
+    return `https://api.airplanes.live/v2/${tipo}/${lista}`
+  }
+  return `https://api.adsb.lol/v2/${tipo}/${lista}`
 }
 
 /** Faz uma consulta em lote, sem transformar 1 erro HTTP em falha de todas as aeronaves. */
 async function consultar(provedor: string, hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
+  const agora = Date.now()
+  if (agora < provedorBloqueadoAte(provedor)) {
+    return { posicoes: [], disponivel: false, retry_after_s: Math.ceil((provedorBloqueadoAte(provedor) - agora) / 1000) }
+  }
   const alternativas = [...new Set(matriculas.flatMap(variantesMatricula))]
   // Uma chamada em lote por consulta: HEX quando já cobre os alvos, senão matrícula.
   const usarHex = hex.length > 0 && (matriculas.length === 0 || hex.length >= matriculas.length)
@@ -136,7 +168,7 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       if (resposta.status === 429) {
         const retry = resposta.headers.get('Retry-After')?.trim()
         const segundos = retry && /^\d+$/.test(retry) ? Math.max(30, Number(retry)) : 180
-        bloqueadoAte = Math.max(bloqueadoAte, Date.now() + segundos * 1000)
+        bloquearProvedor(provedor, segundos)
         throw new Error(`adsb_${provedor}_429_retry_${segundos}`)
       }
       if (!resposta.ok) throw new Error(`adsb_${provedor}_${resposta.status}`)
@@ -178,7 +210,8 @@ async function consultar(provedor: string, hex: string[], matriculas: string[]):
       idadesCorrespondentes,
     }))
   }
-  return { posicoes, disponivel: respondeu, retry_after_s: bloqueadoAte > Date.now() ? Math.ceil((bloqueadoAte - Date.now()) / 1000) : undefined }
+  const bloqueado = provedorBloqueadoAte(provedor)
+  return { posicoes, disponivel: respondeu, retry_after_s: bloqueado > Date.now() ? Math.ceil((bloqueado - Date.now()) / 1000) : undefined }
 }
 
 /** Não reciclar um ponto de 3 minutos atrás como se tivesse sido visto agora. */
@@ -207,28 +240,55 @@ function combinar(resultados: ResultadoConsulta[]): ResultadoConsulta {
   return { posicoes: [...posicoes.values()], disponivel: resultados.some((resultado) => resultado.disponivel), retry_after_s: resultados.find(resultado => resultado.retry_after_s)?.retry_after_s }
 }
 
-async function buscarSemCache(hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
-  if (Date.now() < bloqueadoAte) {
-    return { posicoes: [], disponivel: false, retry_after_s: Math.ceil((bloqueadoAte - Date.now()) / 1000) }
-  }
-  const primario = 'adsb_lol'
-  const principal = await consultar(primario, hex, matriculas)
+function contagemRecentes(posicoes: PosicaoAeronave[]): number {
+  return posicoes.filter((item) => item.visto_ha_s !== null && item.visto_ha_s >= 0 && item.visto_ha_s <= 120).length
+}
+
+async function consultarComRecuperacaoHex(provedor: ProvedorAdsb, hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
+  const principal = await consultar(provedor, hex, matriculas)
   const esperado = Math.max(hex.length, matriculas.length)
-  if (principal.retry_after_s || principal.posicoes.length >= esperado || !hex.length || hex.length >= matriculas.length) return principal
+  if (principal.retry_after_s || contagemRecentes(principal.posicoes) >= esperado || !hex.length || hex.length >= matriculas.length) {
+    return principal
+  }
 
   // Só tenta recuperar pelo HEX quando a busca em lote por matrícula não encontrou
-  // cobertura suficiente; a recuperação tem cache próprio para não duplicar a cota.
-  const chave = `adsb_lol:hex:${hex.join(',')}`
+  // cobertura suficiente; respostas vazias expiram rápido (30 s) para não perder decolagens.
+  const chave = `${provedor}:hex:${hex.join(',')}`
   const anterior = cacheFallback.get(chave)
-  const armazenado = anterior ? envelhecer(anterior.resultado, anterior.consultadoEm) : null
-  if (anterior && Date.now() - anterior.consultadoEm < FALLBACK_TTL_MS) {
-    return combinar([principal, armazenado!])
+  const ttlAnterior = anterior?.resultado.posicoes.length ? FALLBACK_TTL_COM_POSICAO_MS : FALLBACK_TTL_VAZIO_MS
+  if (anterior && Date.now() - anterior.consultadoEm < ttlAnterior) {
+    return combinar([principal, envelhecer(anterior.resultado, anterior.consultadoEm)])
   }
 
-  const outraFonte = await consultar(primario, hex, [])
+  const porHex = await consultar(provedor, hex, [])
   if (cacheFallback.size > 300) cacheFallback.clear()
-  cacheFallback.set(chave, { consultadoEm: Date.now(), resultado: outraFonte })
-  return combinar([principal, outraFonte])
+  cacheFallback.set(chave, { consultadoEm: Date.now(), resultado: porHex })
+  return combinar([principal, porHex])
+}
+
+async function buscarSemCache(hex: string[], matriculas: string[]): Promise<ResultadoConsulta> {
+  const esperado = Math.max(hex.length, matriculas.length)
+  const ordem: ProvedorAdsb[] = [
+    provedorConfigurado,
+    ...PROVEDORES_FALLBACK.filter((item) => item !== provedorConfigurado),
+  ]
+
+  const resultados: ResultadoConsulta[] = []
+  for (const provedor of ordem) {
+    const parcial = await consultarComRecuperacaoHex(provedor, hex, matriculas)
+    resultados.push(parcial)
+    const combinado = combinar(resultados)
+    if (contagemRecentes(combinado.posicoes) >= esperado) {
+      return combinado
+    }
+  }
+
+  const final = combinar(resultados)
+  if (!final.disponivel) {
+    const menorEspera = Math.min(...resultados.map((item) => item.retry_after_s ?? Infinity))
+    if (Number.isFinite(menorEspera)) final.retry_after_s = menorEspera
+  }
+  return final
 }
 
 type IdentificadoresAdsb = { hex: string[]; matriculas: string[] }

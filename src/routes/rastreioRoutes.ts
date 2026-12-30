@@ -311,6 +311,8 @@ export async function carregarVoosRastreio(env: RastreioBindings, solicitacaoId?
     }
     return item
   }), agora)
+  // Cron não deve consumir a cota diária dos provedores gratuitos quando não há nenhum voo elegível para gravar histórico.
+  if (somenteColeta && emVoo.length === 0) return []
   const alvosRastreio = solicitacaoId ? emVoo : [...emVoo, ...aeronavesRegistradas]
   const { posicoes, disponivel } = await buscarResultadoPosicoes({
     hex: [...new Set(alvosRastreio.map((item) => item.icao_hex).filter(Boolean))],

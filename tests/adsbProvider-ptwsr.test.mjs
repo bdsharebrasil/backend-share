@@ -106,12 +106,38 @@ test('com chave, o cache também não envelhece a posição além do limite de a
   } finally { globalThis.fetch = anterior }
 })
 
-test('HTTP 429 respeita Retry-After e bloqueia novas chamadas durante a janela', async () => {
+test('usa adsb.fi e airplanes.live como fallback gratuito quando adsb.lol não retorna a aeronave', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-30T15:00:00Z') })
+  configurarProvedor('adsb_lol', 'chave-fallback-free')
+  const anterior = globalThis.fetch
+  const chamadas = []
+  globalThis.fetch = async (url) => {
+    const endereco = String(url)
+    chamadas.push(endereco)
+    if (endereco.includes('adsb.lol')) return Response.json({ ac: [] })
+    if (endereco.includes('opendata.adsb.fi/api/v2/icao/E4A734')) {
+      return Response.json({ ac: [{ hex: 'E4A734', r: 'PT-FI1', flight: 'PTFI1', lat: -15.32, lon: -55.76, alt_baro: 9500, seen_pos: 5 }] })
+    }
+    return Response.json({ ac: [] })
+  }
+  try {
+    const resultado = await buscarResultadoPosicoes({ hex: ['E4A734'], matriculas: ['PT-FI1'] })
+    assert.equal(resultado.disponivel, true)
+    assert.equal(resultado.posicoes.length, 1)
+    assert.equal(resultado.posicoes[0].hex, 'E4A734')
+    assert.equal(resultado.posicoes[0].fonte, 'adsb_fi')
+    assert.ok(chamadas.some((url) => url.includes('adsb.lol')))
+    assert.ok(chamadas.some((url) => url.includes('opendata.adsb.fi/api/v2/icao/E4A734')))
+    assert.ok(!chamadas.some((url) => url.includes('airplanes.live')), 'para assim que encontra no primeiro fallback')
+  } finally { globalThis.fetch = anterior }
+})
+
+test('HTTP 429 respeita Retry-After por provedor, tenta fallbacks gratuitos e bloqueia novas chamadas na janela', async () => {
   configurarProvedor('adsb_lol', 'chave-rate-limit')
   const anterior = globalThis.fetch
-  let chamadas = 0
-  globalThis.fetch = async () => {
-    chamadas++
+  const chamadas = []
+  globalThis.fetch = async (url) => {
+    chamadas.push(String(url))
     return new Response('rate limit', { status: 429, headers: { 'Retry-After': '90' } })
   }
   try {
@@ -120,6 +146,9 @@ test('HTTP 429 respeita Retry-After e bloqueia novas chamadas durante a janela',
     assert.equal(primeira.disponivel, false)
     assert.equal(primeira.retry_after_s, 90)
     assert.equal(segunda.disponivel, false)
-    assert.equal(chamadas, 1)
+    assert.equal(chamadas.length, 3, 'tenta adsb.lol, adsb.fi e airplanes.live uma única vez cada antes do bloqueio')
+    assert.ok(chamadas[0].includes('adsb.lol'))
+    assert.ok(chamadas[1].includes('opendata.adsb.fi/api/v2/registration/'))
+    assert.ok(chamadas[2].includes('api.airplanes.live/v2/reg/'))
   } finally { globalThis.fetch = anterior }
 })
