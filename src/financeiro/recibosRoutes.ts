@@ -483,6 +483,7 @@ recibosRoutes.get('/recibos/opcoes', async (c) => {
            WHERE UPPER(COALESCE(a.status, '')) NOT IN ('CANCELADO', 'CANCELADA')
              AND NOT EXISTS (
                SELECT 1 FROM financeiro_vinculos fv
+                 JOIN recibos rv ON rv.id = fv.origem_id AND UPPER(COALESCE(rv.status, '')) <> 'CANCELADO'
                 WHERE fv.origem_tipo = 'RECIBO'
                   AND fv.destino_tipo = 'ABASTECIMENTO'
                   AND fv.tipo_vinculo = 'RECIBO_ABASTECIMENTO'
@@ -781,7 +782,8 @@ recibosRoutes.post('/recibos/:id/cancelar', async (c) => {
       db.prepare(`SELECT id, status FROM lancamentos
         WHERE id = ?1
            OR (origem_id = ?2 AND UPPER(COALESCE(origem_tipo, '')) IN ('RECIBO', 'RECIBO_REEMBOLSO'))
-           OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)`)
+           OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)
+           OR (origem_tipo = 'REEMBOLSO' AND origem_id IN (SELECT id FROM reembolsos WHERE lancamento_origem_id = ?1))`)
         .bind(recibo.lancamento_id ?? null, reciboId).all<{ id: string; status: string | null }>(),
       db.prepare(`SELECT id, status FROM movimentos_holding WHERE id IN (
           SELECT movimento_id FROM rateio_hold WHERE origem_id = ?1
@@ -821,7 +823,8 @@ recibosRoutes.post('/recibos/:id/cancelar', async (c) => {
       db.prepare(`UPDATE recibos SET status_anterior = status, status = 'CANCELADO' WHERE id = ? AND UPPER(COALESCE(status, '')) <> 'CANCELADO'`).bind(reciboId),
       db.prepare(`UPDATE lancamentos SET status_anterior = status, status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP
         WHERE id = ?1 OR (origem_id = ?2 AND UPPER(COALESCE(origem_tipo, '')) IN ('RECIBO', 'RECIBO_REEMBOLSO'))
-           OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)`).bind(recibo.lancamento_id ?? null, reciboId),
+           OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)
+           OR (origem_tipo = 'REEMBOLSO' AND origem_id IN (SELECT id FROM reembolsos WHERE lancamento_origem_id = ?1))`).bind(recibo.lancamento_id ?? null, reciboId),
       db.prepare(`UPDATE movimentos_holding SET status_anterior = status, status = 'CANCELADO', atualizado_em = CURRENT_TIMESTAMP WHERE id IN (
           SELECT movimento_id FROM rateio_hold WHERE origem_id = ?1
           UNION SELECT cr.movimentos_id FROM contas_areceber cr INNER JOIN reembolsos r ON r.conta_receber_id = cr.id WHERE r.lancamento_origem_id = ?2
@@ -852,6 +855,13 @@ recibosRoutes.post('/recibos/:id/reativar', async (c) => {
     const recibo = await db.prepare('SELECT id, status, status_anterior, url_recibo, lancamento_id FROM recibos WHERE id = ?').bind(reciboId).first<Record<string, unknown>>()
     if (!recibo) return c.json({ error: 'recibo_nao_encontrado' }, 404)
     if (String(recibo.status ?? '').toUpperCase() !== 'CANCELADO') return c.json({ error: 'recibo_nao_esta_cancelado', code: 'recibo_nao_esta_cancelado' }, 409)
+    const abastecimentoEmUso = await db.prepare(`SELECT r.numero_recibo FROM financeiro_vinculos meu
+        JOIN financeiro_vinculos outro ON outro.destino_id = meu.destino_id AND outro.origem_id <> meu.origem_id
+         AND outro.origem_tipo = 'RECIBO' AND outro.tipo_vinculo = 'RECIBO_ABASTECIMENTO'
+        JOIN recibos r ON r.id = outro.origem_id AND UPPER(COALESCE(r.status, '')) <> 'CANCELADO'
+       WHERE meu.origem_tipo = 'RECIBO' AND meu.origem_id = ? AND meu.tipo_vinculo = 'RECIBO_ABASTECIMENTO' LIMIT 1`)
+      .bind(reciboId).first<{ numero_recibo: string | null }>()
+    if (abastecimentoEmUso) return c.json({ error: 'abastecimento_em_outro_recibo', code: 'abastecimento_em_outro_recibo' }, 409)
     let restaurar = String(recibo.status_anterior ?? '').trim().toUpperCase()
     if (!restaurar || restaurar === 'CANCELADO') {
       const email = await db.prepare(`SELECT e.id FROM emails_enviados e LEFT JOIN recibo_anexos a ON a.id = e.referencia_id AND e.referencia_tipo = 'recibo'
@@ -863,7 +873,8 @@ recibosRoutes.post('/recibos/:id/reativar', async (c) => {
     const resultados = await db.batch([
       db.prepare(`UPDATE recibos SET status = ?, status_anterior = NULL WHERE id = ? AND UPPER(COALESCE(status, '')) = 'CANCELADO'`).bind(restaurar, reciboId),
       db.prepare(`UPDATE lancamentos SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP
-        WHERE status = 'CANCELADO' AND (id = ? OR origem_id = ? OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?))`).bind(recibo.lancamento_id ?? null, reciboId, recibo.lancamento_id ?? null),
+        WHERE status = 'CANCELADO' AND (id = ?1 OR origem_id = ?2 OR id IN (SELECT lancamento_cliente_id FROM reembolsos WHERE lancamento_origem_id = ?1)
+          OR (origem_tipo = 'REEMBOLSO' AND origem_id IN (SELECT id FROM reembolsos WHERE lancamento_origem_id = ?1)))`).bind(recibo.lancamento_id ?? null, reciboId),
       db.prepare(`UPDATE movimentos_holding SET status = COALESCE(status_anterior, 'EM_ABERTO'), status_anterior = NULL, atualizado_em = CURRENT_TIMESTAMP WHERE status = 'CANCELADO' AND id IN (
           SELECT movimento_id FROM rateio_hold WHERE origem_id = ?1
           UNION SELECT cr.movimentos_id FROM contas_areceber cr INNER JOIN reembolsos r ON r.conta_receber_id = cr.id WHERE r.lancamento_origem_id = ?2
