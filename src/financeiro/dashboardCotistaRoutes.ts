@@ -13,6 +13,7 @@ import { parcelasDoRateio } from './baixasRateio'
 import { usuarioPodeDarBaixaDireta } from './financeiroAuth'
 import { buildLancamentoSemRateioPredicate, calcularCompensacaoBalanco, consolidarRateiosLancamentos, resumirHoldings } from './cotistaDashboard'
 import { calcularBalancoMensal } from './balancoMensal'
+import { calcularAcertoCotistas, lerMesesAcerto } from './acertoCotistas'
 import { calcularMediasCotista, calcularMediasCotistaPorMes, type VooMediasCotista } from './mediasCotista'
 import { montarRelatorioGeral, type CustoBruto, type VooMes } from './relatorioGeralCotista'
 import { errorResponse } from './errorResponse'
@@ -469,6 +470,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
       : null
     // A falha da extensão não derruba as abas existentes. Nunca amplia consulta individual.
     let balancoFontes = null
+    let acertoCotistas: ReturnType<typeof calcularAcertoCotistas> = null
     let balancoDetalhadoErro: string | null = null
     let balancoAvisos: string[] | null = null
     if (aeronaveId && !cotistaId) {
@@ -497,6 +499,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
           matrizCompensacao,
         }
         balancoAvisos = balanco.avisos
+        acertoCotistas = calcularAcertoCotistas(dados, lerMesesAcerto(c.req.query('meses')))
         balancoFontes = { versao: 1, aeronaveId, participantes: dados.participantes, rateios: dados.rateios, pagamentos: dados.pagamentos, ajustes: dados.ajustes }
       } catch (e) {
         console.error('Falha ao carregar balanço detalhado', e)
@@ -537,7 +540,7 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
     const custosEmprestimo = aeronaveId && !cotistaId && schema.has('custos_voos_emprestimo')
       ? await listarCustosEmprestimo(db,aeronaveId,inicio || null,fim || null)
       : []
-    return c.json({ custos_voos_emprestimo: custosEmprestimo, balanco_fontes: balancoFontes, balanco_detalhado_erro: balancoDetalhadoErro, balanco_avisos: balancoAvisos, balanco_operacional: balancoOperacional, emprestimos_aeronave: emprestimosAeronave, balanco_escopo: cotistaId ? 'cotista' : aeronaveId ? 'aeronave' : 'geral', lancamentos, ...(compensacao ?? {}), holdings, movimentos_holding: extratoHolding, medias, medias_mensais: mediasMensais, resumo: { entradas, saidas, saldo: entradas - saidas, custo_rateado: [...porMes.values()].reduce((total, item) => total + item.custoRateado, 0), pendentes: lancamentos.filter(row => ['EM_ABERTO', 'EM_ATRASO'].includes(String(row.status).toUpperCase())).length, media_mensal: porMes.size ? saidas / porMes.size : 0, media_lancamento: lancamentos.length ? saidas / lancamentos.length : 0 }, fechamento_mensal: [...porMes.values()].sort((a, b) => a.mes.localeCompare(b.mes)), ranking_gastos: [...porCategoria.entries()].map(([categoria, value]) => ({ categoria, ...value })).sort((a, b) => b.valor - a.valor), ranking_cotistas: [] })
+    return c.json({ custos_voos_emprestimo: custosEmprestimo, acerto_cotistas: acertoCotistas, balanco_fontes: balancoFontes, balanco_detalhado_erro: balancoDetalhadoErro, balanco_avisos: balancoAvisos, balanco_operacional: balancoOperacional, emprestimos_aeronave: emprestimosAeronave, balanco_escopo: cotistaId ? 'cotista' : aeronaveId ? 'aeronave' : 'geral', lancamentos, ...(compensacao ?? {}), holdings, movimentos_holding: extratoHolding, medias, medias_mensais: mediasMensais, resumo: { entradas, saidas, saldo: entradas - saidas, custo_rateado: [...porMes.values()].reduce((total, item) => total + item.custoRateado, 0), pendentes: lancamentos.filter(row => ['EM_ABERTO', 'EM_ATRASO'].includes(String(row.status).toUpperCase())).length, media_mensal: porMes.size ? saidas / porMes.size : 0, media_lancamento: lancamentos.length ? saidas / lancamentos.length : 0 }, fechamento_mensal: [...porMes.values()].sort((a, b) => a.mes.localeCompare(b.mes)), ranking_gastos: [...porCategoria.entries()].map(([categoria, value]) => ({ categoria, ...value })).sort((a, b) => b.valor - a.valor), ranking_cotistas: [] })
   } catch (error) { return errorResponse(c, error) }
 }
 
