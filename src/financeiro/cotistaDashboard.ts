@@ -353,7 +353,29 @@ export function buildLancamentoSemRateioPredicate(schema: Map<string, Set<string
   const lancamentoColumns = schema.get('lancamentos')
   const rateioColumns = schema.get('rateio_despesas')
   const reembolsoColumns = schema.get('reembolsos')
+  const envioColumns = schema.get('envio_despesas')
   const relacionamentosRateio = ['rd.lancamento_id = l.id']
+
+  if (envioColumns?.has('id') && rateioColumns?.has('lancamento_id')) {
+    const relacionamentosEnvio: string[] = []
+    if (envioColumns.has('lancamento_id')) relacionamentosEnvio.push('e.lancamento_id = l.id')
+    if (lancamentoColumns?.has('origem_tipo') && lancamentoColumns.has('origem_id')) {
+      relacionamentosEnvio.push("(UPPER(COALESCE(l.origem_tipo, '')) = 'ENVIO_DESPESA' AND l.origem_id = e.id)")
+    }
+    if (relacionamentosEnvio.length) {
+      const aeronaveEnvio = envioColumns.has('aeronave_id') && lancamentoColumns?.has('aeronave_id')
+        ? ' AND e.aeronave_id = l.aeronave_id'
+        : ''
+      const aeronaveRateio = rateioColumns.has('aeronave_id') && lancamentoColumns?.has('aeronave_id')
+        ? ' AND rd.aeronave_id = l.aeronave_id'
+        : ''
+      relacionamentosRateio.push(`EXISTS (
+        SELECT 1 FROM envio_despesas e
+         WHERE e.id = rd.lancamento_id
+           AND (${relacionamentosEnvio.join(' OR ')})${aeronaveEnvio}${aeronaveRateio}
+      )`)
+    }
+  }
 
   if (reembolsoColumns?.has('lancamento_cliente_id') && reembolsoColumns.has('lancamento_origem_id')) {
     relacionamentosRateio.push(

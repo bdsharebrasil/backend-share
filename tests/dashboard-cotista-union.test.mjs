@@ -334,6 +334,37 @@ test("predicado de deduplicação usa vínculos de reembolso somente quando as c
   assert.match(predicate, /AND NOT \(UPPER\(COALESCE\(l\.origem_tipo/);
 });
 
+test("predicado de deduplicação reconhece rateio ligado ao lançamento por envio_despesas", () => {
+  const schema = new Map([
+    ["lancamentos", new Set(["id", "aeronave_id", "origem_tipo", "origem_id"])],
+    ["rateio_despesas", new Set(["id", "lancamento_id", "aeronave_id", "status"])],
+    ["envio_despesas", new Set(["id", "lancamento_id", "aeronave_id"])],
+  ]);
+  const predicate = buildLancamentoSemRateioPredicate(schema);
+  assert.match(predicate, /FROM envio_despesas e/);
+  assert.match(predicate, /e\.id = rd\.lancamento_id/);
+  assert.match(predicate, /e\.lancamento_id = l\.id/);
+
+  const sqlite = new DatabaseSync(":memory:");
+  try {
+    sqlite.exec(`
+      CREATE TABLE lancamentos (id TEXT, aeronave_id TEXT, origem_tipo TEXT, origem_id TEXT);
+      CREATE TABLE envio_despesas (id TEXT, lancamento_id TEXT, aeronave_id TEXT);
+      CREATE TABLE rateio_despesas (id TEXT, lancamento_id TEXT, aeronave_id TEXT, status TEXT);
+      INSERT INTO lancamentos VALUES ('pai-1', 'aeronave-1', NULL, NULL);
+      INSERT INTO envio_despesas VALUES ('envio-1', 'pai-1', 'aeronave-1');
+      INSERT INTO rateio_despesas VALUES ('rateio-1', 'envio-1', 'aeronave-1', 'EM_ABERTO');
+    `);
+    const apareceSozinho = sqlite.prepare(`SELECT ${predicate} AS aparece FROM lancamentos l WHERE l.id = ?`);
+    assert.equal(apareceSozinho.get("pai-1").aparece, 0);
+
+    sqlite.exec("DELETE FROM envio_despesas");
+    assert.equal(apareceSozinho.get("pai-1").aparece, 1);
+  } finally {
+    sqlite.close();
+  }
+});
+
 test("pagamento direto parcial reduz o saldo sem transformar o custo integral em pago", () => {
   const resultado = calcularCompensacaoBalanco([
     { participante_id: "cotista-1", participante_nome: "Cotista", valor_rateado_centavos: 14750, valor_pago_real_centavos: 10000, pago_por: "cotista-1", pago_diretamente: 0, status: "EM_ABERTO", fluxo: "SAIDA" },
