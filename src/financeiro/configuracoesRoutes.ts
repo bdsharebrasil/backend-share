@@ -42,8 +42,8 @@ configuracoesRoutes.post('/configuracoes/:tipo', async (c) => {
     if (table === 'fornecedores_favoritos') {
       const nome = configText(body.nome_completo ?? body.nome)
       if (!nome) return c.json({ error: 'nome_fornecedor_obrigatorio' }, 400)
-      columns = ['id', 'nome_completo', 'apelido', 'documento', 'telefone', 'endereco', 'cidade', 'uf', 'pessoa_contato', 'categoria_fornecedor']
-      values = [id, nome, configText(body.apelido) || null, configText(body.documento) || null, configText(body.telefone) || null, configText(body.endereco) || null, configText(body.cidade) || null, configText(body.uf) || null, configText(body.pessoa_contato) || null, configText(body.categoria_fornecedor, 'nenhum')]
+      columns = ['id', 'nome_completo', 'apelido', 'documento', 'telefone', 'endereco', 'cidade', 'uf', 'pessoa_contato']
+      values = [id, nome, configText(body.apelido) || null, configText(body.documento) || null, configText(body.telefone) || null, configText(body.endereco) || null, configText(body.cidade) || null, configText(body.uf) || null, configText(body.pessoa_contato) || null]
     } else if (table === 'contas_bancarias') {
       const banco = configText(body.banco)
       const nome = configText(body.nome || body.razao_social, banco)
