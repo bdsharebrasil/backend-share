@@ -370,7 +370,7 @@ recibosRoutes.get('/recibos', async (c) => {
         UNION
         SELECT DISTINCT recibo_id AS recibo_id
           FROM recibo_rateio
-         WHERE recibo_id IN (${reciboIds.map(() => '?').join(', ')})
+         WHERE rateio_id IS NOT NULL AND recibo_id IN (${reciboIds.map(() => '?').join(', ')})
         UNION
         SELECT DISTINCT origem_id AS recibo_id
           FROM rateio_hold

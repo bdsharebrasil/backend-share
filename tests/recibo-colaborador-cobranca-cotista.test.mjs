@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { test } from 'node:test'
 import { Hono } from 'hono'
-import { settlePayable } from '../src/financeiro/FinanceiroKernel.ts'
+import { settlePayable, settleReceivable } from '../src/financeiro/FinanceiroKernel.ts'
 import { recibosRoutes } from '../src/financeiro/recibosRoutes.ts'
 
 // Colunas do D1 de produção em 30/12/2026, antes da migração. `!` = NOT NULL sem padrão.
@@ -43,12 +43,14 @@ function ambiente({ migrar = true } = {}) {
   }
   sqlite.exec(`
     CREATE TABLE sequencia_recibos_share(id TEXT, codigo TEXT, ano TEXT, proximo_numero INTEGER, UNIQUE(codigo, ano));
+    CREATE TABLE financeiro_baixa_revisoes(chave TEXT PRIMARY KEY, revisao INTEGER NOT NULL);
     CREATE TABLE financeiro_vinculos(id TEXT PRIMARY KEY, origem_tipo TEXT NOT NULL, origem_id TEXT NOT NULL, destino_tipo TEXT NOT NULL,
       destino_id TEXT NOT NULL, tipo_vinculo TEXT NOT NULL, UNIQUE(origem_tipo, origem_id, destino_tipo, destino_id, tipo_vinculo));
     CREATE UNIQUE INDEX u_reembolso ON reembolsos(idempotency_key);
     INSERT INTO cotista_aeronave(id,cliente_id,codigo_cliente,aeronave_id,percentual_sociedade) VALUES
       ('cot-1','cli-1','GAS','aer-1',50),('cot-2','cli-2','OUT','aer-2',100);
     INSERT INTO cotista_aeronave(id,socio_id,aeronave_id,percentual_sociedade) VALUES('cot-h','soc-1','aer-1',50);
+    INSERT INTO cotista_aeronave(id,cliente_id,codigo_cliente,aeronave_id,percentual_sociedade) VALUES('cot-3','cli-3','TRES','aer-1',25);
     INSERT INTO abastecimentos(id,aeronave_id,valor_total,status) VALUES('abast-1','aer-1',21972.40,'ATIVO');
     INSERT INTO contas_bancarias(id,banco,tipo_caixa,ativo) VALUES('banco-1','Banco','SHARE',1);
     INSERT INTO categoria_movimentacao_cliente(id,nome) VALUES('cat-cli','COMBUSTÍVEIS');
@@ -191,4 +193,79 @@ test('recusa cotista de outra aeronave, sócio de holding e despesa da empresa',
   assert.equal(await codigo({ cobranca_cotista_id: 'cot-2' }), 'cotista_aeronave_incompativel')
   assert.equal(await codigo({ cobranca_cotista_id: 'cot-h' }), 'cobranca_holding_indisponivel')
   assert.equal(await codigo({ cobranca_cotista_id: 'cot-1', grupo_categoria: 'DESPESAS EMPRESA' }), 'cobranca_exige_despesa_aeronave')
+})
+
+const divisao = { cobranca_rateio: [{ cotista_id: 'cot-1', percentual: 66.667 }, { cotista_id: 'cot-3', percentual: 33.333 }] }
+
+test('rateia entre cotistas: uma conta a pagar e uma conta a receber por cotista', async () => {
+  const contexto = ambiente()
+  const { db, linhas, post } = contexto
+  await post('/recibos/rec-1/cancelar')
+  const { reciboId, contaId } = await emitirEProgramar(contexto, { ...divisao, abastecimentos_id: 'abast-1' })
+  assert.equal(linhas("SELECT id FROM contas_areceber WHERE status <> 'CANCELADO'").length, 0)
+  assert.deepEqual(linhas('SELECT cotista_id, valor, rateio_id FROM recibo_rateio ORDER BY cotista_id'), [
+    { cotista_id: 'cot-1', valor: 1464834, rateio_id: null }, { cotista_id: 'cot-3', valor: 732406, rateio_id: null },
+  ])
+
+  await settlePayable(db, contaId, pagamento, 'user-1')
+  await settlePayable(db, contaId, pagamento, 'user-1')
+  assert.equal(linhas("SELECT id FROM contas_apagar WHERE status <> 'CANCELADO'").length, 1)
+  const contas = linhas("SELECT id, cotista_id, valor_centavos, status FROM contas_areceber WHERE status <> 'CANCELADO' ORDER BY cotista_id")
+  assert.deepEqual(contas.map(({ id: _id, ...conta }) => conta), [
+    { cotista_id: 'cot-1', valor_centavos: 1464834, status: 'EM_ABERTO' },
+    { cotista_id: 'cot-3', valor_centavos: 732406, status: 'EM_ABERTO' },
+  ])
+  assert.deepEqual(linhas("SELECT cotista_id, percentual_uso, valor_total_centavos, valor_rateado_centavos FROM rateio_despesas WHERE status <> 'CANCELADO' ORDER BY cotista_id"), [
+    { cotista_id: 'cot-1', percentual_uso: '66.667', valor_total_centavos: 2197240, valor_rateado_centavos: 1464834 },
+    { cotista_id: 'cot-3', percentual_uso: '33.333', valor_total_centavos: 2197240, valor_rateado_centavos: 732406 },
+  ])
+  assert.deepEqual(linhas("SELECT tipo_caixa, fluxo, COUNT(*) AS n, SUM(valor_centavos) AS total FROM lancamentos WHERE status <> 'CANCELADO' GROUP BY 1, 2 ORDER BY 1, 2"), [
+    { tipo_caixa: 'CLIENTE', fluxo: 'SAIDA', n: 2, total: 2197240 },
+    { tipo_caixa: 'SHARE', fluxo: 'ENTRADA', n: 2, total: 2197240 },
+    { tipo_caixa: 'SHARE', fluxo: 'SAIDA', n: 1, total: 2197240 },
+  ])
+
+  // Cada cotista paga a sua parte; a saída só fica quitada com as duas.
+  const receber = (conta) => settleReceivable(db, conta.id, { pagamentos: [{
+    idempotency_key: `pg-${conta.id}`, tipo_pagador: 'COTISTA', pagador_cotista_id: conta.cotista_id,
+    valor_centavos: conta.valor_centavos, data_pagamento: '2027-01-10', conta_bancaria_id: 'banco-1',
+  }] }, 'user-1')
+  const quitado = () => linhas("SELECT reembolso_quitado FROM lancamentos WHERE status = 'PAGO' AND tipo_caixa = 'SHARE'")[0].reembolso_quitado
+  await receber(contas[0])
+  assert.equal(quitado(), 0)
+  assert.deepEqual(linhas("SELECT cotista_id, status FROM contas_areceber WHERE status <> 'CANCELADO' ORDER BY cotista_id"), [
+    { cotista_id: 'cot-1', status: 'RECEBIDO' }, { cotista_id: 'cot-3', status: 'EM_ABERTO' },
+  ])
+  assert.deepEqual(linhas("SELECT cotista_id, valor_pago_real_centavos FROM rateio_despesas WHERE status <> 'CANCELADO' ORDER BY cotista_id"), [
+    { cotista_id: 'cot-1', valor_pago_real_centavos: 1464834 }, { cotista_id: 'cot-3', valor_pago_real_centavos: 0 },
+  ])
+  await receber(contas[1])
+  assert.equal(quitado(), 1)
+  assert.equal((await post(`/recibos/${reciboId}/cancelar`)).status, 409)
+})
+
+test('cancelar e reativar antes do pagamento mantém a divisão entre cotistas', async () => {
+  const contexto = ambiente()
+  const { db, linhas, post } = contexto
+  const { reciboId, contaId } = await emitirEProgramar(contexto, divisao)
+  assert.equal((await post(`/recibos/${reciboId}/cancelar`)).status, 200)
+  await assert.rejects(settlePayable(db, contaId, pagamento, 'user-1'))
+  assert.equal((await post(`/recibos/${reciboId}/reativar`, { justificativa: 'cancelado por engano' })).status, 200)
+  await settlePayable(db, contaId, pagamento, 'user-1')
+  assert.equal(linhas("SELECT id FROM contas_areceber WHERE origem_id = ?", reciboId).length, 2)
+})
+
+test('recusa divisão que não soma 100%, repetida, com cotista inválido ou junto de cotista único', async () => {
+  const { post, linhas } = ambiente()
+  const codigo = async (rateio, extra = {}) => (await (await post('/recibos', reciboColaborador({ cobranca_rateio: rateio, ...extra }))).json()).code
+  const linha = (cotista_id, percentual) => ({ cotista_id, percentual })
+  assert.equal(await codigo([linha('cot-1', 60), linha('cot-3', 30)]), 'cobranca_rateio_invalido')
+  assert.equal(await codigo([linha('cot-1', 66.66), linha('cot-3', 33.33)]), undefined)
+  assert.equal(await codigo([linha('cot-1', 50), linha('cot-1', 50)]), 'cobranca_rateio_invalido')
+  assert.equal(await codigo([linha('cot-1', 100), linha('cot-3', 0)]), 'cobranca_rateio_invalido')
+  assert.equal(await codigo([linha('cot-1', 'x'), linha('cot-3', 50)]), 'cobranca_rateio_invalido')
+  assert.equal(await codigo([linha('cot-1', 50), linha('cot-2', 50)]), 'cotista_aeronave_incompativel')
+  assert.equal(await codigo([linha('cot-1', 50), linha('cot-h', 50)]), 'cobranca_holding_indisponivel')
+  assert.equal(await codigo(divisao.cobranca_rateio, { cobranca_cotista_id: 'cot-1' }), 'cobranca_rateio_invalido')
+  assert.equal(linhas('SELECT id FROM recibos').length, 2)
 })

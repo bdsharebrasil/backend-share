@@ -26,6 +26,8 @@ type ReceiptInput = {
   colaborador_id?: string | null
   // Recibo de colaborador: cotista cobrado depois do pagamento pela Share.
   cobranca_cotista_id?: string | null
+  // Recibo de colaborador: divisão da cobrança entre cotistas; soma 100%.
+  cobranca_rateio?: { cotista_id: string; percentual: number }[]
   recebedor_nome?: string | null
   observacoes?: string | null
   grupo_categoria?: string | null
@@ -78,6 +80,11 @@ export function validateReceiptCommand(body: Row): ReceiptInput {
     categoria_despesa_subcategoria: String(body.categoria_despesa_subcategoria ?? '').trim() || null,
     colaborador_id: body.colaborador_id ? String(body.colaborador_id) : null,
     cobranca_cotista_id: String(body.cobranca_cotista_id ?? '').trim() || null,
+    cobranca_rateio: Array.isArray(body.cobranca_rateio)
+      ? (body.cobranca_rateio as Row[]).map((linha) => ({
+        cotista_id: String(linha?.cotista_id ?? '').trim(), percentual: Number(linha?.percentual),
+      }))
+      : [],
     recebedor_nome: body.recebedor_nome ? String(body.recebedor_nome) : null,
     recebedor_cpf: body.recebedor_cpf ? String(body.recebedor_cpf) : null,
     recebedor_endereco: body.recebedor_endereco ? String(body.recebedor_endereco) : null,
