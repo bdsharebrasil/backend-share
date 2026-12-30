@@ -2155,24 +2155,6 @@ app.patch('/api/interno/agendamento/:id', async c => {
       alertas = avaliacao.alertas
     }
   }
-  if (dataFoiAlterada) {
-    const operacaoId = atual.solicitacao_origem_id || id
-    const operacaoIniciada = await db.prepare(`
-      SELECT 1
-      FROM jornadas_voo j
-      JOIN pernas_jornada_voo p ON p.jornada_id = j.id
-      WHERE j.solicitacao_id = ?1
-        AND (p.horario_ac IS NOT NULL OR p.horario_dep IS NOT NULL
-          OR p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
-      LIMIT 1
-    `).bind(operacaoId).first<{ 1: number }>()
-    if (operacaoIniciada) {
-      return c.json({
-        error: 'agendamento_em_operacao',
-        detail: 'A data não pode ser alterada depois do início da jornada. Edite os horários reais na perna.',
-      }, 409)
-    }
-  }
   if (has('piloto_id')) set('piloto_id', pilotoId)
   if (has('copiloto_id')) set('copiloto_id', copilotoId)
   if (has('observacoes')) set('observacoes', String(body.observacoes || '').trim() || null)
@@ -2200,101 +2182,125 @@ app.patch('/api/interno/agendamento/:id', async c => {
   }
   if (dataFoiAlterada) {
     const operacaoId = atual.solicitacao_origem_id || id
+    const raiz = atual.solicitacao_origem_id
+      ? await db.prepare('SELECT id, data_agendada FROM solicitacoes_reserva_voo WHERE id = ?1')
+          .bind(operacaoId).first<{ id: string; data_agendada: string }>()
+      : atual
+    const dataBaseRaiz = String(raiz?.data_agendada || atual.data_agendada).slice(0, 10)
+    const dataNovaRaiz = atual.solicitacao_origem_id
+      ? (() => {
+          const dataBaseAlvo = String(atual.data_agendada).slice(0, 10)
+          const deslocamentoAlvo = Date.parse(`${dataAgendada}T00:00:00Z`) - Date.parse(`${dataBaseAlvo}T00:00:00Z`)
+          const novaRaizMs = Date.parse(`${dataBaseRaiz}T00:00:00Z`) + (Number.isFinite(deslocamentoAlvo) ? deslocamentoAlvo : 0)
+          return Number.isFinite(novaRaizMs) ? new Date(novaRaizMs).toISOString().slice(0, 10) : dataBaseRaiz
+        })()
+      : dataAgendada
+    const deslocamentoMs = Date.parse(`${dataNovaRaiz}T00:00:00Z`) - Date.parse(`${dataBaseRaiz}T00:00:00Z`)
+    const deslocamentoDias = Number.isFinite(deslocamentoMs) ? Math.round(deslocamentoMs / 86_400_000) : 0
     const propagacoes: D1PreparedStatement[] = []
-    propagacoes.push(
-      db.prepare(`
-        UPDATE jornadas_voo
-        SET data = ?1, aeronave_id = ?2, atualizado_em = CURRENT_TIMESTAMP
-        WHERE solicitacao_id = ?3
-          AND lower(trim(COALESCE(status, ''))) NOT IN ('encerrada', 'cancelada')
-          AND NOT EXISTS (
-            SELECT 1 FROM pernas_jornada_voo p
-            WHERE p.jornada_id = jornadas_voo.id
-              AND (p.horario_ac IS NOT NULL OR p.horario_dep IS NOT NULL
-                OR p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
-          )
-      `).bind(dataAgendada, aeronaveId, operacaoId),
-    )
 
-    if (atual.solicitacao_origem_id) {
-      const programado = atual.horario_previsto_agendamento
-        ? remarcarHorarioAgendamento(String(atual.data_agendada).slice(0, 10), dataAgendada, atual.horario_previsto_agendamento)
-        : null
-      propagacoes.push(
-        db.prepare(`
-          UPDATE pernas_jornada_voo
-          SET origem = ?1, destino = ?2, horario_programado = COALESCE(?3, horario_programado),
-              atualizado_em = CURRENT_TIMESTAMP
-          WHERE id = ?4
-            AND horario_ac IS NULL AND horario_dep IS NULL
-            AND horario_pouso IS NULL AND horario_corte IS NULL
-        `).bind(origem, destino, programado, id),
-      )
-    } else {
-      const filhos = await db.prepare(`
+    const filhoAlvo = atual.solicitacao_origem_id ? atual : null
+    if (deslocamentoDias !== 0) {
+      const registros = await db.prepare(`
         SELECT id, data_agendada, horario_previsto_agendamento
         FROM solicitacoes_reserva_voo
-        WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
-      `).bind(id).all<{ id: string; data_agendada: string; horario_previsto_agendamento: string | null }>()
-      for (const filho of filhos.results || []) {
-        const novaDataFilho = remarcarHorarioAgendamento(
-          String(atual.data_agendada).slice(0, 10),
-          dataAgendada,
-          `${String(filho.data_agendada).slice(0, 10)}T00:00:00Z`,
-        )
-        const dataFilho = novaDataFilho ? novaDataFilho.slice(0, 10) : String(filho.data_agendada).slice(0, 10)
-        const horarioFilho = filho.horario_previsto_agendamento
-          ? remarcarHorarioAgendamento(String(filho.data_agendada).slice(0, 10), dataFilho, filho.horario_previsto_agendamento)
-          : null
+        WHERE (id = ?1 OR solicitacao_origem_id = ?1) AND excluida_em IS NULL
+      `).bind(operacaoId).all<{ id: string; data_agendada: string; horario_previsto_agendamento: string | null }>()
+      for (const registro of registros.results || []) {
+        const editado = registro.id === id
+        const dataOld = String(registro.data_agendada).slice(0, 10)
+        const dataNew = editado ? dataAgendada : remarcarHorarioAgendamento(
+          dataBaseRaiz,
+          dataNovaRaiz,
+          `${dataOld}T00:00:00Z`,
+        )?.slice(0, 10) || dataOld
+        let horarioNew = registro.horario_previsto_agendamento
+        if (editado && has('horario_previsto_agendamento')) {
+          horarioNew = horarioPrevisto
+        } else if (!editado && registro.horario_previsto_agendamento) {
+          horarioNew = remarcarHorarioAgendamento(
+            dataOld,
+            dataNew,
+            registro.horario_previsto_agendamento,
+          )
+        }
         propagacoes.push(
           db.prepare(`
             UPDATE solicitacoes_reserva_voo
-            SET data_agendada = ?1, horario_previsto_agendamento = COALESCE(?2, horario_previsto_agendamento),
+            SET data_agendada = ?1,
+                horario_previsto_agendamento = ?2,
                 atualizado_em = CURRENT_TIMESTAMP
-            WHERE id = ?3 AND solicitacao_origem_id = ?4 AND excluida_em IS NULL
-          `).bind(dataFilho, horarioFilho, filho.id, id),
-        )
-        propagacoes.push(
-          db.prepare(`
-            UPDATE pernas_jornada_voo
-            SET origem = ?1, destino = ?2,
-                horario_programado = COALESCE(?3, horario_programado),
-                atualizado_em = CURRENT_TIMESTAMP
-            WHERE id = ?4
-              AND horario_ac IS NULL AND horario_dep IS NULL
-              AND horario_pouso IS NULL AND horario_corte IS NULL
-          `).bind(origem, destino, horarioFilho, filho.id),
+            WHERE id = ?3 AND excluida_em IS NULL
+          `).bind(dataNew, horarioNew, registro.id),
         )
       }
-      const pernasSemFilho = await db.prepare(`
-        SELECT p.id, p.horario_programado
-        FROM jornadas_voo j
-        JOIN pernas_jornada_voo p ON p.jornada_id = j.id
-        WHERE j.solicitacao_id = ?1
-          AND NOT EXISTS (
-            SELECT 1 FROM solicitacoes_reserva_voo f
-            WHERE f.id = p.id AND f.solicitacao_origem_id = ?1
+
+      propagacoes.push(
+        db.prepare(`
+          UPDATE jornadas_voo
+          SET data = date(data, '+' || ?1 || ' days'),
+              atualizado_em = CURRENT_TIMESTAMP
+          WHERE solicitacao_id = ?2
+            AND NOT EXISTS (
+              SELECT 1 FROM pernas_jornada_voo p
+              WHERE p.jornada_id = jornadas_voo.id
+                AND (p.horario_ac IS NOT NULL OR p.horario_dep IS NOT NULL
+                  OR p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
+            )
+        `).bind(deslocamentoDias, operacaoId),
+      )
+
+      propagacoes.push(
+        db.prepare(`
+          UPDATE pernas_jornada_voo
+          SET horario_programado = CASE
+                WHEN horario_programado IS NULL THEN NULL
+                ELSE strftime('%Y-%m-%dT%H:%M:%SZ',
+                  unixepoch(horario_programado) + (?1 * 86400), 'unixepoch')
+              END,
+              atualizado_em = CURRENT_TIMESTAMP
+          WHERE jornada_id IN (
+            SELECT id FROM jornadas_voo WHERE solicitacao_id = ?2
           )
-          AND p.horario_ac IS NULL AND p.horario_dep IS NULL
-          AND p.horario_pouso IS NULL AND p.horario_corte IS NULL
-      `).bind(id).all<{ id: string; horario_programado: string | null }>()
-      for (const perna of pernasSemFilho.results || []) {
-        const horarioPerna = perna.horario_programado
-          ? remarcarHorarioAgendamento(String(atual.data_agendada).slice(0, 10), dataAgendada, perna.horario_programado)
-          : horarioPrevisto
-        propagacoes.push(
-          db.prepare(`
-            UPDATE pernas_jornada_voo
-            SET origem = ?1, destino = ?2,
-                horario_programado = COALESCE(?3, horario_programado),
-                atualizado_em = CURRENT_TIMESTAMP
-            WHERE id = ?4
-              AND horario_ac IS NULL AND horario_dep IS NULL
-              AND horario_pouso IS NULL AND horario_corte IS NULL
-          `).bind(origem, destino, horarioPerna, perna.id),
-        )
-      }
+            AND horario_ac IS NULL AND horario_dep IS NULL
+            AND horario_pouso IS NULL AND horario_corte IS NULL
+        `).bind(deslocamentoDias, operacaoId),
+      )
     }
+
+    if (has('origem') || has('destino')) {
+      propagacoes.push(
+        db.prepare(`
+          UPDATE solicitacoes_reserva_voo
+          SET origem = COALESCE(?1, origem), destino = COALESCE(?2, destino),
+              atualizado_em = CURRENT_TIMESTAMP
+          WHERE (?3 = 1 AND (id = ?4 OR solicitacao_origem_id = ?4))
+             OR (?3 = 0 AND id = ?5)
+        `).bind(
+          has('origem') ? origem : null,
+          has('destino') ? destino : null,
+          atual.solicitacao_origem_id ? 0 : 1,
+          operacaoId,
+          filhoAlvo?.id || id,
+        ),
+      )
+      propagacoes.push(
+        db.prepare(`
+          UPDATE pernas_jornada_voo
+          SET origem = COALESCE(?1, origem), destino = COALESCE(?2, destino),
+              atualizado_em = CURRENT_TIMESTAMP
+          WHERE (?3 = 1 AND jornada_id IN (SELECT id FROM jornadas_voo WHERE solicitacao_id = ?4))
+             OR (?3 = 0 AND id = ?5)
+        `).bind(
+          has('origem') ? origem : null,
+          has('destino') ? destino : null,
+          atual.solicitacao_origem_id ? 0 : 1,
+          operacaoId,
+          filhoAlvo?.id || id,
+        ),
+      )
+    }
+
     await db.batch(propagacoes)
   }
   if (statusAtual === 'aprovada' && alterouEscala) {
