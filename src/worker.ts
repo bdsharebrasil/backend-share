@@ -2155,6 +2155,24 @@ app.patch('/api/interno/agendamento/:id', async c => {
       alertas = avaliacao.alertas
     }
   }
+  if (dataFoiAlterada) {
+    const operacaoId = atual.solicitacao_origem_id || id
+    const operacaoIniciada = await db.prepare(`
+      SELECT 1
+      FROM jornadas_voo j
+      JOIN pernas_jornada_voo p ON p.jornada_id = j.id
+      WHERE j.solicitacao_id = ?1
+        AND (p.horario_ac IS NOT NULL OR p.horario_dep IS NOT NULL
+          OR p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
+      LIMIT 1
+    `).bind(operacaoId).first<{ 1: number }>()
+    if (operacaoIniciada) {
+      return c.json({
+        error: 'agendamento_em_operacao',
+        detail: 'A data não pode ser alterada depois do início da jornada. Edite os horários reais na perna.',
+      }, 409)
+    }
+  }
   if (has('piloto_id')) set('piloto_id', pilotoId)
   if (has('copiloto_id')) set('copiloto_id', copilotoId)
   if (has('observacoes')) set('observacoes', String(body.observacoes || '').trim() || null)
@@ -2179,6 +2197,105 @@ app.patch('/api/interno/agendamento/:id', async c => {
     const conflito = validarConflito ? await buscarConflitoReserva(db, reserva) : null
     if (conflito) return c.json({ error: 'conflito_escala', detail: 'A aeronave ou a tripulação já está reservada no período.', voo_conflitante: conflito.numero_voo }, 409)
     return c.json({ error: 'agendamento_alterado', detail: 'O agendamento foi alterado. Atualize a página e tente novamente.' }, 409)
+  }
+  if (dataFoiAlterada) {
+    const operacaoId = atual.solicitacao_origem_id || id
+    const propagacoes: D1PreparedStatement[] = []
+    propagacoes.push(
+      db.prepare(`
+        UPDATE jornadas_voo
+        SET data = ?1, aeronave_id = ?2, atualizado_em = CURRENT_TIMESTAMP
+        WHERE solicitacao_id = ?3
+          AND lower(trim(COALESCE(status, ''))) NOT IN ('encerrada', 'cancelada')
+          AND NOT EXISTS (
+            SELECT 1 FROM pernas_jornada_voo p
+            WHERE p.jornada_id = jornadas_voo.id
+              AND (p.horario_ac IS NOT NULL OR p.horario_dep IS NOT NULL
+                OR p.horario_pouso IS NOT NULL OR p.horario_corte IS NOT NULL)
+          )
+      `).bind(dataAgendada, aeronaveId, operacaoId),
+    )
+
+    if (atual.solicitacao_origem_id) {
+      const programado = atual.horario_previsto_agendamento
+        ? remarcarHorarioAgendamento(String(atual.data_agendada).slice(0, 10), dataAgendada, atual.horario_previsto_agendamento)
+        : null
+      propagacoes.push(
+        db.prepare(`
+          UPDATE pernas_jornada_voo
+          SET origem = ?1, destino = ?2, horario_programado = COALESCE(?3, horario_programado),
+              atualizado_em = CURRENT_TIMESTAMP
+          WHERE id = ?4
+            AND horario_ac IS NULL AND horario_dep IS NULL
+            AND horario_pouso IS NULL AND horario_corte IS NULL
+        `).bind(origem, destino, programado, id),
+      )
+    } else {
+      const filhos = await db.prepare(`
+        SELECT id, data_agendada, horario_previsto_agendamento
+        FROM solicitacoes_reserva_voo
+        WHERE solicitacao_origem_id = ?1 AND excluida_em IS NULL
+      `).bind(id).all<{ id: string; data_agendada: string; horario_previsto_agendamento: string | null }>()
+      for (const filho of filhos.results || []) {
+        const novaDataFilho = remarcarHorarioAgendamento(
+          String(atual.data_agendada).slice(0, 10),
+          dataAgendada,
+          `${String(filho.data_agendada).slice(0, 10)}T00:00:00Z`,
+        )
+        const dataFilho = novaDataFilho ? novaDataFilho.slice(0, 10) : String(filho.data_agendada).slice(0, 10)
+        const horarioFilho = filho.horario_previsto_agendamento
+          ? remarcarHorarioAgendamento(String(filho.data_agendada).slice(0, 10), dataFilho, filho.horario_previsto_agendamento)
+          : null
+        propagacoes.push(
+          db.prepare(`
+            UPDATE solicitacoes_reserva_voo
+            SET data_agendada = ?1, horario_previsto_agendamento = COALESCE(?2, horario_previsto_agendamento),
+                atualizado_em = CURRENT_TIMESTAMP
+            WHERE id = ?3 AND solicitacao_origem_id = ?4 AND excluida_em IS NULL
+          `).bind(dataFilho, horarioFilho, filho.id, id),
+        )
+        propagacoes.push(
+          db.prepare(`
+            UPDATE pernas_jornada_voo
+            SET origem = ?1, destino = ?2,
+                horario_programado = COALESCE(?3, horario_programado),
+                atualizado_em = CURRENT_TIMESTAMP
+            WHERE id = ?4
+              AND horario_ac IS NULL AND horario_dep IS NULL
+              AND horario_pouso IS NULL AND horario_corte IS NULL
+          `).bind(origem, destino, horarioFilho, filho.id),
+        )
+      }
+      const pernasSemFilho = await db.prepare(`
+        SELECT p.id, p.horario_programado
+        FROM jornadas_voo j
+        JOIN pernas_jornada_voo p ON p.jornada_id = j.id
+        WHERE j.solicitacao_id = ?1
+          AND NOT EXISTS (
+            SELECT 1 FROM solicitacoes_reserva_voo f
+            WHERE f.id = p.id AND f.solicitacao_origem_id = ?1
+          )
+          AND p.horario_ac IS NULL AND p.horario_dep IS NULL
+          AND p.horario_pouso IS NULL AND p.horario_corte IS NULL
+      `).bind(id).all<{ id: string; horario_programado: string | null }>()
+      for (const perna of pernasSemFilho.results || []) {
+        const horarioPerna = perna.horario_programado
+          ? remarcarHorarioAgendamento(String(atual.data_agendada).slice(0, 10), dataAgendada, perna.horario_programado)
+          : horarioPrevisto
+        propagacoes.push(
+          db.prepare(`
+            UPDATE pernas_jornada_voo
+            SET origem = ?1, destino = ?2,
+                horario_programado = COALESCE(?3, horario_programado),
+                atualizado_em = CURRENT_TIMESTAMP
+            WHERE id = ?4
+              AND horario_ac IS NULL AND horario_dep IS NULL
+              AND horario_pouso IS NULL AND horario_corte IS NULL
+          `).bind(origem, destino, horarioPerna, perna.id),
+        )
+      }
+    }
+    await db.batch(propagacoes)
   }
   if (statusAtual === 'aprovada' && alterouEscala) {
     const crewIds = mudancaEquipe
