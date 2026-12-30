@@ -2963,7 +2963,6 @@ export async function settleReceivable(db: Database, receivableId: string, body:
   const documentoSaida = ['NF_SAIDA', 'RECIBO_SAIDA'].includes(upper(row.origem_tipo))
   const holdingSaida = documentoSaida && Boolean(movimentoHoldingId)
   const reimbursement = await db.prepare('SELECT * FROM reembolsos WHERE conta_receber_id = ? LIMIT 1').bind(receivableId).first<Row>()
-  const reembolsoReclassificado = text(reimbursement?.idempotency_key).startsWith(prefixoCorrecaoPagamentoDireto)
   const resolved = await resolveReceivableAllocation(db, row)
   const rateioLancamentoId = reimbursement
     ? nullableText(reimbursement.lancamento_cliente_id) ?? nullableText((await db.prepare("SELECT id FROM lancamentos WHERE origem_id = ? AND tipo_caixa = 'CLIENTE' LIMIT 1").bind(reimbursement.id).first<Row>())?.id) ?? resolved.lancamentoId
@@ -3208,6 +3207,8 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       : paid >= expected ? 'REEMBOLSADO' : paid > 0 ? 'EM_ABERTO' : 'AGUARDANDO_REEMBOLSO'
     const rateioTable = movimentoHoldingId ? 'rateio_hold' : 'rateio_despesas'
     const rateioColumns = schema.get(rateioTable)
+    // Grava o pagador sempre, inclusive quando o cotista paga a própria parte
+    const pagador = paymentForRateio.tipo_pagador === 'COTISTA' ? paymentForRateio.pagador_cotista_id : paymentForRateio.pagador_holding_id
     statements.push(updateStatement(db, schema, rateioTable, {
       valor_pago_real_centavos: paid,
       status,
@@ -3215,9 +3216,7 @@ export async function settleReceivable(db: Database, receivableId: string, body:
       ...(rateioColumns?.has('pago_diretamente') && (holdingSaida || isShareRevenue)
         ? { pago_diretamente: holdingSaida ? (paymentForRateio.saida_pagamento === 'CONTA_COTISTA' ? 1 : 0) : 1 }
         : {}),
-      ...((documentoSaida || reembolsoReclassificado || (Boolean(reimbursement) && Boolean(paymentForRateio.pagador_cotista_id)
-        && nullableText(paymentForRateio.pagador_cotista_id) !== nullableText(r.cotista_id))) && rateioColumns?.has('pago_por')
-        ? { pago_por: paymentForRateio.pagador_cotista_id ?? paymentForRateio.pagador_holding_id ?? null } : {}),
+      ...(pagador && rateioColumns?.has('pago_por') ? { pago_por: pagador } : {}),
       ...(documentoSaida && rateioColumns?.has('url_doc') ? { url_doc: nullableText(paymentForRateio.comprovante_url) } : {}),
       atualizado_em: new Date().toISOString(),
     }, 'id = ?', [rid]))
