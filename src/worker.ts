@@ -1848,7 +1848,7 @@ app.get('/api/interno/agendamento', async c => {
   const [agendamentos, aeronave, tripulacao, freelancers, disponibilidades] = await Promise.all([
     db.prepare(`SELECT s.id, s.solicitacao_origem_id, s.cliente_id, s.socio_id, s.cliente_emprestimo_id, s.socio_emprestimo_id, s.aeronave_id, s.origem, s.destino, s.data_agendada, date(s.data_agendada, '+' || (COALESCE(s.dias_duracao, 1) - 1) || ' days') AS data_fim, s.horario_previsto_agendamento, s.dias_duracao, s.numero_passageiros, s.passageiros_json, s.voo_emprestado, CASE WHEN perna_vinculada.id IS NOT NULL
           AND lower(trim(s.status)) NOT IN ('encerrada', 'cancelada', 'reprovada', 'excluida')
-          THEN CASE WHEN perna_vinculada.horario_corte IS NOT NULL AND perna_vinculada.horario_pouso IS NOT NULL
+        THEN CASE WHEN perna_vinculada.horario_corte IS NOT NULL AND perna_vinculada.horario_pouso IS NOT NULL
               AND EXISTS (SELECT 1 FROM jornadas_voo j WHERE j.id = perna_vinculada.jornada_id AND j.status = 'encerrada'
                 AND NOT EXISTS (SELECT 1 FROM jornadas_voo jp WHERE jp.jornada_principal_id = j.id AND jp.status <> 'encerrada'))
               THEN 'concluida'
@@ -1856,6 +1856,22 @@ app.get('/api/interno/agendamento', async c => {
             WHEN perna_vinculada.horario_dep IS NOT NULL THEN 'decolado'
             WHEN perna_vinculada.horario_ac IS NOT NULL THEN 'acionado'
             ELSE s.status END ELSE ${statusOperacionalSql} END AS status, s.observacoes, s.motivo_rejeicao, s.numero_voo, s.regras_voo, s.tipo_voo, s.nivel_voo, s.rota_icao, s.criado_em, s.atualizado_em, s.piloto_id, s.copiloto_id,
+        (SELECT strftime('%Y-%m-%dT%H:%M:%SZ', MAX(unixepoch(COALESCE(j.horario_corte,
+            (SELECT MAX(p.horario_corte) FROM pernas_jornada_voo p WHERE p.jornada_id = COALESCE(j.jornada_principal_id, j.id))))) + 2700, 'unixepoch')
+          FROM jornadas_voo j
+          WHERE j.solicitacao_id = COALESCE(s.solicitacao_origem_id, s.id) AND j.tripulante_id = s.piloto_id
+            AND lower(trim(COALESCE(j.status, ''))) = 'encerrada'
+            AND COALESCE(j.horario_corte, (SELECT MAX(p.horario_corte) FROM pernas_jornada_voo p WHERE p.jornada_id = COALESCE(j.jornada_principal_id, j.id))) IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM jornadas_voo aberta WHERE aberta.solicitacao_id = COALESCE(s.solicitacao_origem_id, s.id)
+              AND aberta.tripulante_id = s.piloto_id AND lower(trim(COALESCE(aberta.status, ''))) <> 'encerrada')) AS piloto_liberado_em,
+        (SELECT strftime('%Y-%m-%dT%H:%M:%SZ', MAX(unixepoch(COALESCE(j.horario_corte,
+            (SELECT MAX(p.horario_corte) FROM pernas_jornada_voo p WHERE p.jornada_id = COALESCE(j.jornada_principal_id, j.id))))) + 2700, 'unixepoch')
+          FROM jornadas_voo j
+          WHERE j.solicitacao_id = COALESCE(s.solicitacao_origem_id, s.id) AND j.tripulante_id = s.copiloto_id
+            AND lower(trim(COALESCE(j.status, ''))) = 'encerrada'
+            AND COALESCE(j.horario_corte, (SELECT MAX(p.horario_corte) FROM pernas_jornada_voo p WHERE p.jornada_id = COALESCE(j.jornada_principal_id, j.id))) IS NOT NULL
+            AND NOT EXISTS (SELECT 1 FROM jornadas_voo aberta WHERE aberta.solicitacao_id = COALESCE(s.solicitacao_origem_id, s.id)
+              AND aberta.tripulante_id = s.copiloto_id AND lower(trim(COALESCE(aberta.status, ''))) <> 'encerrada')) AS copiloto_liberado_em,
         (SELECT COUNT(*) FROM jornadas_voo j WHERE j.solicitacao_id = s.id AND j.status = 'encerrada') AS jornadas_encerradas,
         s.status AS status_persistido,
         perna_original.origem AS trecho_agendado_origem, perna_original.destino AS trecho_agendado_destino,
@@ -1951,7 +1967,11 @@ app.get('/api/interno/agendamento', async c => {
         data_agendada: dataAgendada,
         data_fim: item.dias_duracao > 1 ? new Date(Date.parse(`${dataAgendada}T00:00:00Z`) + (item.dias_duracao - 1) * 86_400_000).toISOString().slice(0, 10) : dataAgendada,
         horario_previsto_agendamento: item.horario_previsto_agendamento || null,
-        horario_corte: Number(item.dias_duracao || 1) > 1 ? null : item.horario_corte || null,
+        // O horário de corte permanece disponível para exibição; a liberação
+        // individual vem separada e só existe após encerrar a jornada.
+        horario_corte: item.horario_corte || null,
+        piloto_liberado_em: item.piloto_liberado_em || null,
+        copiloto_liberado_em: item.copiloto_liberado_em || null,
         numero_voo: item.numero_voo,
         origem: item.origem,
         destino: item.destino,

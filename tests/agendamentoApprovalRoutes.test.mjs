@@ -50,6 +50,14 @@ test('painel de agendamento apresenta última perna e corte mesmo sem encerrar a
   assert.match(painel, /CASE WHEN p\.horario_corte IS NULL/);
   assert.match(painel, /j\.numero_jornada DESC, p\.numero DESC/);
   assert.match(painel, /COALESCE\(perna_vinculada\.horario_corte, perna_agendada\.horario_corte/);
+  assert.match(painel, /horario_corte: item\.horario_corte \|\| null/);
+  assert.doesNotMatch(painel, /horario_corte: Number\(item\.dias_duracao \|\| 1\) > 1 \? null/);
+  assert.match(painel, /AS piloto_liberado_em/);
+  assert.match(painel, /AS copiloto_liberado_em/);
+  assert.match(painel, /j\.tripulante_id = s\.piloto_id/);
+  assert.match(painel, /lower\(trim\(COALESCE\(j\.status, ''\)\)\) = 'encerrada'/);
+  assert.match(painel, /NOT EXISTS \(SELECT 1 FROM jornadas_voo aberta/);
+  assert.match(painel, /strftime\('%Y-%m-%dT%H:%M:%SZ',[\s\S]*?\+ 2700, 'unixepoch'\)/);
 });
 
 test('painel escolhe a primeira perna aberta; após todos os cortes preserva a última', () => {
