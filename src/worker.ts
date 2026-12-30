@@ -3747,9 +3747,8 @@ const tarefaVisivelSql = "(criado_por = ?2 OR publico = 1 OR EXISTS (SELECT 1 FR
 
 async function visibleTask(c: Context<{ Bindings: Bindings }>, user: Colaborador, id: string) {
   const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas WHERE id = ?1 AND ${tipoTarefaSql} IN ('kanban', 'lista')`
-  const manager = await isShareTaskManager(c, user)
-  const stmt = c.env.SHARE_DB.prepare(manager ? sql : `${sql} AND ${tarefaVisivelSql}`)
-  return manager ? stmt.bind(id).first() : stmt.bind(id, user.id).first()
+  const stmt = c.env.SHARE_DB.prepare(`${sql} AND ${tarefaVisivelSql}`)
+  return stmt.bind(id, user.id).first()
 }
 
 async function notifyTask(c: Context<{ Bindings: Bindings }>, taskId: string, recipients: string[], mensagem: string, status?: string): Promise<void> {
@@ -3783,15 +3782,14 @@ app.get('/api/sharebrasil/tarefas/usuarios', async c => {
 app.get('/api/sharebrasil/tarefas', async c => {
   const user = await shareBrasilUser(c)
   if (!user) return c.json({ error: 'nao_autorizado' }, 401)
-  const manager = await isShareTaskManager(c, user)
   const tipo = c.req.query('tipo') ?? 'kanban'
   if (!['kanban', 'lista', 'todos'].includes(tipo)) return c.json({ error: 'tipo_de_tarefa_invalido' }, 400)
   const sql = `SELECT *, ${tipoTarefaSql} AS tipo_efetivo FROM tarefas
     WHERE ${tipoTarefaSql} IN ('kanban', 'lista') AND (?1 = 'todos' OR ${tipoTarefaSql} = ?1)
-    ${manager ? '' : `AND ${tarefaVisivelSql}`}
+    AND ${tarefaVisivelSql}
     ORDER BY CASE status WHEN 'ABERTO' THEN 1 WHEN 'EM_ANDAMENTO' THEN 2 WHEN 'CONCLUIDA' THEN 3 ELSE 4 END, prazo IS NULL, prazo, criado_em DESC`
   const stmt = c.env.SHARE_DB.prepare(sql)
-  const tasks = await (manager ? stmt.bind(tipo) : stmt.bind(tipo, user.id)).all()
+  const tasks = await stmt.bind(tipo, user.id).all()
   const taskIds = tasks.results.map((row: any) => row.id)
   const comments: any[] = []
   for (const taskId of taskIds) {
@@ -3799,6 +3797,7 @@ app.get('/api/sharebrasil/tarefas', async c => {
     comments.push(...result.results)
   }
   const notifications = await c.env.SHARE_DB.prepare('SELECT * FROM tarefas_notificacoes WHERE user_id = ?1 ORDER BY criado_em DESC LIMIT 50').bind(user.id).all()
+  const manager = await isShareTaskManager(c, user)
   return c.json({ tarefas: tasks.results.map(({ tipo_efetivo, ...task }: any) => ({ ...task, tipo: tipo_efetivo, pode_excluir: manager || task.criado_por === user.id, atribuido_para: JSON.parse(task.atribuido_para || '[]'), comentarios: comments.filter((item) => item.tarefa_id === task.id) })), notificacoes: notifications.results })
 })
 
