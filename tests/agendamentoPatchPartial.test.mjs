@@ -24,3 +24,15 @@ test('edição da tripulação não valida nem regrava nomes/quantidade de passa
   assert.match(route, /copilotoId && !copiloto/)
   assert.match(route, /pilotoId === copilotoId/)
 })
+
+test('editar a data de agendamento aprovado propaga para jornadas e pernas ainda não iniciadas', () => {
+  assert.match(route, /const operacaoId = atual\.solicitacao_origem_id \|\| id/)
+  assert.match(route, /const operacaoIniciada = await db\.prepare/)
+  assert.match(route, /p\.horario_ac IS NOT NULL OR p\.horario_dep IS NOT NULL/)
+  assert.match(route, /agendamento_em_operacao/)
+  assert.match(route, /UPDATE jornadas_voo/)
+  assert.match(route, /SET data = \?1, aeronave_id = \?2/)
+  assert.match(route, /UPDATE pernas_jornada_voo/)
+  assert.match(route, /horario_programado = COALESCE/)
+  assert.match(route, /WHERE id = \?4/)
+})
