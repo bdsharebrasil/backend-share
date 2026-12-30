@@ -2463,7 +2463,6 @@ export function dadosDivergenciaBaixa(body: Row, original: number): { efetivo: n
     throw new FinanceError('Informe um valor efetivo maior que zero em centavos', 'valor_efetivo_invalido')
   }
   const motivo = nullableText(body.motivo_divergencia_baixa)
-  if (efetivo !== original && !motivo) throw new FinanceError('Explique a divergência do valor da baixa', 'motivo_divergencia_obrigatorio')
   return { efetivo, motivo: efetivo !== original ? motivo : null, observacoes: nullableText(body.observacoes ?? body.motivo) }
 }
 
