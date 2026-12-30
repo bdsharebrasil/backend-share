@@ -526,6 +526,9 @@ async function consultarBalanco(c: Context<{ Bindings: Bindings; Variables: Vari
         LEFT JOIN lancamentos l ON l.abastecimentos_id = a.id
           AND l.tipo_caixa = 'CLIENTE'
           AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
+          -- Um abastecimento rateado tem um lançamento por cotista; a linha não se repete.
+          AND l.id = (SELECT MIN(lc.id) FROM lancamentos lc WHERE lc.abastecimentos_id = a.id
+            AND lc.tipo_caixa = 'CLIENTE' AND UPPER(COALESCE(lc.status, '')) <> 'CANCELADO')
         LEFT JOIN reembolsos re ON re.lancamento_cliente_id = l.id
         LEFT JOIN lancamentos_diario_bordo d ON d.id = a.lancamento_diario_id
         LEFT JOIN cliente tomador_cliente ON tomador_cliente.id = d.cliente_tomador_emprestimo_id
