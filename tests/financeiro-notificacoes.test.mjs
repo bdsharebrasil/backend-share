@@ -7,6 +7,7 @@ import { notificacoesRoutes } from '../src/financeiro/notificacoes/routes.ts'
 
 const migration = await readFile(new URL('../migrations/20261217_contas_apagar_lembrete_notificacao.sql', import.meta.url), 'utf8')
 const migrationLembreteVencimento = await readFile(new URL('../migrations/20261218_contas_apagar_lembrete_dias_antes.sql', import.meta.url), 'utf8')
+const migrationDataAgendada = await readFile(new URL('../migrations/20270102_contas_apagar_data_pagamento_agendada.sql', import.meta.url), 'utf8')
 
 function ambiente(tipoUser = 'admin') {
   const sqlite = new DatabaseSync(':memory:')
@@ -20,7 +21,7 @@ function ambiente(tipoUser = 'admin') {
       atualizado_em TEXT DEFAULT CURRENT_TIMESTAMP
     );
     CREATE TABLE lancamentos (
-      id TEXT PRIMARY KEY, descricao TEXT, tipo_caixa TEXT, fornecedores_favoritos_id TEXT,
+      id TEXT PRIMARY KEY, descricao TEXT, tipo_caixa TEXT, status TEXT, fornecedores_favoritos_id TEXT,
       fornecedor_nome TEXT
     );
     CREATE TABLE aeronave (id TEXT PRIMARY KEY, matricula_registro TEXT);
@@ -36,6 +37,7 @@ function ambiente(tipoUser = 'admin') {
   `)
   sqlite.exec(migration)
   sqlite.exec(migrationLembreteVencimento)
+  sqlite.exec(migrationDataAgendada)
 
   const prepare = (sql, values = []) => ({
     bind(...args) { return prepare(sql, args) },
@@ -65,12 +67,14 @@ function inserirDespesa(sqlite, {
   cotistaId = 'cotista-1',
   dataVencimento = '2026-12-20',
   diasAntes = null,
+  dataAgendada = null,
+  lancamentoStatus = 'EM_ABERTO',
 } = {}) {
-  sqlite.prepare('INSERT INTO lancamentos(id, descricao, tipo_caixa) VALUES (?, ?, ?)').run(`l-${id}`, 'Reembolso colaborador', tipoCaixa)
+  sqlite.prepare('INSERT INTO lancamentos(id, descricao, tipo_caixa, status) VALUES (?, ?, ?, ?)').run(`l-${id}`, 'Reembolso colaborador', tipoCaixa, lancamentoStatus)
   sqlite.prepare(`
-    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, cotista_id, colaborador_id, lembrete_30min, lembrete_dias_antes)
-    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', ?, NULL, ?, ?)
-  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, cotistaId, lembrete, diasAntes)
+    INSERT INTO contas_apagar(id, lancamentos_id, movimentos_id, status, data_vencimento, valor_centavos, descricao, categoria_nome, cotista_id, colaborador_id, lembrete_30min, lembrete_dias_antes, data_pagamento_agendada)
+    VALUES (?, ?, ?, ?, ?, 25000, 'Reembolso colaborador', 'Reembolso', ?, NULL, ?, ?, ?)
+  `).run(id, `l-${id}`, movimentosId, status, dataVencimento, cotistaId, lembrete, diasAntes, dataAgendada)
 }
 
 test('notificações listam apenas despesas Share pendentes e incluem o beneficiário', async (t) => {
@@ -81,6 +85,8 @@ test('notificações listam apenas despesas Share pendentes e incluem o benefici
   inserirDespesa(sqlite, { id: 'cliente', tipoCaixa: 'CLIENTE' })
   inserirDespesa(sqlite, { id: 'paga', status: 'PAGO' })
   inserirDespesa(sqlite, { id: 'adiada', lembrete: '2099-01-01T00:00:00.000Z' })
+  inserirDespesa(sqlite, { id: 'agendada', dataAgendada: '2027-01-15' })
+  inserirDespesa(sqlite, { id: 'lancamento-cancelado', lancamentoStatus: 'CANCELADO' })
 
   const response = await app.request('/api/financeiro/notificacoes', {}, env)
   assert.equal(response.status, 200)
@@ -161,7 +167,7 @@ test('lembrete por vencimento não aceita conta sem vencimento', async (t) => {
   assert.equal(response.status, 404)
 })
 
-test('agendar pagamento altera apenas o vencimento e valida a data', async (t) => {
+test('agendar pagamento atualiza a data prevista, suspende lembretes e valida a data', async (t) => {
   const { app, env, sqlite } = ambiente()
   t.after(() => sqlite.close())
   inserirDespesa(sqlite)
@@ -173,9 +179,11 @@ test('agendar pagamento altera apenas o vencimento e valida a data', async (t) =
   }, env)
   assert.equal(response.status, 200)
   assert.deepEqual(
-    { ...sqlite.prepare("SELECT data_vencimento, status, movimentos_id FROM contas_apagar WHERE id = 'despesa-1'").get() },
-    { data_vencimento: '2027-01-15', status: 'EM_ABERTO', movimentos_id: null },
+    { ...sqlite.prepare("SELECT data_vencimento, data_pagamento_agendada, status, movimentos_id FROM contas_apagar WHERE id = 'despesa-1'").get() },
+    { data_vencimento: '2027-01-15', data_pagamento_agendada: '2027-01-15', status: 'EM_ABERTO', movimentos_id: null },
   )
+  const notificacoes = await app.request('/api/financeiro/notificacoes', {}, env)
+  assert.deepEqual((await notificacoes.json()).despesas, [])
 
   const invalidDate = await app.request('/api/financeiro/notificacoes/despesa-1/agendar-pagamento', {
     method: 'PATCH',

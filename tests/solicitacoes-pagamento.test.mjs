@@ -24,6 +24,10 @@ test("aba Caixa cliente lista despesas SHARE reembolsáveis não pagas diretamen
   assert.match(consultaCaixaCliente, /l\.data_emissao AS data_despesa/);
   assert.match(consultaCaixaCliente, /l\.id AS lancamento_id/);
   assert.match(consultaCaixaCliente, /cp_pagar\.id AS conta_a_pagar_id/);
+  assert.match(consultaCaixaCliente, /COALESCE\(cp_pagar\.data_vencimento, l\.data_vencimento\) AS vencimento/);
+  assert.match(consultaCaixaCliente, /cp_pagar\.data_pagamento_agendada AS data_pagamento_agendada/);
+  assert.match(consultaCaixaCliente, /UPPER\(COALESCE\(l\.status, ''\)\) <> 'CANCELADO'/);
+  assert.match(consultaCaixaCliente, /UPPER\(COALESCE\(cp_pagar\.status, ''\)\) <> 'CANCELADO'/);
   assert.match(consultaCaixaCliente, /cp\.lancamentos_id = l\.id/);
   assert.match(consultaCaixaCliente, /AS lancamento_categoria_nome/);
   assert.match(consultaCaixaCliente, /AS lancamento_fornecedor_nome/);
@@ -52,6 +56,8 @@ test("reembolsos incluem campos do lançamento e resolvem categoria, cotista e n
   assert.doesNotMatch(rota, /projetarCamposFonteBaixa\(schema, 'l', 'mh', 'cp'\)/);
   assert.match(rota, /url_doc: conta\.url_doc/);
   assert.match(rota, /numeroVoo: row\.numero_voo/);
+  assert.match(rota, /AND UPPER\(COALESCE\(l\.status, ''\)\) <> 'CANCELADO'/);
+  assert.match(rota, /data_pagamento_agendada: row\.data_pagamento_agendada/);
   assert.match(rota, /categoria_movimentacao_share cat ON cat\.id = l\.categoria_share_id/);
   assert.match(rota, /AS lancamento_categoria_nome/);
   assert.match(rota, /cotista_aeronave ca ON ca\.id = l\.cotista_aeronave_id/);

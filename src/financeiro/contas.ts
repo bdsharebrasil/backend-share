@@ -13,6 +13,7 @@ const camposContaPagar = [
   'data_emissao',
   'data_vencimento',
   'data_pagamento',
+  'data_pagamento_agendada',
   'categoria_id',
   'categoria_nome',
   'fornecedor_id',

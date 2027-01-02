@@ -53,8 +53,10 @@ notificacoesRoutes.get('/', requireNotificationAccess, async (c) => {
     LEFT JOIN fornecedores_favoritos ff ON ff.id = COALESCE(cp.fornecedor_id, l.fornecedores_favoritos_id)
     LEFT JOIN user_profiles up_colaborador ON up_colaborador.id = cp.colaborador_id
     WHERE UPPER(COALESCE(cp.status, '')) = 'EM_ABERTO'
+      AND cp.data_pagamento_agendada IS NULL
       AND cp.movimentos_id IS NULL
       AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
+      AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
       AND (cp.lembrete_30min IS NULL OR datetime(cp.lembrete_30min) <= datetime('now'))
       AND (
         cp.lembrete_dias_antes IS NULL
@@ -74,6 +76,7 @@ notificacoesRoutes.post('/:id/lembrar', requireNotificationAccess, async (c) => 
        SET lembrete_30min = ?, atualizado_em = CURRENT_TIMESTAMP
      WHERE id = ?
        AND UPPER(COALESCE(status, '')) = 'EM_ABERTO'
+       AND data_pagamento_agendada IS NULL
        AND movimentos_id IS NULL
        AND EXISTS (
          SELECT 1 FROM lancamentos l
@@ -103,6 +106,7 @@ notificacoesRoutes.patch('/:id/lembrete-vencimento', requireNotificationAccess, 
        SET lembrete_dias_antes = ?, lembrete_30min = NULL, atualizado_em = CURRENT_TIMESTAMP
      WHERE id = ?
        AND UPPER(COALESCE(status, '')) = 'EM_ABERTO'
+       AND data_pagamento_agendada IS NULL
        AND movimentos_id IS NULL
        AND data_vencimento IS NOT NULL
        AND date(data_vencimento) IS NOT NULL
@@ -131,7 +135,8 @@ notificacoesRoutes.patch('/:id/agendar-pagamento', requireNotificationAccess, as
 
   const result = await c.env.SHARE_DB.prepare(`
     UPDATE contas_apagar
-       SET data_vencimento = ?, atualizado_em = CURRENT_TIMESTAMP
+       SET data_vencimento = ?, data_pagamento_agendada = ?, lembrete_30min = NULL,
+           lembrete_dias_antes = NULL, atualizado_em = CURRENT_TIMESTAMP
      WHERE id = ?
        AND UPPER(COALESCE(status, '')) = 'EM_ABERTO'
        AND movimentos_id IS NULL
@@ -140,7 +145,7 @@ notificacoesRoutes.patch('/:id/agendar-pagamento', requireNotificationAccess, as
           WHERE l.id = contas_apagar.lancamentos_id
             AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
        )
-  `).bind(dataVencimento, id).run()
+  `).bind(dataVencimento, dataVencimento, id).run()
 
   if (result.meta.changes === 0) {
     return c.json({ error: 'despesa_share_nao_encontrada_ou_nao_pendente' }, 404)

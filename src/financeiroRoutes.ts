@@ -135,10 +135,11 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           'cliente' AS tipo,
           CAST(l.valor_centavos AS REAL) / 100 AS valor,
           l.data_emissao AS data_despesa,
-          l.data_vencimento AS vencimento,
+          COALESCE(cp_pagar.data_vencimento, l.data_vencimento) AS vencimento,
           l.id AS lancamento_id,
           cp_pagar.id AS conta_a_pagar_id,
           cp_pagar.status AS conta_a_pagar_status,
+          cp_pagar.data_pagamento_agendada AS data_pagamento_agendada,
           l.fornecedores_favoritos_id AS fornecedor_id,
           ${selecionarColunaOpcional(schema, 'lancamentos', 'l', ['fornecedores_favoritos_id', 'fornecedor_id'], 'lancamento_fornecedor_id')},
           COALESCE(NULLIF(TRIM(l.fornecedor_nome), ''), NULLIF(TRIM(ff.apelido), ''), NULLIF(TRIM(ff.nome_completo), ''), NULLIF(TRIM(fc.nome_fornecedor), ''), NULLIF(TRIM(fc.nome_cidade), '')) AS lancamento_fornecedor_nome,
@@ -174,6 +175,8 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           AND UPPER(COALESCE(l.tipo_caixa, '')) = 'SHARE'
           AND (COALESCE(l.reembolsavel, 0) = 1
             OR UPPER(COALESCE(l.grupo_categoria, '')) LIKE '%REEMBOLS%')
+          AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
+          AND UPPER(COALESCE(cp_pagar.status, '')) <> 'CANCELADO'
           AND COALESCE(l.pago_diretamente, 0) = 0
           AND NULLIF(TRIM(l.colaborador_id), '') IS NULL
           AND NOT EXISTS (
@@ -228,6 +231,7 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           OR UPPER(COALESCE(cp.origem_tipo, '')) IN ('RELATORIO_DESPESA_VIAGEM', 'RECIBO')
           OR UPPER(COALESCE(cp.categoria_nome, '')) LIKE '%REEMBOLS%')
           AND NULLIF(TRIM(cp.colaborador_id), '') IS NOT NULL
+          AND UPPER(COALESCE(l.status, '')) <> 'CANCELADO'
           AND UPPER(cp.status) NOT IN ('PAGO', 'CANCELADO')
         ORDER BY date(cp.data_vencimento) ASC LIMIT 500`),
       listar(db, `SELECT mh.id, mh.id AS movimento_holding_id, mh.holding_id, h.nome AS holding_nome,
@@ -274,6 +278,7 @@ financeiroRoutes.get('/solicitacoes-pagamento', async (c) => {
           matricula_registro: row.aeronave_matricula ?? null,
           aeronave_matricula: row.aeronave_matricula ?? null,
           comprovante_url: conta.comprovantePagamentoUrl ?? null,
+          data_pagamento_agendada: row.data_pagamento_agendada ?? null,
           url_doc: conta.url_doc ?? null,
           url_demonstrativo: conta.url_demonstrativo ?? null,
           url_nf: conta.url_nf ?? null,
